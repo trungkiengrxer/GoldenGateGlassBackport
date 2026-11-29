@@ -37,6 +37,9 @@ void gg27_subdued(GG27Params *p, bool dark);
 /// backdropScale resolutionAdequacy(2.0, [0.25, 0.5]) (BackdropScaleResolutionEstimator 0x195e9fd78): first bucket with
 /// pixelLength / scale <= 2 blur / ((1 - faceFill)(1 - blurFill)); last bucket if none qualifies; first bucket if invisible.
 float gg27_backdrop_scale(float blurRadius, float faceFillOpacity, float blurFillOpacity, float pixelLength);
+/// RegularBase backdropScale perceptualBuckets(0.05, buckets) (0x195f21484; PerceptualEstimator 0x195e9f9dc, error 0x195ea0618)
+/// for regular, sidebar, menu, popover and notification (a = slider, pl = pixelLength). 0 for other recipes (constant scale).
+float gg27_perceptual_scale(int recipe, const GG27Params *p, float a, float pixelLength);
 /// 26.6 glass face in NotificationCenter: GG_R_CHICLET (widget), GG_R_NOTIF (card, "x" button), -1 no match.
 /// inactive: legacy style widget (inactive window); boost: white 1.0 (boostWhitePoint or tinted, light appearance).
 int gg_face_nc(double black, double white, double sat, const double fill[4], bool *dark, bool *inactive, bool *subdued, bool *boost);

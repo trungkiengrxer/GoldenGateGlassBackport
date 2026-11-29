@@ -243,6 +243,10 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     int32_t code = gg_recipe_encode(s.recipe, nc ? face.subdued : s.inactive, s.dark, ggFlagOf(f), a);
     GG27Params p = gg27_recipe_params(s.recipe, s.dark, s.inactive, a, x);
     if (s.recipe == GG_R_CHICLET && face.boost && !s.dark && !s.inactive) p.faceWhite = 1;   // flag 0x42000 (Modifier 0x195efe6f0)
+    float pl = 1 / (float)fmax(l.contentsScale, 1);
+    // RegularBase perceptualBuckets, from the resolved Spec: before subdued (Parameters level) and before the entry field
+    // DisableBlur below, whose own backdropScale closure is not traced [?].
+    float scale = gg27_perceptual_scale(s.recipe, &p, a, pl);
     if (nc && face.subdued) gg27_subdued(&p, s.dark);
     // Like the shader's guessing path: enable the shadow only when 26.6 has one for this glass. Panels/menus (the window
     // draws the shadow) have 0 on 26.6; QuartzCore does not grow the drawing bounds for the recipe shadow, so the shadow is
@@ -254,9 +258,12 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     }
     NSDictionary *v = ggValues(p, code);
     if (s.recipe == GG_R_CHICLET) {   // ChicletRecipe.Modifier, P branch: resolutionAdequacy
-        float pl = 1 / (float)fmax(l.contentsScale, 1), fillOp = a > 0.5f ? 2 * (a - 0.5f) : 0;
+        float fillOp = a > 0.5f ? 2 * (a - 0.5f) : 0;
+        scale = gg27_backdrop_scale(p.blurRadius, p.faceFill[3], fillOp, pl);
+    }
+    if (scale > 0) {
         NSMutableDictionary *m = [v mutableCopy];
-        m[kScaleKey] = @(gg27_backdrop_scale(p.blurRadius, p.faceFill[3], fillOp, pl));
+        m[kScaleKey] = @(scale);
         v = m;
     }
     return v;

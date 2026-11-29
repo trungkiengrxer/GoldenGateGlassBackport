@@ -46,6 +46,28 @@ float gg27_backdrop_scale(float blur, float faceFill, float blurFill, float pl) 
     return buckets[1];
 }
 
+float gg27_perceptual_scale(int recipe, const GG27Params *p, float a, float pl) {
+    bool sidebar = recipe == GG_R_SIDEBAR;
+    if (!(recipe == GG_R_REGULAR || sidebar || recipe == GG_R_MENU || recipe == GG_R_POPOVER || recipe == GG_R_NOTIF)) return 0;
+    // Blur fill normal opacity after RegularDiffusionAmount / SidebarDiffusionAmount (shader regular_diffusion,
+    // sidebar_diffusion); Spec radius 16, the estimator uses half. b = 0 also covers "all three opacities 0".
+    a = isnan(a) ? 0.5f : clampf(a, 0, 1);
+    float w = a < 0.5f ? clampf(2 * a, 0, 1) : clampf(2 * (a - 0.5f), 0, 1), b = 0.5f;
+    if (fabsf(a - 0.5f) >= kNeutral) b = a < 0.5f ? (sidebar ? 0.25f * (1 - w) + 0.5f * w : 0.5f * w) : 0.5f * (1 - w) + w;
+    // 0x195ee9b20: r0 = 0.5 x Parameters.blur.radius (2 x CA) x blur opacity 0.
+    float r0 = fmaxf(p->blurRadius * p->blurOpacity[0], 0), r1 = 8, fa = clampf(p->faceFill[3], 0, 1);
+    static const float b2[3] = {0.125f, 0.25f, 0.5f}, b3[4] = {0.125f, 0.25f, 1 / 3.0f, 0.5f};
+    const float *bk = pl <= 1 / 3.0f ? b3 : b2;   // 0x195f214c4: pixelLength <= 0x3fd5555555555559 -> 0x1e3f14ac0
+    int n = pl <= 1 / 3.0f ? 4 : 3;
+    const float k = -9.869605f / 4;               // 0xc11de9e5 (-pi^2) x 0.25
+    for (int i = 0; i < n; i++) {
+        float s = bk[i];
+        float e = (1 - fa) * (b * expf(k * r1 * r1 * s * s) + (1 - b) * expf(k * r0 * r0 * s * s));
+        if (e <= 0.05f) return s;
+    }
+    return bk[n - 1];
+}
+
 GG27Params gg27_recipe_params(int recipe, bool dark, bool inactive, float a, float x) {
     GG27Params p = {0};
     a = isnan(a) ? 0.5f : clampf(a, 0, 1);

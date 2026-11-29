@@ -178,10 +178,28 @@ int main(void) {
             ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"setFilters:"), @[f]);
             int r = -1; bool ri, rd; int32_t rf; float ra;
             BOOL coded = gg_recipe_decode([[f valueForKey:@"inputClampPreserveHue"] intValue], &r, &ri, &rd, &rf, &ra) && r == GG_R_REGULAR;
-            double so = [[f valueForKey:@"inputShadowOpacity"] doubleValue];
-            BOOL ok = coded && (had.doubleValue > 0 ? so > 0.5 : so == 0);
+            double so = [[f valueForKey:@"inputShadowOpacity"] doubleValue], sc = [[layer valueForKey:@"scale"] doubleValue];
+            // RegularBase perceptualBuckets: x 290 dark (blur 4, no fill): E(0.25) 0.042 -> 0.25.
+            BOOL ok = coded && (had.doubleValue > 0 ? so > 0.5 : so == 0) && fabs(sc - 0.25) < 1e-3;
             expect(ok, [NSString stringWithFormat:@"regular dark, 26.6 shadow %@: recipe shadow %@", had, had.doubleValue > 0 ? @"0.6" : @"0"],
-                   [NSString stringWithFormat:@"recipe %d, shadow %g", r, so]);
+                   [NSString stringWithFormat:@"recipe %d, shadow %g, scale %g", r, so, sc]);
+        }
+        // Small regular glass (toolbar button 100x40, blur 0): no perceptual bucket qualifies -> backdropScale 0.5 (26.6: 0.25).
+        {
+            id layer = [NSClassFromString(@"CABackdropLayer") new];
+            ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, @selector(setBounds:), CGRectMake(0, 0, 100, 40));
+            [layer setValue:@0.25 forKey:@"scale"];
+            id f = ((id (*)(id, SEL, id))objc_msgSend)(NSClassFromString(@"CAFilter"), NSSelectorFromString(@"filterWithType:"), @"glassBackground");
+            [f setValue:@0.5 forKey:@"inputFaceColorMatrixBlack"]; [f setValue:@1.03 forKey:@"inputFaceColorMatrixWhite"];
+            [f setValue:@1 forKey:@"inputFaceColorMatrixSaturation"];   // regular active light (#4)
+            CGColorRef white = CGColorCreateGenericRGB(1, 1, 1, 0.4);
+            [f setValue:(__bridge id)white forKey:@"inputFaceColorMatrixFillColor"]; CGColorRelease(white);
+            ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"setFilters:"), @[f]);
+            int r = -1; bool ri, rd; int32_t rf; float ra;
+            BOOL coded = gg_recipe_decode([[f valueForKey:@"inputClampPreserveHue"] intValue], &r, &ri, &rd, &rf, &ra) && r == GG_R_REGULAR;
+            double sc = [[layer valueForKey:@"scale"] doubleValue];
+            expect(coded && fabs(sc - 0.5) < 1e-3, @"regular light 100x40 (blur 0): backdropScale 0.5",
+                   [NSString stringWithFormat:@"coded %d recipe %d scale %g", coded, r, sc]);
         }
         // Widgets and notification cards in NotificationCenter. GG_HOST_NC: treat the test process as NotificationCenter. Each
         // case: a CABackdropLayer of size w x h, a glass filter carrying the measured 26.6 face, assigned via setFilters: (hook),
@@ -198,10 +216,11 @@ int main(void) {
                 {@"widget boost/tint light: white 1.0", 0.12, 1.0, 1.2, {0, 0, 0, 0}, 0, 164, 164, GG_R_CHICLET, 0, 0, 0.12, 1.0, 1, 0, -1, 0.5},
                 {@"inactive widget: legacy blur 10", 0.2, 0.95, 1, {1, 1, 1, 0.1}, 0, 164, 164, GG_R_CHICLET, 0, 0, 0.2, 0.95, 10, 0, -1, -1},
                 {@"notification card light 344x99: x 166 -> blur 4, vibrancy 1", 0.5, 1.03, 1, {1, 1, 1, 0.4}, 0.46, 344, 99,
-                 GG_R_NOTIF, 0, 0, 0.4, 1.03, 4, 0.6, 1, -1},
+                 GG_R_NOTIF, 0, 0, 0.4, 1.03, 4, 0.6, 1, 0.25},
+                // Scale from the resolved Spec (blur 4); subdued doubles blur later, at the Parameters level.
                 {@"notification card dark covered (subdued) 344x99: blur 8, black 0.075", 0.15, 0.6, 1, {0, 0, 0, 0.4}, 0.28, 344, 99,
-                 GG_R_NOTIF, 1, 1, 0.075, 1.125, 8, 0.42, 1, -1},
-                {@"x button subdued 20x20: real x, white 0.96", 0.5, 0.96, 1, {1, 1, 1, 0.4}, 0.3, 20, 20, GG_R_NOTIF, 0, 1, 0.4, 0.96, 0, 0.42, 1, -1},
+                 GG_R_NOTIF, 1, 1, 0.075, 1.125, 8, 0.42, 1, 0.25},
+                {@"x button subdued 20x20: real x, white 0.96, scale 0.5", 0.5, 0.96, 1, {1, 1, 1, 0.4}, 0.3, 20, 20, GG_R_NOTIF, 0, 1, 0.4, 0.96, 0, 0.42, 1, 0.5},
             };
             setenv("GG_HOST_NC", "1", 1);
             for (int k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {

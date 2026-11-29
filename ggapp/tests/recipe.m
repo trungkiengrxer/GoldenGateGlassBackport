@@ -159,6 +159,34 @@ int main(void) {
         expect(near(bs[0], 0.5f) && near(bs[1], 0.25f) && near(bs[2], 0.5f) && near(bs[3], 0.25f) && near(bs[4], 0.25f),
                @"backdropScale: 1x 0.5, 2x 0.25, blur 0.5 capped 0.5, blur fill 0.5 -> 0.25, visibility 0 -> 0.25",
                [NSString stringWithFormat:@"%g %g %g %g %g", bs[0], bs[1], bs[2], bs[3], bs[4]]);
+        // RegularBase backdropScale = perceptualBuckets(0.05, {0.125, 0.25, 0.5} or {.., 1/3, ..} at pixelLength <= 1/3)
+        // (PerceptualEstimator 0x195e9f9dc, error 0x195ea0618). Expected values worked by hand from
+        // E(s) = (1 - faceFill)(b exp(-pi^2/4 (8 s)^2) + (1 - b) exp(-pi^2/4 (blur op0 s)^2)), b = blur fill normal.
+        {
+            struct { int r; bool dark, inact; float a, x, pl, want; const char *name; } pc[] = {
+                {GG_R_REGULAR, 0, 0, 0.5f, 200, 1, 0.25f, "regular light x 200: E(0.25) 0.034"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 160, 1, 0.25f, "regular light x 160 (blur 4)"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 150, 1, 0.5f, "regular light x 150: E(0.25) 0.055 -> 0.5"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 100, 1, 0.5f, "regular light x 100: no bucket -> last 0.5"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 40, 1, 0.5f, "regular x 40 (blur 0) -> 0.5"},
+                {GG_R_REGULAR, 1, 0, 0.5f, 200, 1, 0.25f, "regular dark x 200: E(0.25) 0.042"},
+                {GG_R_REGULAR, 0, 0, 0.0f, 200, 1, 0.5f, "regular light slider 0: no fill, no blur fill -> 0.5"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 140, 1 / 3.0f, 1 / 3.0f, "regular light x 140 at 3x: bucket 1/3"},
+                {GG_R_REGULAR, 0, 0, 0.5f, 140, 0.5f, 0.5f, "regular light x 140 at 2x: 0.5"},
+                {GG_R_REGULAR, 0, 1, 0.5f, 200, 1, 0.25f, "regular inactive x 200 (blur 4, opacities 1)"},
+                {GG_R_SIDEBAR, 0, 0, 0.5f, 200, 1, 0.25f, "sidebar light x 200"},
+                {GG_R_SIDEBAR, 0, 0, 0.0f, 200, 1, 0.5f, "sidebar slider 0: normal 0.25, E(0.25) 0.051 -> 0.5"},
+                {GG_R_MENU, 0, 0, 0.5f, 300, 1, 0.25f, "menu light x 300"},
+                {GG_R_CLEAR, 0, 0, 0.5f, 200, 1, 0, "clear: constant 0.5 (not perceptual) -> 0, nothing written"},
+                {GG_R_CHICLET, 0, 0, 0.5f, 200, 1, 0, "chiclet: resolutionAdequacy -> 0"},
+            };
+            for (size_t k = 0; k < sizeof pc / sizeof *pc; k++) {
+                GG27Params q = gg27_recipe_params(pc[k].r, pc[k].dark, pc[k].inact, pc[k].a, pc[k].x);
+                float got = gg27_perceptual_scale(pc[k].r, &q, pc[k].a, pc[k].pl);
+                expect(near(got, pc[k].want), [NSString stringWithFormat:@"perceptual backdropScale: %s", pc[k].name],
+                       [NSString stringWithFormat:@"%g", got]);
+            }
+        }
         // 26.6 faces in NotificationCenter (measured).
         struct { double b, w, s, f[4]; int r; bool d, i, sub, boost; } nc[] = {
             {0.12, 0.8, 1.2, {0, 0, 0, 0}, GG_R_CHICLET, 0, 0, 0, 0}, {0.05, 0.3, 0.8, {0, 0, 0, 0}, GG_R_CHICLET, 1, 0, 0, 0},
