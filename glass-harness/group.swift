@@ -813,9 +813,10 @@ do {
     /// unit: distance units per texel (QuartzCore: ~1; otherwise geometric texels/point no longer equal units/point, as
     /// with the Settings toolbar button that still lost its ring on 3 edges after the texel -> point fix).
     func texRender(_ u: [UInt8], extraRight: Float = 0, band: Float = 0, path: MTLRenderPipelineState? = nil,
-                   res: Float = Float(S), unit: Float = 1) -> CGImage {
-        let margin: Float = 24
-        let bmin = center - halfSize - margin, bsize = (halfSize + margin) * 2 + SIMD2<Float>(extraRight, 0)
+                   res: Float = Float(S), unit: Float = 1, margin: Float = 24, copies: Int = 1) -> CGImage {
+        /// copies > 1: the shape repeats down the texture (neighbors in the atlas, 2 x margin apart); only the first is on screen.
+        let cell = (halfSize + margin) * 2
+        let bmin = center - halfSize - margin, bsize = cell * SIMD2<Float>(1, Float(copies)) + SIMD2<Float>(extraRight, 0)
         let tw = Int(bsize.x * res), th = Int(bsize.y * res)
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: tw, height: th, mipmapped: false)
         td.usage = [.shaderRead, .shaderWrite]
@@ -827,6 +828,7 @@ do {
         var ctr = center; ce.setBytes(&ctr, length: 8, index: 2)
         var bd = band; ce.setBytes(&bd, length: 4, index: 3)
         var un = unit; ce.setBytes(&un, length: 4, index: 4)
+        var rep: Float = copies > 1 ? cell.y : 0; ce.setBytes(&rep, length: 4, index: 5)
         ce.dispatchThreads(MTLSize(width: tw, height: th, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         ce.endEncoding(); cb.commit(); cb.waitUntilCompleted()
         var v: [Float] = []   // attribute 1 = texcoord1 (sdf_texture uv) at the frame corners
@@ -918,6 +920,21 @@ do {
         print("Control Center \(label), texture variant 1 texel/point vs SDF variant: max \(d1)/255 -> \(d1 <= 8 ? "OK" : "FAIL")")
         if d1 > 8 { diffReport(t1, sImg); exit(1) }
     }
+    // Rounded rectangle with gradientOvalization 0 (menus, sidebars, panels): the SDF normal is the axis normal, so a ray
+    // along it runs parallel to the adjacent edge and never gets deeper than that edge. The short side estimated from such
+    // a ray shrank near the corners (2 x depth to the adjacent edge), bending the refraction there: a diagonal crease from
+    // every corner of Dock menus, context menus and the Settings sidebar (2026-11-30). Both variants must match.
+    do {
+        var u = makeUniforms()
+        withUnsafeBytes(of: SIMD2<Float>(96, 36)) { u.replaceSubrange(0..<8, with: $0) }
+        for i in 0..<4 { withUnsafeBytes(of: Float(8)) { u.replaceSubrange(32 + i * 4..<36 + i * 4, with: $0) } }
+        let sImg = render(sdfPath, full: full, quarter: quarter, uniforms: u)
+        for res in [Float(S), 1] {
+            let tImg = texRender(u, res: res), dr = maxDiff(sImg, tImg)
+            print("rounded rectangle 192x72, ovalization 0, \(Int(res)) texel/point: texture vs SDF variant max \(dr)/255 -> \(dr <= 4 ? "OK" : "FAIL")")
+            if dr > 4 { diffReport(tImg, sImg); exit(1) }
+        }
+    }
     // debugSize (constant 45): colors by the short side the adapter uses (< 64 red, 64-160 green, >= 160 blue), to see on
     // the real machine whether the texture variant estimates the short side differently from the SDF variant (Quick Look
     // turns from clear to frosted exactly when QuartzCore switches from SDF to texture). Harness capsule: 36 points -> red in both.
@@ -936,6 +953,16 @@ do {
         let ok = red(sdfDbg) && red(texDbg)
         print("debugSize: 36 point capsule red in SDF variant \(red(sdfDbg)), texture variant \(red(texDbg)) -> \(ok ? "OK" : "FAIL")")
         if !ok { exit(1) }
+        // The real sdf_texture is an atlas: other shapes sit a few texels away, and a shape can reach the texture border
+        // (sdf-capture 17, 18). The short side must come from this shape alone: a search that steps past the shape edge
+        // lands inside a neighbor and reports a far larger short side (the privacy indicator pill in Control Center
+        // flickered as the atlas changed, 2026-11-30). The 36 point capsule must stay red with neighbors 4 points away
+        // and when it is cut by the texture border.
+        let texFn = pso(try! ourLib.makeFunction(name: "gg27_glass_background_lpf", constantValues: fs), vertex: "harness_tex_vert")
+        let nearDbg = texRender(uniforms, path: texFn, margin: 2, copies: 4), clipDbg = texRender(uniforms, path: texFn, margin: -6)
+        let okAtlas = red(nearDbg) && red(clipDbg)
+        print("debugSize: 36 point capsule red with atlas neighbors 4 points away \(red(nearDbg)), cut by the texture border \(red(clipDbg)) -> \(okAtlas ? "OK" : "FAIL")")
+        if !okAtlas { exit(1) }
     }
     // sdf_texture center outside the shape (text textures, textures holding several shapes like the Spotlight bar): the
     // short side estimated from the texture center is 0, and a rectangular frame appeared around texture-variant glass.
@@ -1172,6 +1199,7 @@ do {
     var ctr = center; ce.setBytes(&ctr, length: 8, index: 2)
     var bd: Float = 0; ce.setBytes(&bd, length: 4, index: 3)
     var un: Float = 1; ce.setBytes(&un, length: 4, index: 4)
+    var rep: Float = 0; ce.setBytes(&rep, length: 4, index: 5)
     ce.dispatchThreads(MTLSize(width: td.width, height: td.height, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
     ce.endEncoding(); cb.commit(); cb.waitUntilCompleted()
     var v: [Float] = []

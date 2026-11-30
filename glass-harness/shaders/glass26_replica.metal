@@ -683,13 +683,26 @@ static float2 sdf_to_t1(float2 o, float4 dm, float2 a, float2 b, float2 c, float
 // midway sample, the ascending one through two samples farther from the minimum than the search error plus 1.5 texels.
 // 27 has an explicit short side (Environment.dimensions) and is exact; the branch intersection is equally exact for
 // capsules and rounded ends. Pixels outside the SDF region: 0. k: texels per point.
+// One ray is not enough for rounded rectangles: with gradientOvalization 0 the normal is the axis normal, the ray runs
+// parallel to the adjacent edge and bottoms out on a plateau at the depth of that edge, not at half the short side (the
+// short side shrank to 2 x that depth near every corner, bending the refraction: a diagonal crease from the corners of
+// menus and sidebars). So the next ray starts from the middle of the stretch where the previous one stayed at its
+// minimum (the plateau's midpoint, on the shape's midline along that ray; a V: its tip) along the normal there, until a
+// start already sits on the ridge. A rounded rectangle takes 2 rays from its edges and up to 6 from inside a rounded
+// corner, where the rays are slanted. Every value used is a depth sampled inside this shape, and no interior depth
+// exceeds half the short side, so the estimate can only fall short, never overshoot. Nothing is searched past the shape
+// edge: the texture is an atlas, a search stepping over the edge lands in a neighboring shape (measuring chords to the
+// edges made the privacy indicator pill in Control Center flicker as the atlas changed).
+// ponytail: about 60 sdf_texture samples per ray, 1 ray on capsules, 2 on rectangles with ovalization 0, up to 6 in
+// their corners; pass the short side in a uniform if this shows up in frame time.
 static float sdf_along(texture2d<float> sdft, float2 t1, float2 n, float r, float4 dm, float2 a, float2 b, float2 c, float2 e) {
     float4 q = sdft.sample(kSdfSmp, t1 + sdf_to_t1(-n * r, dm, a, b, c, e), level(0));
     return q.w <= 1e-4 ? 1e4 : q.x;
 }
-static float glass_size_tex(texture2d<float> sdft, float2 t1, float4 s, float4 dm, float2 a, float2 b, float2 c, float2 e,
-                            float k) {
-    if (s.w <= 1e-4 || dot(s.yz, s.yz) < 1e-6) return 0;
+/// Minimum of the SDF along the inward normal ray from t1 (sample s). rc: the middle of the stretch where the ray stays
+/// at that minimum (a V: the tip; a plateau: its midpoint).
+static float sdf_ray_min(texture2d<float> sdft, float2 t1, float4 s, float4 dm, float2 a, float2 b, float2 c, float2 e,
+                         float k, thread float &rc) {
     float2 n = normalize(s.yz);
     float lo = 0, mid = 1, prev = s.x, cur = sdf_along(sdft, t1, n, 1, dm, a, b, c, e);
     while (cur < prev && mid < 2048) {   // bracket the minimum in [lo, 2 mid]
@@ -704,7 +717,25 @@ static float glass_size_tex(texture2d<float> sdft, float2 t1, float4 s, float4 d
         if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - g * (hi - lo); f1 = sdf_along(sdft, t1, n, x1, dm, a, b, c, e); }
         else         { lo = x1; x1 = x2; f1 = f2; x2 = lo + g * (hi - lo); f2 = sdf_along(sdft, t1, n, x2, dm, a, b, c, e); }
     }
-    float rm = f1 < f2 ? x1 : x2, fm = fmin(fmin(f1, f2), s.x);
+    float rm = f1 < f2 ? x1 : x2, fs = fmin(f1, f2);
+    float fm = fmin(fs, s.x);
+    // Both ends of the stretch level with the minimum. The SDF is convex along the ray, so the stretch is one interval
+    // around rm: bisect its start in [0, rm], double a step past rm until the level is left, bisect its end. "Level" is
+    // equality, not "at most": a doubling step that jumps the edge into a neighboring atlas shape is not level.
+    const float eps = 0.02;
+    float s0 = 0, s1 = rm;
+    for (int i = 0; i < 12; ++i) {
+        float m = 0.5 * (s0 + s1);
+        if (fabs(sdf_along(sdft, t1, n, m, dm, a, b, c, e) - fs) < eps) s1 = m; else s0 = m;
+    }
+    float e0 = rm, st = 1;
+    while (st < 4096 && fabs(sdf_along(sdft, t1, n, rm + st, dm, a, b, c, e) - fs) < eps) { e0 = rm + st; st *= 2; }
+    float e1 = rm + st;
+    for (int i = 0; i < 12; ++i) {
+        float m = 0.5 * (e0 + e1);
+        if (fabs(sdf_along(sdft, t1, n, m, dm, a, b, c, e) - fs) < eps) e0 = m; else e1 = m;
+    }
+    rc = 0.5 * (s1 + e0);
     float h = (hi - lo) + 1.5 / k, rl = 0.5 * rm;
     if (rm > 2 * h) {   // pixels near the minimum (deep inside, no refraction) keep the smallest sample
         float fl = sdf_along(sdft, t1, n, rl, dm, a, b, c, e);
@@ -713,7 +744,30 @@ static float glass_size_tex(texture2d<float> sdft, float2 t1, float4 s, float4 d
         float r0 = (s.x - fr1 + m2 * (rm + h)) / (m1 + m2), fv = s.x - m1 * r0;
         // The intersection is valid when both branches slope the right way, lie in the SDF region (empty texel = 1e4)
         // and the minimum falls between the two sample groups.
-        if (m1 > 0 && m2 > 0 && fl < 1e3 && fr2 < 1e3 && r0 > rl && r0 < rm + h && isfinite(fv)) fm = fmin(fm, fv);
+        // The intersection only undoes the rounding of the tip (half a texel, plus the search error): a profile with a
+        // kink in the descending branch (rays through a rounded corner of a rectangle) extrapolates far below the real
+        // minimum, hence the clamp at 1 texel (0.5 fails "Control Center a = 0, texture variant 1 texel/point").
+        if (m1 > 0 && m2 > 0 && fl < 1e3 && fr2 < 1e3 && r0 > rl && r0 < rm + h && isfinite(fv)) fm = fmin(fm, fmax(fv, fm - 1.0));
+    }
+    return fm;
+}
+static float glass_size_tex(texture2d<float> sdft, float2 t1, float4 s, float4 dm, float2 a, float2 b, float2 c, float2 e,
+                            float k) {
+    if (s.w <= 1e-4) return 0;
+    // No normal inside the shape: the pixel samples exactly between two texels with opposite normals, it is on the
+    // midline and its own depth is half the short side (returning 0 drew a faint line down the middle of tall menus
+    // whose sdf_texture sits half a texel off the pixel grid).
+    if (dot(s.yz, s.yz) < 1e-6) return fmax(-2 * s.x, 0.0);
+    float rc;
+    float fm = sdf_ray_min(sdft, t1, s, dm, a, b, c, e, k, rc);
+    for (int i = 0; i < 5; ++i) {
+        t1 += sdf_to_t1(-normalize(s.yz) * rc, dm, a, b, c, e);
+        s = sdft.sample(kSdfSmp, t1, level(0));
+        if (s.w <= 1e-4 || s.x >= 0 || dot(s.yz, s.yz) < 1e-6) break;
+        // Already on the ridge (capsule midline, circle center): one point further the SDF rises, nothing to gain. Level
+        // is not a reason to stop: a start on a corner bisector sits on the plateau of the ray along either edge normal.
+        if (sdf_along(sdft, t1, normalize(s.yz), 1, dm, a, b, c, e) > s.x + 0.02) break;
+        fm = fmin(fm, sdf_ray_min(sdft, t1, s, dm, a, b, c, e, k, rc));
     }
     return fmax(-2 * fm, 0.0);
 }
@@ -758,9 +812,12 @@ static float4 base27_tex(float2 t0, float2 t1, texture2d<float> sdft, GlassBackg
 kernel void harness_bake_sdf(texture2d<float, access::write> out [[texture(0)]],
                              constant SdfFragmentUniforms& s [[buffer(0)]], constant float4& box [[buffer(1)]],
                              constant float2& ctr [[buffer(2)]], constant float& band [[buffer(3)]],
-                             constant float& unit [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+                             constant float& unit [[buffer(4)]], constant float& repeat_y [[buffer(5)]],
+                             uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
     float2 p = box.xy + (float2(gid) + 0.5) / float2(out.get_width(), out.get_height()) * box.zw;
+    // repeat_y > 0: the shape repeats every repeat_y points down the texture, like neighboring shapes in QuartzCore's atlas.
+    if (repeat_y > 0) p.y = box.y + fmod(p.y - box.y, repeat_y);
     float4 v = compute_sdf_with_mode(float2(p.x - ctr.x, ctr.y - p.y), int(s.arg.z), s);
     // band > 0: only write the SDF within |d| <= band around the edge, leave the rest empty (0) as QuartzCore textures may.
     bool empty = band > 0 && fabs(v.x) > band;
