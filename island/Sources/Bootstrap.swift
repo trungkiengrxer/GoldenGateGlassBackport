@@ -104,9 +104,14 @@ final class IslandHost {
     let panel: IslandPanel
     let activities: ActivityRegistry
     private var activityServer: ActivityServer?
+    private var timerClient: TimerActivityClient?
+    private let lockScreenSpace = LockScreenSpace()
+    private var lockObserver: LockScreenObserver?
+    private var lockMode: LockScreenMode = .unlocked
     private var clientExpanded: String?
     private var clientViews: [String: [ActivityVariant: LayerHostView]] = [:]
     private var clientCompactViews: (leading: NSView, trailing: NSView?)?
+    private var clientCompactSizes: (CGSize, CGSize?)?
     private var clientExpandedView: NSView?
     private var controller = IslandController()
     private var shown = Shown.none
@@ -159,6 +164,19 @@ final class IslandHost {
         activities.onChange = { [weak self] in self?.render() }
         activityServer = ActivityServer(registry: activities, names: ActivityServer.defaultNames)
         if activityServer == nil { log.error("ActivityServer unavailable: client activities disabled") }
+        let tc = TimerActivityClient(registry: activities, sensorHeight: p.geometry.sensor.height)
+        tc.onAutoExpand = { [weak self] id in
+            guard let self else { return }
+            self.clientExpanded = id
+            self.render()
+        }
+        timerClient = tc
+        let lo = LockScreenObserver()
+        lockMode = lo.mode
+        lo.onChange = { [weak self] mode, isDebug in self?.lockModeChanged(mode, isDebug: isDebug) }
+        lockObserver = lo
+        if lo.mode.shouldDelegateToLockSpace { lockScreenSpace.delegate(windowNumber: p.windowNumber) }
+        else if lo.mode.shouldHideIsland { p.orderOut(nil) }
         if source == nil { log.error("MediaRemote unavailable: Now Playing disabled") }
         source?.onChange = { [weak self] state in
             guard let self else { return }
@@ -245,6 +263,7 @@ final class IslandHost {
 
     /// screencaptureui 26.6 stops on its documented shortcut Command-Control-Esc (string " to stop screen recording", RE 22.10).
     private func stopScreenRecording() {
+        guard LockScreenPolicy.allowsAction(.stopRecording, mode: lockMode) else { return }
         let src = CGEventSource(stateID: .hidSystemState)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)   // kVK_Escape
@@ -254,9 +273,43 @@ final class IslandHost {
     }
 
     private func openAirDropFile() {
+        guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode) else { return }
         guard let url = airDropMonitor?.lastFile else { return }
         NSWorkspace.shared.open(url)
         airDropChanged(nil)
+    }
+
+    private func clientBundleID(for element: Passive) -> String? {
+        guard case let .client(id) = element else { return nil }
+        return activities.activities.first { $0.id == id }?.bundleID
+    }
+
+    private func lockModeChanged(_ newMode: LockScreenMode, isDebug: Bool) {
+        lockMode = newMode
+        if !isDebug {
+            if newMode.shouldHideIsland {
+                lockScreenSpace.undelegate(windowNumber: panel.windowNumber)
+                panel.orderOut(nil)
+            } else if newMode.shouldDelegateToLockSpace {
+                lockScreenSpace.delegate(windowNumber: panel.windowNumber)
+                panel.orderFrontRegardless()
+            } else {
+                lockScreenSpace.undelegate(windowNumber: panel.windowNumber)
+                panel.level = .statusBar
+                panel.orderFrontRegardless()
+            }
+        }
+        if airDropExpanded && LockScreenPolicy.shouldCollapseOnLock(expanded: .airDrop, bundleID: nil, mode: newMode) {
+            airDropExpanded = false
+        }
+        if let m = mediaExpanded, LockScreenPolicy.shouldCollapseOnLock(expanded: .media(m), bundleID: nil, mode: newMode) {
+            mediaExpanded = nil
+        }
+        if let cid = clientExpanded,
+           LockScreenPolicy.shouldCollapseOnLock(expanded: .client(cid), bundleID: clientBundleID(for: .client(cid)), mode: newMode) {
+            clientExpanded = nil
+        }
+        render()
     }
 
     /// Low battery banner button; the resulting NSProcessInfoPowerStateDidChange re-presents the banner.
@@ -297,14 +350,20 @@ final class IslandHost {
         let liveClientIDs = Set(activities.activities.map(\.id))
         clientViews = clientViews.filter { liveClientIDs.contains($0.key) }
         if let ce = clientExpanded, !liveClientIDs.contains(ce) { clientExpanded = nil }
-        guard let p = controller.presentation else {
+        if lockMode.shouldHideIsland { return }
+        guard let p = controller.presentation, LockScreenPolicy.allowsBannerDisplay(mode: lockMode) else {
             // A finished AirDrop takes the island as the prominent ReadyForOpen (RE s21.3), never split. An element the
             // user expanded outranks the split (RE 22.20).
             let activeMedia = effectiveMedia
-            let expanded = userExpandedElement(airDrop: airDrop != nil, airDropExpanded: airDropExpanded, media: activeMedia,
-                                               mediaExpanded: mediaExpanded, nowPlayingExpanded: presence.mode == .expanded,
-                                               clientIDs: activities.activities.map(\.id), clientExpanded: clientExpanded)
-            if let a = airDrop, a.isFinished || expanded == .airDrop {
+            let rawExpanded = userExpandedElement(airDrop: airDrop != nil, airDropExpanded: airDropExpanded, media: activeMedia,
+                                                  mediaExpanded: mediaExpanded, nowPlayingExpanded: presence.mode == .expanded,
+                                                  clientIDs: activities.activities.map(\.id), clientExpanded: clientExpanded)
+            let expanded = rawExpanded.flatMap {
+                LockScreenPolicy.allowsUserExpansion($0, bundleID: clientBundleID(for: $0), mode: lockMode) ? $0 : nil
+            }
+            let allowAirDropReady = airDrop?.isFinished == true
+                && LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: lockMode)
+            if let a = airDrop, allowAirDropReady || expanded == .airDrop {
                 renderAirDrop(a)
             } else if case let .media(m)? = expanded {
                 renderMedia(m)
@@ -317,10 +376,16 @@ final class IslandHost {
             } else {
                 // 2 -> 1 (an element ended): merge through the neutral pill [I: iOS 0qW-LOgZU44-178, no Mac footage].
                 if case .split = shown { pendingThrough = true }
-                if let a = airDrop { renderAirDrop(a) }
-                else if let m = activeMedia.first { renderMedia(m) }
-                else if let c = activities.activities.first { renderClient(c) }
-                else { renderNowPlaying() }
+                if let first = passiveElements.first {
+                    switch first {
+                    case .airDrop: if let a = airDrop { renderAirDrop(a) }
+                    case let .media(m): renderMedia(m)
+                    case let .client(id): if let c = activities.activities.first(where: { $0.id == id }) { renderClient(c) }
+                    case .nowPlaying: renderNowPlaying()
+                    }
+                } else {
+                    renderNowPlaying()
+                }
             }
             reportClientModes()
             schedule()
@@ -408,10 +473,14 @@ final class IslandHost {
 
     /// Passive elements in rank order: AirDrop > system activities > client activities > Now Playing [I].
     private var passiveElements: [Passive] {
-        (airDrop != nil ? [.airDrop] : [])
+        let raw: [Passive] = (airDrop != nil ? [.airDrop] : [])
             + effectiveMedia.map { .media($0) }
             + activities.activities.map { .client($0.id) }
             + (presence.mode != nil ? [.nowPlaying] : [])
+        return raw.filter {
+            LockScreenPolicy.allowsDisplay($0, bundleID: clientBundleID(for: $0),
+                                           isAirDropFinished: airDrop?.isFinished == true, mode: lockMode)
+        }
     }
 
     /// Shows a passive state; another primary element than last time goes through the inert pill (throughInert,
@@ -481,7 +550,8 @@ final class IslandHost {
         }
     }
 
-    private func clientView(for a: ClientActivity, variant: ActivityVariant) -> LayerHostView? {
+    private func clientView(for a: ClientActivity, variant: ActivityVariant) -> NSView? {
+        if a.id == timerClient?.activityID { return timerClient?.view(for: variant) }
         guard let s = a.surfaces[variant], s.contextID != 0 else { return nil }
         let size = CGSize(width: s.width, height: s.height)
         if let existing = clientViews[a.id]?[variant], existing.contextID == s.contextID, existing.frame.size == size {
@@ -507,8 +577,10 @@ final class IslandHost {
         let h = panel.geometry.sensor.height
         let l: NSView = clientView(for: a, variant: .compactLeading) ?? NSView(frame: CGRect(x: 0, y: 0, width: 1, height: h))
         let t = clientView(for: a, variant: .compactTrailing)
-        if shown == .client(a.id), clientCompactViews?.leading === l, clientCompactViews?.trailing === t { return }
+        if shown == .client(a.id), clientCompactViews?.leading === l, clientCompactViews?.trailing === t,
+           clientCompactSizes?.0 == l.frame.size, clientCompactSizes?.1 == t?.frame.size { return }
         clientCompactViews = (l, t)
+        clientCompactSizes = (l.frame.size, t?.frame.size)
         showPassive(.compact(leading: l, trailing: t), primary: .client(a.id))
         shown = .client(a.id)
     }
@@ -522,6 +594,7 @@ final class IslandHost {
             case let .split(p, adj) where p == .client(a.id) || adj == .client(a.id): mode = .minimal
             default: mode = .hidden
             }
+            if a.id == timerClient?.activityID { timerClient?.setMode(mode) }
             activities.report(mode: mode, activityID: a.id)
         }
     }
@@ -713,6 +786,23 @@ final class IslandHost {
             nowPlaying.update(.init(info: info, isPlaying: true, bundleID: "com.apple.Music"))
             presence.update(hasTrack: true, isPlaying: true, now: now)
             render()
+        case "timer":   // timer <remaining_s> [duration_s] [running|paused|firing] [title]
+            let rem = Double(arg(1)) ?? 300
+            let dur = Double(arg(2)) ?? max(rem, 300)
+            let phaseStr = arg(3)
+            let phase: TimerPhase = phaseStr == "paused" ? .paused : (phaseStr == "firing" ? .firing : .running)
+            let title = arg(4).isEmpty ? "Timer" : arg(4)
+            timerClient?.setDebugTimer(duration: dur, remaining: rem, phase: phase, title: title)
+        case "timer-stop":
+            timerClient?.clearDebugTimer()
+        case "lock":   // lock unlocked|locked|blackshield|screenoff|clear
+            switch arg(1) {
+            case "locked", "1": lockObserver?.setDebugOverride(.lockedLogin)
+            case "blackshield": lockObserver?.setDebugOverride(.blackshield)
+            case "screenoff": lockObserver?.setDebugOverride(.screenOff)
+            case "unlocked", "0": lockObserver?.setDebugOverride(.unlocked)
+            default: lockObserver?.setDebugOverride(nil)
+            }
         case "hover": hover(arg(1) == "1")
         case "click": drag(CGPoint(x: Double(arg(1)) ?? 0, y: Double(arg(2)) ?? 0), .began)
         case "drag":   // drag <x> <y> began|changed|ended
@@ -795,9 +885,10 @@ final class IslandHost {
                     ? airDropTrailing.flatMap { t in airDropLeading.map { AirDropMetrics.compactRingFrame(trailingSize: t.frame.size).contains(t.convert(p, from: $0)) } }
                     : airDropExpandedView.map { AirDropMetrics.expandedRingFrame(in: $0.frame.size).contains(p) }
                 if onRing == true {
-                    airDropMonitor?.cancel()
+                    if LockScreenPolicy.allowsAction(.openFile, mode: lockMode) { airDropMonitor?.cancel() }
                     return
                 }
+                guard airDropExpanded || LockScreenPolicy.allowsUserExpansion(.airDrop, bundleID: nil, mode: lockMode) else { return }
                 airDropExpanded.toggle()
                 render()
                 return
@@ -805,10 +896,12 @@ final class IslandHost {
                 if AirDropMetrics.openButtonFrame(in: airDropReadySize).contains(p) { openAirDropFile() }
                 return
             case let .media(m) where m == .screenRecording || m == .voiceMemos:   // click opens expanded (RE 22.10)
+                guard LockScreenPolicy.allowsUserExpansion(.media(m), bundleID: nil, mode: lockMode) else { return }
                 mediaExpanded = m
                 render()
                 return
             case let .client(id):
+                guard LockScreenPolicy.allowsUserExpansion(.client(id), bundleID: clientBundleID(for: .client(id)), mode: lockMode) else { return }
                 if let views = clientCompactViews {
                     if let t = views.trailing {
                         let tp = convertTopLeft(p, from: views.leading, to: t)
@@ -825,6 +918,9 @@ final class IslandHost {
                 render()
                 return
             case let .clientExpanded(id):
+                if id == timerClient?.activityID, timerClient?.handleExpandedTap(at: p) == true {
+                    return
+                }
                 activities.reportTap(activityID: id, variant: .expanded, point: p)
                 clientExpanded = nil
                 render()
@@ -832,7 +928,8 @@ final class IslandHost {
             case let .split(primary, adjunct):   // RE 22.20: the clicked container expands in place
                 let adjunctPoint = splitViews.map { convertTopLeft(p, from: $0.primary, to: $0.adjunct) }
                 let onAdjunct = splitViews.flatMap { sv in adjunctPoint.map { sv.adjunct.bounds.contains($0) } } ?? false
-                guard let e = splitExpansionTarget(onAdjunct: onAdjunct, primary: primary, adjunct: adjunct) else { return }
+                guard let e = splitExpansionTarget(onAdjunct: onAdjunct, primary: primary, adjunct: adjunct),
+                      LockScreenPolicy.allowsUserExpansion(e, bundleID: clientBundleID(for: e), mode: lockMode) else { return }
                 switch e {
                 case .airDrop: airDropExpanded = true
                 case let .media(m): mediaExpanded = m
@@ -849,6 +946,7 @@ final class IslandHost {
                 return
             case .mediaExpanded(.screenRecording):
                 if let v = recordingExpandedView, ScreenRecordingMetrics.stopButtonFrame(in: v.frame.size).contains(p) {
+                    guard LockScreenPolicy.allowsAction(.stopRecording, mode: lockMode) else { return }
                     v.rootView = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: panel.geometry.sensor.height,
                                                          stopPressed: true)
                     stopScreenRecording()
@@ -859,6 +957,7 @@ final class IslandHost {
                 return
             case .mediaExpanded(.voiceMemos):
                 if let v = voiceMemosExpandedView, VoiceMemosMetrics.stopButtonFrame(in: v.frame.size).contains(p) {
+                    guard LockScreenPolicy.allowsAction(.stopVoiceMemos, mode: lockMode) else { return }
                     VoiceMemosStopper.stop()   // App Intent through WorkflowKit (VoiceMemosStop.swift)
                 } else {
                     mediaExpanded = nil

@@ -13,6 +13,10 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/airdrop-tests $
 $b/airdrop-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activities-tests ${here:h}/Sources/*.swift(N) $here/activities-tests.swift
 $b/activities-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/timer-tests ${here:h}/Sources/*.swift(N) $here/timer-tests.swift
+$b/timer-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lockscreen-tests ${here:h}/Sources/*.swift(N) $here/lockscreen-tests.swift
+$b/lockscreen-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activity-tests ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/activity-tests.swift
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.ggisland.client</string></dict></plist>' > $b/activity-sandbox-Info.plist
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/><key>com.apple.security.application-groups</key><array><string>group.test.ggisland</string></array></dict></plist>' > $b/activity-sandbox.ent

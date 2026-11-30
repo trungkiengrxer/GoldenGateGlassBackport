@@ -11,6 +11,8 @@ A standalone test app that shows the macOS 27.3 Dynamic Island (MenuBarAgent `Ce
 | `tools/cc-once.sh` | loads `GGIsland.dylib` into ControlCenter for one launch (`sudo launchctl debug`, then restart); `cc-once.sh restore` restarts it without the bridge. Nothing is installed |
 | `tests/tests.swift`, `tests/run-tests.sh` | window-free tests |
 | `Sources/ActivityWire.swift`, `ActivityRegistry.swift`, `ActivityServer.swift`, `LayerHostView.swift` | Island Activity API host side (CFMessagePort server, surface clamp, CALayerHost views) |
+| `Sources/TimerActivity.swift` | Clock Timer Live Activity (27.3 `ClockAngel` layout/metrics, 26.6 `MobileTimer` `MTTimerManager` observer, in-process `ActivityRegistry` client; disable rolling digit transition with `defaults write -g GGIsland.timerNumericTransition -bool NO`) |
+| `Sources/LockScreen.swift` | Lock screen support (27.3 `LockScreenStateObserver` state machine, lock-screen interaction/security policy, 26.6 SkyLight space level 400 delegation) |
 | `ClientKit/` | client library (`IslandActivityKit`, `IslandActivity`) apps compile to publish Live Activities |
 | `demo-client/main.swift` | `IslandClientDemo.app`, standalone client activity demo |
 | `build.sh` | builds `build/GGIsland.dylib`, `build/IslandDemo.app` and `build/IslandClientDemo.app` |
@@ -66,4 +68,4 @@ Mac Catalyst apps (which load `iOSSupport/SwiftUI` without `NSHostingView`) can 
 
 **Sandbox:** non-sandboxed apps connect to `com.goldengate.island.api`. Sandboxed apps cannot look up arbitrary Mach names; they need either an app group whose alias (`<group>.com.goldengate.island.api`) the island registers in `ActivityServer.defaultNames`, or the entitlement `com.apple.security.temporary-exception.mach-lookup.global-name = com.goldengate.island.api`.
 
-**Non-goals (v1):** interactive SwiftUI controls inside hosted layers (taps are delivered as variant + top-left point for client hit-testing), lock screen presentation, multiple displays, banner/alerting takeover, and cross-process identity verification.
+**Non-goals (v1):** interactive SwiftUI controls inside hosted layers (taps are delivered as variant + top-left point for client hit-testing), multiple displays, banner/alerting takeover for third-party clients, and cross-process identity verification.
