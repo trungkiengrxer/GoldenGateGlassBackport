@@ -243,6 +243,7 @@ enum PrivacyIndicatorMetrics {
 }
 
 struct IslandGeometry {
+    static let maximumExpandedWidth = K.maximumExpandedWidth
     let screen: CGRect
     let scale: CGFloat
     let sensor: CGRect

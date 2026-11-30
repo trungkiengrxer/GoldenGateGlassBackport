@@ -50,7 +50,7 @@ public func ggIslandStart() {
     log.info("island host started")
 }
 
-enum PassiveElement: Equatable { case airDrop, media(MediaActivity), nowPlaying }
+enum PassiveElement: Equatable { case airDrop, media(MediaActivity), nowPlaying, client(String) }
 
 /// RE 22.20: a click (or long press) on either split container requests that element's expansion (expandRequested ->
 /// prominence userExpanded); it becomes the primary expanded in place, the other recombines into it. The AV module has
@@ -63,11 +63,11 @@ func splitExpansionTarget(onAdjunct: Bool, primary: PassiveElement, adjunct: Pas
 
 /// RE 22.25 (3): while the primary is expanded only consequential elements (AirDropUI, screencaptureui in the static
 /// ElementBundlePolicy table 0x1006d98f8) and the AV module (avModuleAnchored, 0x1000d9c88) stay beside it as the adjunct;
-/// the rest (Now Playing systemExperience, Voice Memos ordinary) recombine into the body (footage 5c.1 vs 5c.3).
+/// the rest (Now Playing systemExperience, Voice Memos and client activities ordinary) recombine into the body (footage 5c.1 vs 5c.3).
 func adjunctBesideExpanded(_ e: PassiveElement) -> Bool {
     switch e {
     case .airDrop, .media(.screenRecording), .media(.av): return true
-    case .media(.voiceMemos), .nowPlaying: return false
+    case .media(.voiceMemos), .nowPlaying, .client: return false
     }
 }
 
@@ -78,11 +78,17 @@ func adjunctBesideExpanded(expanded: PassiveElement, elements: [PassiveElement])
     elements.first { $0 != expanded && adjunctBesideExpanded($0) }
 }
 
+/// Drops built-in Voice Memos media element when Voice Memos is already providing a live client activity.
+func effectiveMediaActivities(_ media: [MediaActivity], clientBundles: [String]) -> [MediaActivity] {
+    clientBundles.contains("com.apple.VoiceMemos") ? media.filter { $0 != .voiceMemos } : media
+}
+
 /// The element the user expanded, while it is still present; it outranks the split (RE 22.20).
 func userExpandedElement(airDrop: Bool, airDropExpanded: Bool, media: [MediaActivity], mediaExpanded: MediaActivity?,
-                         nowPlayingExpanded: Bool) -> PassiveElement? {
+                         nowPlayingExpanded: Bool, clientIDs: [String] = [], clientExpanded: String? = nil) -> PassiveElement? {
     if airDrop && airDropExpanded { return .airDrop }
     if let m = mediaExpanded, media.contains(m) { return .media(m) }
+    if let c = clientExpanded, clientIDs.contains(c) { return .client(c) }
     return nowPlayingExpanded ? .nowPlaying : nil
 }
 
@@ -92,10 +98,16 @@ final class IslandHost {
     /// What the panel currently shows: a momentary banner (volume/brightness/Focus) or Now Playing.
     private enum Shown: Equatable { case none, momentary(Presentation), nowPlaying(NowPlayingPresence.Mode), airDrop,
                                        airDropExpanded, airDropReady, media(MediaActivity), mediaExpanded(MediaActivity),
-                                       split(Passive, Passive) }
+                                       client(String), clientExpanded(String), split(Passive, Passive) }
     private typealias Passive = PassiveElement
 
     let panel: IslandPanel
+    let activities: ActivityRegistry
+    private var activityServer: ActivityServer?
+    private var clientExpanded: String?
+    private var clientViews: [String: [ActivityVariant: LayerHostView]] = [:]
+    private var clientCompactViews: (leading: NSView, trailing: NSView?)?
+    private var clientExpandedView: NSView?
     private var controller = IslandController()
     private var shown = Shown.none
     private var slider: SliderModel?
@@ -121,9 +133,6 @@ final class IslandHost {
     private let mediaMonitor = MediaStatusMonitor()
     private var media: [MediaActivity] = []
     private var voiceMemosTrailing: NSHostingView<VoiceMemosCompactTrailing>?
-    private let voiceMemosLevels = VoiceMemosLevelsMonitor()   // slices from GGApp inside Voice Memos (RE 22.22)
-    private var voiceMemosLeading: NSHostingView<VoiceMemosCompactLeading>?
-    private var voiceMemosMinimal: NSHostingView<VoiceMemosMinimal>?
     private var voiceMemosTimer: Timer?
     private var voiceMemosStart: Date?
     private var voiceMemosExpandedView: NSHostingView<VoiceMemosExpanded>?
@@ -137,10 +146,19 @@ final class IslandHost {
     private var pendingThrough: Bool?       // throughInert for the next passive show, set by the transition that knows it
 
     init(screen: NSScreen) {
-        panel = IslandPanel(screen: screen)
+        let p = IslandPanel(screen: screen)
+        panel = p
+        activities = ActivityRegistry {
+            let h = Double(p.geometry.sensor.height)
+            return HostMetrics(compactMaxWidth: 112, compactHeight: h, minimalMaxWidth: 45, minimalHeight: h,
+                               expandedMaxWidth: Double(IslandGeometry.maximumExpandedWidth))
+        }
         panel.orderFrontRegardless()
         panel.onHover = { [weak self] in self?.hover($0) }
         panel.onDrag = { [weak self] in self?.drag($0, $1) }
+        activities.onChange = { [weak self] in self?.render() }
+        activityServer = ActivityServer(registry: activities, names: ActivityServer.defaultNames)
+        if activityServer == nil { log.error("ActivityServer unavailable: client activities disabled") }
         if source == nil { log.error("MediaRemote unavailable: Now Playing disabled") }
         source?.onChange = { [weak self] state in
             guard let self else { return }
@@ -149,13 +167,6 @@ final class IslandHost {
             self.render()
         }
         source?.refresh()
-        voiceMemosLevels.onChange = { [weak self] levels in
-            guard let self else { return }
-            let h = self.panel.geometry.sensor.height
-            self.voiceMemosLeading?.rootView = VoiceMemosCompactLeading(levels: levels, sensorHeight: h)
-            self.voiceMemosMinimal?.rootView = VoiceMemosMinimal(levels: levels)
-            self.voiceMemosExpandedView?.rootView = VoiceMemosExpanded(levels: levels, seconds: self.voiceMemosSeconds)
-        }
         PowerSource.observe { [weak self] in self?.powerChanged() }
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.powerChanged()
@@ -283,15 +294,22 @@ final class IslandHost {
     }
 
     private func render() {
+        let liveClientIDs = Set(activities.activities.map(\.id))
+        clientViews = clientViews.filter { liveClientIDs.contains($0.key) }
+        if let ce = clientExpanded, !liveClientIDs.contains(ce) { clientExpanded = nil }
         guard let p = controller.presentation else {
             // A finished AirDrop takes the island as the prominent ReadyForOpen (RE s21.3), never split. An element the
             // user expanded outranks the split (RE 22.20).
-            let expanded = userExpandedElement(airDrop: airDrop != nil, airDropExpanded: airDropExpanded, media: media,
-                                               mediaExpanded: mediaExpanded, nowPlayingExpanded: presence.mode == .expanded)
+            let activeMedia = effectiveMedia
+            let expanded = userExpandedElement(airDrop: airDrop != nil, airDropExpanded: airDropExpanded, media: activeMedia,
+                                               mediaExpanded: mediaExpanded, nowPlayingExpanded: presence.mode == .expanded,
+                                               clientIDs: activities.activities.map(\.id), clientExpanded: clientExpanded)
             if let a = airDrop, a.isFinished || expanded == .airDrop {
                 renderAirDrop(a)
             } else if case let .media(m)? = expanded {
                 renderMedia(m)
+            } else if case let .client(id)? = expanded, let c = activities.activities.first(where: { $0.id == id }) {
+                renderClient(c)
             } else if expanded == .nowPlaying {
                 renderNowPlaying()
             } else if let (p, a) = splitPair(passiveElements, hasMinimal: { _ in true }) {
@@ -299,8 +317,12 @@ final class IslandHost {
             } else {
                 // 2 -> 1 (an element ended): merge through the neutral pill [I: iOS 0qW-LOgZU44-178, no Mac footage].
                 if case .split = shown { pendingThrough = true }
-                if let a = airDrop { renderAirDrop(a) } else if let m = media.first { renderMedia(m) } else { renderNowPlaying() }
+                if let a = airDrop { renderAirDrop(a) }
+                else if let m = activeMedia.first { renderMedia(m) }
+                else if let c = activities.activities.first { renderClient(c) }
+                else { renderNowPlaying() }
             }
+            reportClientModes()
             schedule()
             return
         }
@@ -353,6 +375,7 @@ final class IslandHost {
             }
         }
         shown = .momentary(p)
+        reportClientModes()
         schedule()
     }
 
@@ -367,11 +390,10 @@ final class IslandHost {
             voiceMemosStart = nil
         } else if voiceMemosStart == nil {
             voiceMemosStart = Date()
-            voiceMemosLevels.reset()
             voiceMemosTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 self.voiceMemosTrailing?.rootView = VoiceMemosCompactTrailing(seconds: self.voiceMemosSeconds)
-                self.voiceMemosExpandedView?.rootView = VoiceMemosExpanded(levels: self.voiceMemosLevels.levels, seconds: self.voiceMemosSeconds)
+                self.voiceMemosExpandedView?.rootView = VoiceMemosExpanded(levels: [], seconds: self.voiceMemosSeconds)
             }
         }
         media = m
@@ -380,9 +402,16 @@ final class IslandHost {
 
     private var voiceMemosSeconds: Int { voiceMemosStart.map { Int(Date().timeIntervalSince($0)) } ?? 0 }
 
-    /// Passive elements in rank order: AirDrop > system activities > Now Playing [I].
+    private var effectiveMedia: [MediaActivity] {
+        effectiveMediaActivities(media, clientBundles: activities.activities.map(\.bundleID))
+    }
+
+    /// Passive elements in rank order: AirDrop > system activities > client activities > Now Playing [I].
     private var passiveElements: [Passive] {
-        (airDrop != nil ? [.airDrop] : []) + media.map { .media($0) } + (presence.mode != nil ? [.nowPlaying] : [])
+        (airDrop != nil ? [.airDrop] : [])
+            + effectiveMedia.map { .media($0) }
+            + activities.activities.map { .client($0.id) }
+            + (presence.mode != nil ? [.nowPlaying] : [])
     }
 
     /// Shows a passive state; another primary element than last time goes through the inert pill (throughInert,
@@ -410,7 +439,7 @@ final class IslandHost {
             } else {
                 let size = VoiceMemosMetrics.expandedSize
                 let v = (steady ? voiceMemosExpandedView : nil)
-                    ?? NSHostingView(rootView: VoiceMemosExpanded(levels: voiceMemosLevels.levels, seconds: voiceMemosSeconds))
+                    ?? NSHostingView(rootView: VoiceMemosExpanded(levels: [], seconds: voiceMemosSeconds))
                 v.frame.size = size
                 voiceMemosExpandedView = v
                 showPassive(.expanded(v, size: size, type: nil, shape: .liveActivity, adjunct: expandedAdjunctView(beside: .media(m))), primary: .media(m))
@@ -430,9 +459,8 @@ final class IslandHost {
             t.frame.size = CGSize(width: t.fittingSize.width, height: h)
             voiceMemosTrailing = t
             let w = VoiceMemosMetrics.waveformWidth(slices: VoiceMemosMetrics.compactSlices)
-            let l = NSHostingView(rootView: VoiceMemosCompactLeading(levels: voiceMemosLevels.levels, sensorHeight: h))
+            let l = NSHostingView(rootView: VoiceMemosCompactLeading(levels: [], sensorHeight: h))
             l.frame.size = CGSize(width: w, height: h)
-            voiceMemosLeading = l
             showPassive(.compact(leading: l, trailing: t), primary: .media(m))
         case .av:
             showPassive(.minimal(minimalView(m), edge: .trailing), primary: .media(m))   // AV module on the trailing side (RE s22.7)
@@ -446,8 +474,55 @@ final class IslandHost {
         switch e {
         case .airDrop: return hosted(AirDropMinimal(), size: AirDropMetrics.minimalSize(sensorHeight: h))
         case let .media(m): return minimalView(m)
+        case let .client(id):
+            return activities.activities.first { $0.id == id }.flatMap { clientView(for: $0, variant: .minimal) }
         case .nowPlaying:   // obstruction a minimal scene receives is not read [?]: the sensor's, as compact
             return hosted(NowPlayingMinimal(model: nowPlaying, sensorHeight: h), size: NowPlayingMetrics.minimalSize(sensorHeight: h, obstructed: true))
+        }
+    }
+
+    private func clientView(for a: ClientActivity, variant: ActivityVariant) -> LayerHostView? {
+        guard let s = a.surfaces[variant], s.contextID != 0 else { return nil }
+        let size = CGSize(width: s.width, height: s.height)
+        if let existing = clientViews[a.id]?[variant], existing.contextID == s.contextID, existing.frame.size == size {
+            return existing
+        }
+        let v = LayerHostView(contextID: s.contextID, size: size)
+        clientViews[a.id, default: [:]][variant] = v
+        return v
+    }
+
+    private func renderClient(_ a: ClientActivity) {
+        slider = nil
+        if clientExpanded == a.id, let v = clientView(for: a, variant: .expanded) {
+            let steady = shown == .clientExpanded(a.id) && clientExpandedView === v
+            if steady && !expandedAdjunctChanged(beside: .client(a.id)) { return }
+            clientExpandedView = v
+            showPassive(.expanded(v, size: v.frame.size, type: nil, shape: .systemBanner,
+                                  adjunct: expandedAdjunctView(beside: .client(a.id))), primary: .client(a.id))
+            shown = .clientExpanded(a.id)
+            return
+        }
+        clientExpandedView = nil
+        let h = panel.geometry.sensor.height
+        let l: NSView = clientView(for: a, variant: .compactLeading) ?? NSView(frame: CGRect(x: 0, y: 0, width: 1, height: h))
+        let t = clientView(for: a, variant: .compactTrailing)
+        if shown == .client(a.id), clientCompactViews?.leading === l, clientCompactViews?.trailing === t { return }
+        clientCompactViews = (l, t)
+        showPassive(.compact(leading: l, trailing: t), primary: .client(a.id))
+        shown = .client(a.id)
+    }
+
+    private func reportClientModes() {
+        for a in activities.activities {
+            let mode: ActivityMode
+            switch shown {
+            case .client(a.id): mode = .compact
+            case .clientExpanded(a.id): mode = .expanded
+            case let .split(p, adj) where p == .client(a.id) || adj == .client(a.id): mode = .minimal
+            default: mode = .hidden
+            }
+            activities.report(mode: mode, activityID: a.id)
         }
     }
 
@@ -468,9 +543,8 @@ final class IslandHost {
             let s = ScreenRecordingMetrics.frameSize
             return hosted(ScreenRecordingDot(), size: CGSize(width: s, height: s))
         case .voiceMemos:
-            let v = NSHostingView(rootView: VoiceMemosMinimal(levels: voiceMemosLevels.levels))
+            let v = NSHostingView(rootView: VoiceMemosMinimal(levels: []))
             v.frame.size = VoiceMemosMetrics.minimalSize
-            voiceMemosMinimal = v
             return v
         case let .av(icon):
             let v = NSHostingView(rootView: AVModuleMinimal(current: icon))
@@ -485,9 +559,10 @@ final class IslandHost {
         voiceMemosTrailing = nil
         airDropExpanded = false
         mediaExpanded = nil
+        clientExpanded = nil
         splitViews = (pv, av)
         switch shown {
-        case .airDropExpanded, .mediaExpanded, .nowPlaying(.expanded): pendingThrough = false   // collapse: expandedToMinimal, then mitosis (RE 22.20)
+        case .airDropExpanded, .mediaExpanded, .clientExpanded, .nowPlaying(.expanded): pendingThrough = false   // collapse: expandedToMinimal, then mitosis (RE 22.20)
         case .split: break
         default: pendingThrough = true   // 1 -> 2: the content clears, then the adjunct buds (5c.2)
         }
@@ -703,6 +778,14 @@ final class IslandHost {
         try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: url)
     }
 
+    /// Converts a top-left-origin point in `src` into top-left-origin coordinates in `dst`, handling mixed flipped
+    /// (NSHostingView) and unflipped (LayerHostView) views.
+    private func convertTopLeft(_ p: CGPoint, from src: NSView, to dst: NSView) -> CGPoint {
+        let srcPt = src.isFlipped ? p : CGPoint(x: p.x, y: src.bounds.height - p.y)
+        let dstPt = dst.convert(srcPt, from: src)
+        return dst.isFlipped ? dstPt : CGPoint(x: dstPt.x, y: dst.bounds.height - dstPt.y)
+    }
+
     private func drag(_ p: CGPoint, _ phase: IslandPanel.DragPhase) {
         // Hosted SwiftUI does not take the mouse: AirDrop and the low battery button are hit-tested here.
         if phase == .began {
@@ -725,12 +808,37 @@ final class IslandHost {
                 mediaExpanded = m
                 render()
                 return
+            case let .client(id):
+                if let views = clientCompactViews {
+                    if let t = views.trailing {
+                        let tp = convertTopLeft(p, from: views.leading, to: t)
+                        if t.bounds.contains(tp) {
+                            activities.reportTap(activityID: id, variant: .compactTrailing, point: tp)
+                        } else {
+                            activities.reportTap(activityID: id, variant: .compactLeading, point: p)
+                        }
+                    } else {
+                        activities.reportTap(activityID: id, variant: .compactLeading, point: p)
+                    }
+                }
+                clientExpanded = id
+                render()
+                return
+            case let .clientExpanded(id):
+                activities.reportTap(activityID: id, variant: .expanded, point: p)
+                clientExpanded = nil
+                render()
+                return
             case let .split(primary, adjunct):   // RE 22.20: the clicked container expands in place
-                let onAdjunct = splitViews.map { $0.adjunct.bounds.contains($0.adjunct.convert(p, from: $0.primary)) } ?? false
+                let adjunctPoint = splitViews.map { convertTopLeft(p, from: $0.primary, to: $0.adjunct) }
+                let onAdjunct = splitViews.flatMap { sv in adjunctPoint.map { sv.adjunct.bounds.contains($0) } } ?? false
                 guard let e = splitExpansionTarget(onAdjunct: onAdjunct, primary: primary, adjunct: adjunct) else { return }
                 switch e {
                 case .airDrop: airDropExpanded = true
                 case let .media(m): mediaExpanded = m
+                case let .client(id):
+                    activities.reportTap(activityID: id, variant: .minimal, point: onAdjunct ? (adjunctPoint ?? p) : p)
+                    clientExpanded = id
                 case .nowPlaying: if presence.mode == .compact { presence.toggleExpanded() }
                 }
                 // 5c: a click on the adjunct merges both into a neutral pill first, a click on the primary expands in

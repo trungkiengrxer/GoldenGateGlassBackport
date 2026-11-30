@@ -3,7 +3,6 @@
 // menu-bar recording indicators). ControlCenter 26.6 holds com.apple.systemstatus.domains = [media] [V]; a process
 // without it gets no data.
 import Foundation
-import notify
 import os
 
 enum MediaActivity: Hashable {
@@ -32,50 +31,6 @@ func privacyKinds(camera: [String], mic: [String], screen: [String], systemAudio
 /// The activity shown alone (highest priority).
 func mediaActivity(camera: [String], mic: [String], screen: [String]) -> MediaActivity? {
     mediaActivities(camera: camera, mic: mic, screen: screen).first
-}
-
-/// Voice Memos slice levels from GGApp's Voice Memos module (ggapp/Sources/VoiceMemosPack.h): appends the slices newer
-/// than lastSeq (lost ones as 0), keeps the newest `keep`; a lower seq is a new recording and starts over.
-func voiceMemosLevels(state: UInt64, lastSeq: UInt32?, levels: [Double], keep: Int = 16) -> (seq: UInt32, levels: [Double]) {
-    let seq = UInt32(truncatingIfNeeded: state >> 32)
-    var out = levels
-    let new: Int
-    if let last = lastSeq, seq >= last {
-        new = Int(seq - last)
-    } else {
-        out = []
-        new = Int(min(seq, 3)) + 1   // slices 0...seq exist
-    }
-    let packed = (0..<min(new, 4)).reversed().map { Double((state >> (8 * UInt64($0))) & 0xFF) / 255 }   // oldest first
-    out += [Double](repeating: 0, count: max(0, new - 4)) + packed
-    return (seq, Array(out.suffix(keep)))
-}
-
-/// Slice levels GGApp posts from inside Voice Memos (ggapp/Sources/VoiceMemosWaveform.m): one Darwin notify state per
-/// 0.125 s slice while recording, read on the main queue.
-final class VoiceMemosLevelsMonitor {
-    var onChange: (([Double]) -> Void)?
-    private(set) var levels: [Double] = []
-    private var seq: UInt32?
-    private var token: Int32 = NOTIFY_TOKEN_INVALID
-
-    init() {
-        notify_register_dispatch("com.goldengate.island.vmlevel", &token, .main) { [weak self] t in
-            guard let self else { return }
-            var state: UInt64 = 0
-            notify_get_state(t, &state)
-            (self.seq, self.levels) = voiceMemosLevels(state: state, lastSeq: self.seq, levels: self.levels)
-            self.onChange?(self.levels)
-        }
-    }
-
-    /// A new recording starts from an empty waveform.
-    func reset() {
-        seq = nil
-        levels = []
-    }
-
-    deinit { notify_cancel(token) }
 }
 
 /// Split (mitosis, RE 22.8): the first two elements as (primary, adjunct), only when both have a minimal view.

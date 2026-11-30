@@ -265,22 +265,10 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(splitPair([1, 2, 3], hasMinimal: { _ in true }).map { [$0.0, $0.1] } == [1, 2], "splitFirstTwo")
         expect(splitPair([1, 2], hasMinimal: { $0 != 2 }) == nil && splitPair([1], hasMinimal: { _ in true }) == nil,
                "splitNeedsTwoMinimals")
-        // Voice Memos levels from GGApp (ggapp/Sources/VoiceMemosPack.h): seq high 32 bits, newest level lowest byte.
-        let first = voiceMemosLevels(state: 0x00000007FF800033, lastSeq: nil, levels: [])
-        expect(first.seq == 7 && first.levels.map { ($0 * 255).rounded() } == [255, 128, 0, 51], "vmLevelsFirstTakesFour")
-        let next = voiceMemosLevels(state: 0x0000000800000011, lastSeq: 7, levels: [0.5])
-        expect(next.seq == 8 && next.levels.count == 2 && (next.levels[1] * 255).rounded() == 17, "vmLevelsAppendsNewOnly")
-        let gap = voiceMemosLevels(state: 0x0000000F00000000, lastSeq: 8, levels: [])
-        expect(gap.levels == [0, 0, 0, 0, 0, 0, 0], "vmLevelsFillsLostSlices")
-        let same = voiceMemosLevels(state: 0x0000000800000011, lastSeq: 8, levels: [0.1])
-        expect(same.levels == [0.1], "vmLevelsIgnoresRepeat")
-        let reset = voiceMemosLevels(state: 0x00000001000000FF, lastSeq: 40, levels: [0.3, 0.3])
-        expect(reset.seq == 1 && reset.levels.count == 2 && reset.levels.last == 1, "vmLevelsNewRecordingResets")
-        let many = (0..<5).reduce((seq: UInt32?(nil), levels: [Double]())) { acc, i in
-            let r = voiceMemosLevels(state: UInt64(10 + 4 * i) << 32, lastSeq: acc.seq, levels: acc.levels)
-            return (r.seq, r.levels)
-        }
-        expect(many.levels.count == 16, "vmLevelsKeepsSixteen")
+        expect(effectiveMediaActivities([.screenRecording, .voiceMemos, .av(.mic)], clientBundles: ["com.apple.VoiceMemos"])
+               == [.screenRecording, .av(.mic)], "effectiveMediaDropsVoiceMemosWhenClientActive")
+        expect(effectiveMediaActivities([.voiceMemos], clientBundles: ["com.example.other"]) == [.voiceMemos],
+               "effectiveMediaKeepsVoiceMemosFallback")
         // Click on a split container (RE 22.20): that element becomes the primary expanded, adjunct included; the AV
         // module has no expanded view yet.
         expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .media(.voiceMemos)) == .media(.voiceMemos),
@@ -294,6 +282,13 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(adjunctBesideExpanded(.media(.av(.camera))), "adjunctBesideExpandedAV")
         expect(!adjunctBesideExpanded(.media(.voiceMemos)), "adjunctBesideExpandedNotVoiceMemos")
         expect(!adjunctBesideExpanded(.nowPlaying), "adjunctBesideExpandedNotNowPlaying")
+        expect(!adjunctBesideExpanded(.client("1/a")), "adjunctBesideExpanded.client")
+        expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .client("1/a")) == .client("1/a"),
+               "splitExpansionTarget.client")
+        expect(splitPair([PassiveElement.client("1/a"), .nowPlaying], hasMinimal: { _ in true }).map { [$0.0, $0.1] }
+               == [.client("1/a"), .nowPlaying], "splitPair.clientWithNowPlaying")
+        expect(splitPair([PassiveElement.airDrop, .client("1/a"), .nowPlaying], hasMinimal: { _ in true }).map { [$0.0, $0.1] }
+               == [.airDrop, .client("1/a")], "splitPair.maxTwo")
         // RE 22.25: whichever way the body was expanded, the first other element that qualifies sits beside it
         // (hidden -> visible = mitosis when it arrives later), the rest stay hidden.
         expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.airDrop, .nowPlaying]) == .airDrop, "expandedAdjunctArrivingAirDrop")

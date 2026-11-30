@@ -2,9 +2,10 @@
 # Builds GGApp.dylib, GGAppLoader.dylib and GGLegibility.dylib (x86_64, ad-hoc signed) for macOS 26.6 (25G72).
 # Swift uses SwiftUICore 26.6 SPI: interface = SDK interface + SPI/appendix.swiftinterface, combined into build/fake
 # so this module replaces the SDK module at compile time. Links through SwiftUI (re-exports SwiftUICore), weakly:
-# missing symbols become NULL instead of dyld stopping the app. A first link pass collects the needed SwiftUI symbols
-# and generates the gg_spi_syms array that Loader.m checks with dlsym at load (if any is missing, flex and traffic
-# lights are disabled).
+# missing symbols become NULL instead of dyld stopping the app. Also compiles IslandActivityKit + VoiceMemosViews from
+# island/ so the Voice Memos module drives the island through the Island Activity API. A first link pass collects the
+# needed SwiftUI symbols and generates the gg_spi_syms array that Loader.m checks with dlsym at load (if any is missing,
+# flex and traffic lights are disabled).
 # Run: ggapp/build.sh
 set -e
 here=${0:A:h}; b=${GG_BUILD:-$here/build}   # GG_BUILD: separate build directory when several sessions work in parallel
@@ -21,10 +22,10 @@ for m in $here/Sources/*.m(N); do
 done
 link() {   # link <output> <extra .o files>
     local out=$1; shift
-    swiftc -target x86_64-apple-macos26.0 -O -module-name GGApp -emit-library -o $out \
+    swiftc -target x86_64-apple-macos26.0 -O -module-name GGApp -D GGAPP_NO_NSHOSTINGVIEW -emit-library -o $out \
         -I $b/fake -Xlinker -weak_framework -Xlinker SwiftUI -framework AppKit -framework QuartzCore \
         -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGApp.dylib \
-        $here/Sources/*.swift $objs "$@"
+        $here/Sources/*.swift ${here:h}/island/Sources/ActivityWire.swift ${here:h}/island/Sources/VoiceMemosViews.swift ${here:h}/island/ClientKit/*.swift $objs "$@"
 }
 print 'const char *const gg_spi_syms[] = {0};' > $b/obj/spisyms.c
 clang -arch x86_64 -c -o $b/obj/spisyms.o $b/obj/spisyms.c

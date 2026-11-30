@@ -33,6 +33,7 @@ A dylib loaded into GUI apps on macOS 26.6 (25G72, x86_64) that brings macOS 27 
 | `Sources/MenuGlass.swift` | 27 interactive menu glass |
 | `Sources/WindowCorners.m` | 27 window corner radius (replaces `-[NSThemeFrame _getCachedWindowCornerRadius]`) |
 | `Sources/AppexEnv.m` | injects the loader into extensions launched by a host app (System Settings panes) |
+| `Sources/VoiceMemosWaveform.m`, `Sources/VoiceMemosActivity.swift` | Voice Memos Live Activity: creates `RCActivityWaveformProcessor` on 26.6 and publishes the waveform, timer and stop button to `GGIsland` through the Island Activity API (`island/ClientKit/`) |
 | `Legibility/Legibility.m` | `GGLegibility.dylib`: the 27 glass transparency path (receives the type 12 coordinated notification, tracks `NSGlassTintAmount`, injects the code into `glassBackground` filters and recommits, `GGGlassSetSystemLegibility` API). Foundation/QuartzCore/SkyLight only; the stage 1 loader loads it directly (without GGApp) into Dock, Control Center, Notification Center, SystemUIServer and Spotlight |
 | `Legibility/Recipe27.c`, `Legibility/Recipe.m` | (in `GGLegibility.dylib`) in-app glass 27 recipes at the CA level plus recipe codes; recipe picked from the view (`_variant` 16-18 sidebar, 20 popover in `NSPopoverFrame`), the 26.6 face and `_hasActiveAppearance`; written in `setFilters:`, rewritten when bounds, window or slider change |
 | `SPI/appendix.swiftinterface` | hand-declared SwiftUICore 26.6 SPI, appended to the SDK interface at build time |
@@ -102,6 +103,7 @@ The Settings slider preview uses images and string tables from macOS 27 (Apple a
 | `GGApp.appRecipes` | the app computes the glass 27 recipe for each glass and writes the real values plus a recipe code into the filter. Only effective when a GGGlass that understands the codes is running (notify state `com.goldengate.glass.abi` = 2); read at load, reopen apps after changing it |
 | `GGApp.systemUI` | installs `GGLegibility.dylib` (only that part) into Dock, Control Center, Notification Center, SystemUIServer and Spotlight |
 | `GGApp.island` | GGLegibility also loads `GGIsland.dylib` (macOS 27 Dynamic Island, `island/`) into Control Center; independent of `GGApp.systemUI`, same crash guard |
+| `GGApp.voiceMemosWaveform` | Voice Memos module: publishes the live recording waveform and stop button to `GGIsland` via the Island Activity API (Voice Memos only) |
 | `GGApp.exclude` | array of bundle IDs that never load, on top of the default list (loginwindow, Dock, SecurityAgent, Control Center...) |
 
 Set a key with `ggapp set <key> on|off` (for the keys the tool lists) or `defaults write -g GGApp.<key> -bool YES|NO`. Changes apply to apps opened afterwards.

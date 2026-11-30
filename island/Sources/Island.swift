@@ -715,7 +715,9 @@ final class IslandPanel: NSPanel {
     }
     fileprivate func dragged(_ windowPoint: NSPoint, _ phase: DragPhase) {
         guard let v = incoming.first?.0 else { return }
-        onDrag?(v.convert(windowPoint, from: nil), phase)
+        var p = v.convert(windowPoint, from: nil)
+        if !v.isFlipped { p.y = v.bounds.height - p.y }
+        onDrag?(p, phase)
     }
 }
 
