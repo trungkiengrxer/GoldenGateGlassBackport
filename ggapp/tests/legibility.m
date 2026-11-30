@@ -282,6 +282,50 @@ int main(void) {
             BOOL coded = gg_recipe_decode([[f valueForKey:@"inputClampPreserveHue"] intValue], &r, &ri, &rd, &rf, &ra);
             expect(!(coded && r == GG_R_CHICLET), @"outside NotificationCenter: a widget face does not become a chiclet", @(r).stringValue);
         }
+        // Dock process (GG_HOST_DOCK: treat the test process as the Dock). On an appearance switch the Dock does not assign a
+        // fresh filter: it sets keys of the existing one through key paths (each lands in setFilters:), in no fixed order
+        // and not on every switch. With 27 values written over its face it ended on a 27/26.6 hybrid no signature matches
+        // (an opaque Dock until restarted). So the app must leave the Dock's 26.6 face alone and only write the old code:
+        // the shader draws the 27 Dock recipe from the face, and WindowServer reads the appearance from it.
+        {
+            setenv("GG_HOST_DOCK", "1", 1);
+            NSArray *orders = @[@[@"Black", @"Saturation", @"FillColor", @"White", @"Blur"],
+                                @[@"FillColor", @"Black", @"Saturation", @"White", @"Blur"]];
+            for (NSArray *order in orders) {
+                id layer = [NSClassFromString(@"CABackdropLayer") new];   // no view, like the Dock
+                ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, @selector(setBounds:), CGRectMake(0, 0, 1374, 61));
+                id f = ((id (*)(id, SEL, id))objc_msgSend)(NSClassFromString(@"CAFilter"), NSSelectorFromString(@"filterWithType:"), @"glassBackground");
+                [f setValue:@"glassBackground" forKey:@"name"];
+                [f setValue:@0.15 forKey:@"inputFaceColorMatrixBlack"]; [f setValue:@0.9 forKey:@"inputFaceColorMatrixWhite"];
+                [f setValue:@1.05 forKey:@"inputFaceColorMatrixSaturation"]; [f setValue:@3 forKey:@"inputBlurRadius"];
+                CGColorRef white = CGColorCreateGenericRGB(1, 1, 1, 0.1), black = CGColorCreateGenericRGB(0, 0, 0, 0.1);
+                [f setValue:(__bridge id)white forKey:@"inputFaceColorMatrixFillColor"];
+                ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"setFilters:"), @[f]);
+                for (int dark = 1; dark >= 0; dark--) {   // light -> dark, then back to light
+                    for (NSString *key in order) {
+                        id v = [key isEqual:@"Black"] ? (dark ? @0.075 : @0.15) : [key isEqual:@"Saturation"] ? (dark ? @1.06 : @1.05)
+                             : [key isEqual:@"White"] ? @0.9 : [key isEqual:@"Blur"] ? @3 : (__bridge id)(dark ? black : white);
+                        [layer setValue:v forKeyPath:[key isEqual:@"Blur"] ? @"filters.glassBackground.inputBlurRadius"
+                                                     : [@"filters.glassBackground.inputFaceColorMatrix" stringByAppendingString:key]];
+                    }
+                    id g = [[layer valueForKey:@"filters"] firstObject];
+                    int r = -1; bool ri = 0, rd = 0; int32_t rf; float ra;
+                    int32_t code = [[g valueForKey:@"inputClampPreserveHue"] intValue];
+                    BOOL coded = gg_recipe_decode(code, &r, &ri, &rd, &rf, &ra), old = gg_tint_decode(code, NULL, NULL);
+                    CGColorRef fc = (__bridge CGColorRef)[g valueForKey:@"inputFaceColorMatrixFillColor"];
+                    double B = [[g valueForKey:@"inputFaceColorMatrixBlack"] doubleValue], W = [[g valueForKey:@"inputFaceColorMatrixWhite"] doubleValue],
+                           S = [[g valueForKey:@"inputFaceColorMatrixSaturation"] doubleValue], blur = [[g valueForKey:@"inputBlurRadius"] doubleValue],
+                           fr = fc ? CGColorGetComponents(fc)[0] : -1, fa = fc ? CGColorGetAlpha(fc) : -1;
+                    BOOL ok = !coded && old && fabs(B - (dark ? 0.075 : 0.15)) < 1e-6 && fabs(W - 0.9) < 1e-6 && fabs(S - (dark ? 1.06 : 1.05)) < 1e-6
+                           && fabs(fr - (dark ? 0 : 1)) < 1e-6 && fabs(fa - 0.1) < 1e-6 && fabs(blur - 3) < 1e-6;
+                    expect(ok, [NSString stringWithFormat:@"Dock process, per-key update to %@, order %@ first: 26.6 face untouched, old code",
+                                dark ? @"dark" : @"light", order[0]],
+                           [NSString stringWithFormat:@"code %d face %g/%g/%g fill %g/%g blur %g", code, B, W, S, fr, fa, blur]);
+                }
+                CGColorRelease(white); CGColorRelease(black);
+            }
+            unsetenv("GG_HOST_DOCK");
+        }
         __block int posts = 0;
         [[NSNotificationCenter defaultCenter] addObserverForName:@"NSGlassEffectDiffusionDidChangeNotification" object:nil
                                                            queue:nil usingBlock:^(NSNotification *n) { posts++; }];
