@@ -65,6 +65,18 @@ static BOOL ggHostNC(void) {
     return nc;
 }
 
+/// Dock process. GG_HOST_DOCK: tests treat the test process as the Dock.
+/// The app writes no recipe there (ggPlan): on an appearance switch the Dock sets single keys of its existing filter
+/// through key paths, in no fixed order and not on every switch. Over 27 values that ends on a 27/26.6 hybrid face no
+/// signature matches (an opaque Dock until it is restarted), and it hides the 26.6 Dock face WindowServer reads the system
+/// appearance from. Left alone, the shader draws the same 27 Dock recipe from the 26.6 face (kSigs26 #9, #10).
+static BOOL ggHostDock(void) {
+    if (getenv("GG_HOST_DOCK")) return YES;
+    static int dock = -1;
+    if (dock < 0) dock = [[NSBundle mainBundle].bundleIdentifier isEqual:@"com.apple.dock"];
+    return dock;
+}
+
 static GGFace ggFaceOf(id f) {
     double fill[4] = {0, 0, 0, 0};
     CGColorRef c = (__bridge CGColorRef)[f valueForKey:@"inputFaceColorMatrixFillColor"];
@@ -229,6 +241,7 @@ static BOOL ggMixedElements(CALayer *l) {
 
 /// Computes the recipe and values for filter f on layer l; nil when nothing is written (keep the old code).
 static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
+    if (ggHostDock()) return nil;
     float x = ggShortSide(l);
     if (x < 1) return nil;   // before layout: bounds 0, rewritten once bounds exist (setBounds: hook)
     if (ggMixedElements(l)) return nil;
