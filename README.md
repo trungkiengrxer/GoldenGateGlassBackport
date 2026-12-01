@@ -105,3 +105,10 @@ The installer tests use a fake `launchctl` and temporary folders; they do not to
 ## Apple assets
 
 No Apple binaries are included. The System Settings slider preview uses a few images and a string table from macOS 27 (`ggapp/Resources/SettingsPreview/`, see [ggapp/README.md](ggapp/README.md) for how they were extracted), and the app icon uses the macOS 26 Tahoe wallpaper. They remain the property of Apple Inc. macOS, Liquid Glass, and related names are trademarks of Apple Inc.
+
+## License
+
+- Original project code: MIT License.
+- Apple-derived components and resources: rights reserved to their respective copyright holders.
+
+See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
