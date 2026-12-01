@@ -58,6 +58,7 @@ public enum IslandActivityKit {
     public let allowsLockScreenExpansion: Bool
     public let hidesAttachedAVModule: Bool
     public var preferredMode: ActivityMode
+    public var expandedLayout: ActivityExpandedLayout
     /// Optional explicit interactive hit areas (top-left coordinates per variant), merged with auto-discovered controls.
     public var interactiveRects: [ActivityVariant: [CGRect]]? {
         didSet { syncInteractiveRects() }
@@ -67,10 +68,12 @@ public enum IslandActivityKit {
     public var onTap: ((ActivityVariant, CGPoint) -> Void)?
     public var onHover: ((Bool) -> Void)?
 
-    private let makeSurfaceContent: [ActivityVariant: (CGSize, CGFloat?) -> RenderSurface]
+    private var makeSurfaceContent: [ActivityVariant: (CGSize, CGFloat?) -> RenderSurface]
     private var surfaces: [ActivityVariant: RenderSurface] = [:]
+    private var outgoingExpandedSurface: RenderSurface?
     private var lastSentSurfaces: [String: ActivitySurface] = [:]
     private var lastSentRects: [String: [ActivityRect]] = [:]
+    private var lastSentExpandedLayout: ActivityExpandedLayout = .automatic
     private var isLive = false
 
     #if !GGAPP_NO_NSHOSTINGVIEW
@@ -82,6 +85,7 @@ public enum IslandActivityKit {
         allowsLockScreenExpansion: Bool = false,
         preferredMode: ActivityMode = .compact,
         hidesAttachedAVModule: Bool = false,
+        expandedLayout: ActivityExpandedLayout = .automatic,
         @ViewBuilder compactLeading: () -> L,
         @ViewBuilder compactTrailing: () -> T,
         @ViewBuilder minimal: () -> M,
@@ -94,6 +98,7 @@ public enum IslandActivityKit {
         self.allowsLockScreenExpansion = allowsLockScreenExpansion
         self.preferredMode = preferredMode
         self.hidesAttachedAVModule = hidesAttachedAVModule
+        self.expandedLayout = expandedLayout
         let l = AnyView(compactLeading())
         let t = AnyView(compactTrailing())
         let m = AnyView(minimal())
@@ -116,6 +121,7 @@ public enum IslandActivityKit {
         allowsLockScreenExpansion: Bool = false,
         preferredMode: ActivityMode = .compact,
         hidesAttachedAVModule: Bool = false,
+        expandedLayout: ActivityExpandedLayout = .automatic,
         compactLeadingView: @escaping () -> NSView,
         compactTrailingView: @escaping () -> NSView,
         minimalView: @escaping () -> NSView,
@@ -128,6 +134,7 @@ public enum IslandActivityKit {
         self.allowsLockScreenExpansion = allowsLockScreenExpansion
         self.preferredMode = preferredMode
         self.hidesAttachedAVModule = hidesAttachedAVModule
+        self.expandedLayout = expandedLayout
         self.makeSurfaceContent = [
             .compactLeading: { RenderSurface(contentView: compactLeadingView(), maxSize: $0, fixedHeight: $1) },
             .compactTrailing: { RenderSurface(contentView: compactTrailingView(), maxSize: $0, fixedHeight: $1) },
@@ -152,7 +159,8 @@ public enum IslandActivityKit {
             allowsLockScreenExpansion: allowsLockScreenExpansion ? true : nil,
             preferredMode: preferredMode != .compact ? preferredMode : nil,
             hidesAttachedAVModule: hidesAttachedAVModule ? true : nil,
-            interactiveRects: rects.isEmpty ? nil : rects
+            interactiveRects: rects.isEmpty ? nil : rects,
+            expandedLayout: expandedLayout
         )
         guard let rep = ClientSession.shared.send(.start, req, reply: ActivityReply.self), rep.ok else {
             closeSurfaces()
@@ -160,6 +168,7 @@ public enum IslandActivityKit {
         }
         lastSentSurfaces = payload
         lastSentRects = rects
+        lastSentExpandedLayout = expandedLayout
         isLive = true
         ClientSession.shared.register(self)
         return true
@@ -170,14 +179,55 @@ public enum IslandActivityKit {
         guard isLive, let token = ClientSession.shared.currentToken else { return }
         guard let payload = collectSurfaces(waitForContexts: false) else { return }
         let rects = collectInteractiveRects()
-        guard payload != lastSentSurfaces || rects != lastSentRects else { return }
+        guard payload != lastSentSurfaces || rects != lastSentRects || expandedLayout != lastSentExpandedLayout else { return }
         let req = UpdateRequest(token: token, activityID: id, surfaces: payload,
-                                interactiveRects: rects != lastSentRects ? rects : nil)
+                                interactiveRects: rects != lastSentRects ? rects : nil,
+                                expandedLayout: expandedLayout)
         if let rep = ClientSession.shared.send(.update, req, reply: ActivityReply.self), rep.ok {
             lastSentSurfaces = payload
             lastSentRects = rects
+            lastSentExpandedLayout = expandedLayout
         }
     }
+
+    #if !GGAPP_NO_NSHOSTINGVIEW
+    /// Replaces expanded content atomically, keeping the outgoing context alive for the host's content transition.
+    @discardableResult public func replaceExpandedContent<V: View>(@ViewBuilder _ content: () -> V) -> Bool {
+        let root = AnyView(content())
+        let factory: (CGSize, CGFloat?) -> RenderSurface = { RenderSurface(view: root, maxSize: $0, fixedHeight: $1) }
+        guard isLive else {
+            makeSurfaceContent[.expanded] = factory
+            return true
+        }
+        guard let token = ClientSession.shared.currentToken, let metrics = ClientSession.shared.currentMetrics else { return false }
+        let next = factory(CGSize(width: metrics.expandedMaxWidth, height: 400), nil)
+        let previous = surfaces[.expanded]
+        previous?.onLayoutChange = nil
+        surfaces[.expanded] = next
+        let payload = collectSurfaces(waitForContexts: true)
+        let rects = collectInteractiveRects()
+        let reply = payload.flatMap {
+            ClientSession.shared.send(.update, UpdateRequest(token: token, activityID: id, surfaces: $0,
+                                                            interactiveRects: rects, expandedLayout: expandedLayout),
+                                      reply: ActivityReply.self)
+        }
+        guard let payload, reply?.ok == true else {
+            surfaces[.expanded] = previous
+            previous?.onLayoutChange = { [weak self] in self?.syncInteractiveRects() }
+            next.close()
+            return false
+        }
+        // The host keeps one outgoing item. Acknowledging the next replacement releases the older one.
+        outgoingExpandedSurface?.close()
+        outgoingExpandedSurface = previous
+        next.onLayoutChange = { [weak self] in self?.syncInteractiveRects() }
+        makeSurfaceContent[.expanded] = factory
+        lastSentSurfaces = payload
+        lastSentRects = rects
+        lastSentExpandedLayout = expandedLayout
+        return true
+    }
+    #endif
 
     /// Requests the island to expand or collapse this activity (gated by LockScreenPolicy when locked).
     public func requestExpanded(_ expanded: Bool) {
@@ -188,10 +238,12 @@ public enum IslandActivityKit {
         let rects = collectInteractiveRects()
         let req = UpdateRequest(token: token, activityID: id, surfaces: payload,
                                 preferredMode: next,
-                                interactiveRects: rects != lastSentRects ? rects : nil)
+                                interactiveRects: rects != lastSentRects ? rects : nil,
+                                expandedLayout: expandedLayout)
         if let rep = ClientSession.shared.send(.update, req, reply: ActivityReply.self), rep.ok {
             lastSentSurfaces = payload
             lastSentRects = rects
+            lastSentExpandedLayout = expandedLayout
         }
     }
 
@@ -220,11 +272,13 @@ public enum IslandActivityKit {
             allowsLockScreenExpansion: allowsLockScreenExpansion ? true : nil,
             preferredMode: preferredMode != .compact ? preferredMode : nil,
             hidesAttachedAVModule: hidesAttachedAVModule ? true : nil,
-            interactiveRects: rects.isEmpty ? nil : rects
+            interactiveRects: rects.isEmpty ? nil : rects,
+            expandedLayout: expandedLayout
         )
         if let rep = ClientSession.shared.send(.start, req, reply: ActivityReply.self), rep.ok {
             lastSentSurfaces = payload
             lastSentRects = rects
+            lastSentExpandedLayout = expandedLayout
         }
     }
 
@@ -318,6 +372,8 @@ public enum IslandActivityKit {
     }
 
     private func closeSurfaces() {
+        outgoingExpandedSurface?.close()
+        outgoingExpandedSurface = nil
         for (_, s) in surfaces { s.close() }
         surfaces.removeAll()
     }

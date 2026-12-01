@@ -376,6 +376,7 @@ final class IslandPanel: NSPanel {
             island.addSubview(c.view)
         }
         privacyDot.opacity = 0
+        privacyDot.zPosition = 1   // Opaque hosted NSView layers must never cover the system privacy indicator.
         island.layer!.addSublayer(privacyDot)   // above the content containers
         contentView = island
         // AppKit turns on WindowServer's behind-window capture for a window only while it shows an NSVisualEffectView

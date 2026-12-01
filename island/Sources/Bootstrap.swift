@@ -152,6 +152,7 @@ final class IslandHost {
     private var clientCompactViews: (leading: NSView, trailing: NSView?)?
     private var clientCompactSizes: (CGSize, CGSize?)?
     private var clientExpandedView: NSView?
+    private var clientExpandedLayout: ActivityExpandedLayout?
     private var displayController = MultiDisplayController(disabled: false, emulate: true)
     private let routingLock = NSLock()
     private var lockedRoutingSnapshot: (activeIDs: [CGDirectDisplayID], mainID: CGDirectDisplayID?) = ([], nil)
@@ -799,14 +800,17 @@ final class IslandHost {
         slider = nil
         if clientExpanded == a.id, let v = clientView(for: a, variant: .expanded) {
             let steady = shown == .clientExpanded(a.id) && clientExpandedView === v
-            if steady && !expandedAdjunctChanged(beside: .client(a.id)) { return }
+            if steady && clientExpandedLayout == a.expandedLayout && !expandedAdjunctChanged(beside: .client(a.id)) { return }
             clientExpandedView = v
-            showPassive(.expanded(v, size: v.frame.size, type: nil, shape: .liveActivity,
+            clientExpandedLayout = a.expandedLayout
+            let expandedType: ExpandedType? = a.expandedLayout == .square ? .square : nil
+            showPassive(.expanded(v, size: v.frame.size, type: expandedType, shape: .liveActivity,
                                   adjunct: expandedAdjunctView(beside: .client(a.id))), primary: .client(a.id))
             shown = .clientExpanded(a.id)
             return
         }
         clientExpandedView = nil
+        clientExpandedLayout = nil
         let h = panel.geometry.sensor.height
         let l: NSView = clientView(for: a, variant: .compactLeading) ?? NSView(frame: CGRect(x: 0, y: 0, width: 1, height: h))
         let t = clientView(for: a, variant: .compactTrailing)
@@ -1048,6 +1052,8 @@ final class IslandHost {
             default: lockObserver?.setDebugOverride(nil)
             }
         case "hover": hover(arg(1) == "1")
+        case "pointer":
+            pointerMove(c.count >= 3 ? CGPoint(x: Double(arg(1)) ?? 0, y: Double(arg(2)) ?? 0) : nil)
         case "click":
             let pt = CGPoint(x: Double(arg(1)) ?? 0, y: Double(arg(2)) ?? 0)
             directDrag(windowPoint: pt, contentPoint: pt, phase: .began, timestamp: now)
@@ -1057,7 +1063,7 @@ final class IslandHost {
             let phase: IslandPanel.DragPhase = arg(3) == "began" ? .began : arg(3) == "ended" ? .ended : .changed
             directDrag(windowPoint: pt, contentPoint: pt, phase: phase, timestamp: now)
         case "wait": delay = Double(arg(1)) ?? 0.5
-        case "shot": debugShot(arg(1))
+        case "shot": debugShot(arg(1), height: Double(arg(2)) ?? 300)
         case "burst":
             // Captured off the main thread so the main-thread animator keeps its frame rate; PNGs are written after the
             // burst, with capture times (ms from the first frame) in <name>-times.txt.
@@ -1097,8 +1103,10 @@ final class IslandHost {
         return img.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
     }
 
-    private func debugShot(_ name: String) {
-        guard let img = Self.capture(debugRect()) else { log.error("debug shot failed"); return }
+    private func debugShot(_ name: String, height: Double = 300) {
+        var rect = debugRect()
+        rect.size.height = min(600, max(300, height))
+        guard let img = Self.capture(rect) else { log.error("debug shot failed"); return }
         Self.write(img, name)
     }
 

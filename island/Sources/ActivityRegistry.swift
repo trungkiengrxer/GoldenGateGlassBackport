@@ -18,6 +18,7 @@ struct ClientActivity: Equatable {
     var allowsLockScreenExpansion: Bool = false
     var hidesAttachedAVModule: Bool = false
     var interactiveRects: [ActivityVariant: [CGRect]] = [:]
+    var expandedLayout: ActivityExpandedLayout = .automatic
     var id: String { "\(token)/\(activityID)" }
 }
 
@@ -81,7 +82,8 @@ final class ActivityRegistry {
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
                                              surfaces: surfaces, order: old.order,
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
-                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects)
+                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects,
+                                             expandedLayout: req.expandedLayout ?? .automatic)
                 activities[idx] = updated
                 activityID = updated.id
                 sortActivities()
@@ -103,7 +105,8 @@ final class ActivityRegistry {
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
                                              surfaces: surfaces, order: order,
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
-                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects)
+                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects,
+                                             expandedLayout: req.expandedLayout ?? .automatic)
                 activities.append(created)
                 activityID = created.id
                 sortActivities()
@@ -128,6 +131,10 @@ final class ActivityRegistry {
             }
             if let rects, activities[idx].interactiveRects != rects {
                 activities[idx].interactiveRects = rects
+                changed = true
+            }
+            if let layout = req.expandedLayout, activities[idx].expandedLayout != layout {
+                activities[idx].expandedLayout = layout
                 changed = true
             }
             if changed { onChange?() }

@@ -320,6 +320,26 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            "privacy.layer")
         PrivacyIndicatorMetrics.style(l, kind: .microphone, diameter: 7, dark: true, differentiateWithoutColor: true)
         ok(l.cornerRadius == 0, "privacy.layerSquare")
+
+        NSApplication.shared.setActivationPolicy(.accessory)
+        if let screen = NSScreen.main {
+            let panel = IslandPanel(screen: screen)
+            panel.setPrivacyIndicators([.camera])
+            let opaque = NSView(frame: CGRect(x: 0, y: 0, width: 320, height: 362))
+            opaque.wantsLayer = true
+            opaque.layer?.backgroundColor = NSColor.black.cgColor
+            panel.show(.expanded(opaque, size: opaque.frame.size, type: nil, shape: .liveActivity))
+            let root = panel.contentView!
+            root.layoutSubtreeIfNeeded()
+            let dot = root.layer?.sublayers?.first { layer in
+                guard let color = layer.backgroundColor.flatMap({ NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }) else { return false }
+                return layer.bounds.width > 0 && layer.bounds.width <= 12 && color.greenComponent > color.redComponent
+            }
+            let contentDepth = root.subviews.compactMap { $0.layer?.zPosition }.max() ?? 0
+            ok(dot != nil && dot!.zPosition > contentDepth,
+               "privacy.cameraAboveOpaqueExpandedContent")
+            panel.close()
+        } else { ok(false, "privacy.cameraAboveOpaqueExpandedContent.noScreen") }
     }
 
     @MainActor static func renders() {

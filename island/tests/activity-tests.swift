@@ -15,6 +15,7 @@ private func ok(_ c: Bool, _ name: String) {
 @main enum ActivityTests {
     static func main() {
         wire()
+        expandedLayout()
         vmSliceWindow()
         registry()
         lockScreenAndHostHelpers()
@@ -25,6 +26,43 @@ private func ok(_ c: Bool, _ name: String) {
         }
         print("TOTAL: \(passed)/\(passed + failures) passed (activity)")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func expandedLayout() {
+        let metrics = HostMetrics(compactMaxWidth: 112, compactHeight: 34, minimalMaxWidth: 45,
+                                  minimalHeight: 34, expandedMaxWidth: 408)
+        let registry = ActivityRegistry { metrics }
+        let hello = HelloRequest(version: 2, pid: 12345, bundleID: "test.square")
+        let reply = decodeActivity(HelloReply.self, registry.handle(ActivityMessage.hello.rawValue, encodeActivity(hello))!)!
+        var start = StartRequest(token: reply.token, activityID: "square", kind: "test", priority: .high,
+                                 surfaces: ["expanded": ActivitySurface(contextID: 1, width: 152, height: 153)])
+        ok(decodeActivity(StartRequest.self, encodeActivity(start))?.expandedLayout == nil,
+           "layout.legacyStartDefaultsToNil")
+        start.expandedLayout = .square
+        ok(decodeActivity(StartRequest.self, encodeActivity(start)) == start, "layout.startRoundTrip")
+        _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(start))
+        ok(registry.activities.first?.expandedLayout == .square, "layout.startSquare")
+        var changes = 0
+        registry.onChange = { changes += 1 }
+        var update = UpdateRequest(token: reply.token, activityID: start.activityID, surfaces: start.surfaces)
+        ok(decodeActivity(UpdateRequest.self, encodeActivity(update))?.expandedLayout == nil,
+           "layout.legacyUpdateDefaultsToNil")
+        _ = registry.handle(ActivityMessage.update.rawValue, encodeActivity(update))
+        ok(changes == 0 && registry.activities.first?.expandedLayout == .square, "layout.legacyUpdatePreservesSquare")
+        update.expandedLayout = .automatic
+        ok(decodeActivity(UpdateRequest.self, encodeActivity(update)) == update, "layout.updateRoundTrip")
+        _ = registry.handle(ActivityMessage.update.rawValue, encodeActivity(update))
+        ok(changes == 1 && registry.activities.first?.expandedLayout == .automatic, "layout.layoutOnlyUpdateNotifies")
+        _ = registry.handle(ActivityMessage.update.rawValue, encodeActivity(update))
+        ok(changes == 1, "layout.unchangedLayoutDoesNotNotify")
+        start.expandedLayout = nil
+        _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(start))
+        ok(registry.activities.first?.expandedLayout == .automatic, "layout.legacyStartIsAutomatic")
+        let geometry = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 1440, height: 900), scale: 2)
+        let square = geometry.expanded(content: CGSize(width: 152, height: 152), type: .square, preference: .liveActivity)
+        ok(square.type == .square && square.shape.frame.width == 152
+           && abs(square.shape.frame.height - 153) <= 0.5 && square.shape.cornerRadius == 39,
+           "layout.squareGeometry39pt")
     }
 
     static func vmSliceWindow() {
@@ -816,6 +854,17 @@ private func ok(_ c: Bool, _ name: String) {
         } ?? false
         ok(started && registered != nil && registered?.surfaces.count == 4 && allFourNonZero,
            "api.startRegisters (started=\(started) count=\(registered?.surfaces.count ?? 0))")
+        ok(registered?.expandedLayout == .automatic, "api.defaultExpandedLayout")
+        act.expandedLayout = .square
+        act.refreshSizes()
+        srv1.onServer { registered = srv1.registry.activities.first }
+        ok(registered?.expandedLayout == .square, "api.layoutOnlyRefresh")
+        act.expandedLayout = .automatic
+        act.requestExpanded(true)
+        srv1.onServer { registered = srv1.registry.activities.first }
+        ok(registered?.expandedLayout == .automatic, "api.requestExpandedSyncsLayout")
+        act.expandedLayout = .square
+        act.refreshSizes()
 
         // tapDelivered + pointer button + hover + hostMetrics + requestExpanded
         var gotTap: (ActivityVariant, CGPoint)?
@@ -859,6 +908,9 @@ private func ok(_ c: Bool, _ name: String) {
             if reRegistered { break }
         }
         ok(reRegistered, "api.hostRestart")
+        var restartedLayout: ActivityExpandedLayout?
+        srv2.onServer { restartedLayout = srv2.registry.activities.first?.expandedLayout }
+        ok(restartedLayout == .square, "api.hostRestartPreservesLayout")
 
         // endRemoves
         act.end()

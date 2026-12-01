@@ -48,6 +48,10 @@ public enum ActivityMode: String, Codable, Sendable {
     case hidden, compact, minimal, expanded
 }
 
+public enum ActivityExpandedLayout: String, Codable, Equatable, Sendable {
+    case automatic, square
+}
+
 public enum ActivityPointerPhase: String, Codable, Equatable, Sendable {
     case down, drag, up, hoverMove, hoverExit
 }
@@ -104,6 +108,7 @@ struct StartRequest: Codable, Equatable, Sendable {
     var preferredMode: ActivityMode? = nil
     var hidesAttachedAVModule: Bool? = nil
     var interactiveRects: [String: [ActivityRect]]? = nil
+    var expandedLayout: ActivityExpandedLayout? = nil
 }
 
 struct UpdateRequest: Codable, Equatable, Sendable {
@@ -112,6 +117,7 @@ struct UpdateRequest: Codable, Equatable, Sendable {
     var surfaces: [String: ActivitySurface]
     var preferredMode: ActivityMode? = nil
     var interactiveRects: [String: [ActivityRect]]? = nil
+    var expandedLayout: ActivityExpandedLayout? = nil
 }
 
 struct EndRequest: Codable, Equatable, Sendable {

@@ -117,6 +117,12 @@ In `compact` mode, the `59 x 34 pt` center sensor area sits between `compactLead
 
 Content updates automatically whenever your SwiftUI state (`@Observable`, `ObservableObject`, `TimelineView`) updates. Call `activity.refreshSizes()` if a view's ideal width changes dynamically (for example, `9:59` -> `10:00`).
 
+For distinct SwiftUI screens, use `activity.replaceExpandedContent { NextScreen() }`. It publishes a new
+expanded context under the same activity ID and preserves the previous context for the host's transition.
+Capture outgoing data by value so model changes cannot rewrite it mid-transition. The method returns
+`false` on publication failure and preserves the current surface. At most one outgoing surface is retained,
+released on the next replacement or `end()`.
+
 ## Interactive Controls
 
 `CALayerHost` does not forward input events by itself, so `GGIsland` forwards pointer (`down`, `drag`, `up`, `hoverMove`, `hoverExit`) and `scroll` events (with top-left variant coordinates) over the wire, and `ClientKit` synthesizes `NSEvent`s into the corresponding off-screen variant window.
