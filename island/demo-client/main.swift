@@ -1,7 +1,13 @@
 // Demo client for the Island Activity API: accessory app showing an animated 16-bar waveform in compact,
-// 3 animated bars in minimal, and a 260 x 80 expanded view; exits after 120 s.
+// 3 animated bars in minimal, and an interactive SwiftUI expanded card with a real Button counter.
+// Flags: --lockscreen (enable showsOnLockScreen + allowsLockScreenExpansion), --auto-expand (start expanded).
 import AppKit
 import SwiftUI
+
+@MainActor private final class DemoState: ObservableObject {
+    @Published var count = 0
+    @Published var hovering = false
+}
 
 private struct DemoWaveform: View {
     let bars: Int
@@ -42,35 +48,62 @@ private struct DemoElapsed: View {
 
 private struct DemoExpanded: View {
     let startDate: Date
+    let lockScreenMode: Bool
+    @ObservedObject var state: DemoState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Island Activity Demo")
+                Text(lockScreenMode ? "Lock Screen Demo" : "Island Activity Demo")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
                 DemoElapsed(startDate: startDate)
             }
-            DemoWaveform(bars: 16, barWidth: 4, spacing: 3, maxHeight: 34)
+            DemoWaveform(bars: 16, barWidth: 4, spacing: 3, maxHeight: 24)
+            HStack {
+                Text("Count: \(state.count)")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(state.hovering ? Color.yellow : Color.white)
+                Spacer()
+                Button("Tap +1") {
+                    state.count += 1
+                    print("button:", state.count)
+                    fflush(stdout)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .frame(width: 260, height: 80)
+        .frame(width: 260, height: 108)
     }
 }
 
 MainActor.assumeIsolated {
+    let args = Set(CommandLine.arguments.dropFirst())
+    let lockScreen = args.contains("--lockscreen")
+    let autoExpand = args.contains("--auto-expand")
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
 
     let available = IslandActivityKit.isAvailable
     print("isAvailable:", available)
+    if let m = IslandActivityKit.hostMetrics {
+        print("metrics:", m)
+    }
     fflush(stdout)
 
     let startDate = Date()
+    let state = DemoState()
     let activity = IslandActivity(
-        kind: "demo",
+        kind: lockScreen ? "demoLock" : "demo",
+        priority: lockScreen ? .high : .standard,
+        showsOnLockScreen: lockScreen,
+        allowsLockScreenExpansion: lockScreen,
+        preferredMode: autoExpand ? .expanded : .compact,
         compactLeading: {
             DemoWaveform(bars: 16, barWidth: 1.5, spacing: 1.2, maxHeight: 18)
                 .padding(.leading, 4)
@@ -84,9 +117,18 @@ MainActor.assumeIsolated {
                 .frame(width: 24, height: 15)
         },
         expanded: {
-            DemoExpanded(startDate: startDate)
+            DemoExpanded(startDate: startDate, lockScreenMode: lockScreen, state: state)
         }
     )
+    activity.onModeChange = { mode in
+        print("mode:", mode.rawValue)
+        fflush(stdout)
+    }
+    activity.onHover = { hovering in
+        state.hovering = hovering
+        print("hover:", hovering)
+        fflush(stdout)
+    }
     activity.onTap = { variant, point in
         print("tap:", variant.rawValue, String(format: "(%.1f, %.1f)", point.x, point.y))
         fflush(stdout)

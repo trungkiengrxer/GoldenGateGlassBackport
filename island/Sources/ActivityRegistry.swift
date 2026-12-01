@@ -14,6 +14,10 @@ struct ClientActivity: Equatable {
     var priority: ActivityPriority
     var surfaces: [ActivityVariant: ActivitySurface]   // already clamped
     let order: Int   // start sequence number, for stable ranking
+    var showsOnLockScreen: Bool = false
+    var allowsLockScreenExpansion: Bool = false
+    var hidesAttachedAVModule: Bool = false
+    var interactiveRects: [ActivityVariant: [CGRect]] = [:]
     var id: String { "\(token)/\(activityID)" }
 }
 
@@ -21,10 +25,12 @@ final class ActivityRegistry {
     private struct Client {
         let pid: Int32
         let bundleID: String
+        let version: Int
     }
 
     private let metrics: () -> HostMetrics
     var onChange: (() -> Void)?                    // activities list or surfaces changed: host re-renders
+    var onExpandRequest: ((String, Bool) -> Void)? // (ClientActivity.id, expand): client requested expanded/collapsed
     var notifyClient: ((UInt64) -> Void)?          // post activityClientNotification(token:)
     var watchPID: ((Int32) -> Void)?               // host starts a process-exit source for a new pid
     private(set) var activities: [ClientActivity] = []  // ranked: priority high > standard > low, then lower order first
@@ -48,14 +54,14 @@ final class ActivityRegistry {
         case .hello:
             guard let req = decodeActivity(HelloRequest.self, data) else { return nil }
             let m = metrics()
-            guard req.version == activityProtocolVersion else {
+            guard activitySupportsProtocolVersion(req.version) else {
                 return encodeActivity(HelloReply(version: activityProtocolVersion, token: 0, metrics: m))
             }
             let token = nextToken
             nextToken += 1
-            clients[token] = Client(pid: req.pid, bundleID: req.bundleID)
+            clients[token] = Client(pid: req.pid, bundleID: req.bundleID, version: req.version)
             if watchedPIDs.insert(req.pid).inserted { watchPID?(req.pid) }
-            return encodeActivity(HelloReply(version: activityProtocolVersion, token: token, metrics: m))
+            return encodeActivity(HelloReply(version: req.version, token: token, metrics: m))
 
         case .start:
             guard let req = decodeActivity(StartRequest.self, data) else { return nil }
@@ -63,33 +69,49 @@ final class ActivityRegistry {
                 return encodeActivity(ActivityReply(ok: false, error: "unknown token"))
             }
             let surfaces = clampedSurfaces(req.surfaces)
+            let rects = parsedRects(req.interactiveRects, surfaces: surfaces)
+            let showsLock = req.showsOnLockScreen ?? false
+            let expandsLock = req.allowsLockScreenExpansion ?? false
+            let hidesAV = req.hidesAttachedAVModule ?? false
+            let activityID: String
             if let idx = activities.firstIndex(where: { $0.token == req.token && $0.activityID == req.activityID }) {
                 let old = activities[idx]
                 pendingDismiss.removeValue(forKey: old.id)?.cancel()
-                activities[idx] = ClientActivity(token: req.token, pid: client.pid, bundleID: client.bundleID,
-                                                 activityID: req.activityID, kind: req.kind, priority: req.priority,
-                                                 surfaces: surfaces, order: old.order)
+                let updated = ClientActivity(token: req.token, pid: client.pid, bundleID: client.bundleID,
+                                             activityID: req.activityID, kind: req.kind, priority: req.priority,
+                                             surfaces: surfaces, order: old.order,
+                                             showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
+                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects)
+                activities[idx] = updated
+                activityID = updated.id
                 sortActivities()
                 onChange?()
-                return encodeActivity(ActivityReply(ok: true, error: nil))
-            }
-            // 27.3 maximumLiveActivitiesPerApp = 1: replace any existing activity from the same bundle.
-            let replaced = activities.filter { $0.bundleID == client.bundleID }
-            if !replaced.isEmpty {
-                activities.removeAll { $0.bundleID == client.bundleID }
-                for old in replaced {
-                    pendingDismiss.removeValue(forKey: old.id)?.cancel()
-                    lastMode.removeValue(forKey: old.id)
-                    enqueue(.ended(activityID: old.activityID), for: old.token)
+            } else {
+                // 27.3 maximumLiveActivitiesPerApp = 1: replace any existing activity from the same bundle.
+                let replaced = activities.filter { $0.bundleID == client.bundleID }
+                if !replaced.isEmpty {
+                    activities.removeAll { $0.bundleID == client.bundleID }
+                    for old in replaced {
+                        pendingDismiss.removeValue(forKey: old.id)?.cancel()
+                        lastMode.removeValue(forKey: old.id)
+                        enqueue(.ended(activityID: old.activityID), for: old.token)
+                    }
                 }
-            }
-            let order = nextOrder
-            nextOrder += 1
-            activities.append(ClientActivity(token: req.token, pid: client.pid, bundleID: client.bundleID,
+                let order = nextOrder
+                nextOrder += 1
+                let created = ClientActivity(token: req.token, pid: client.pid, bundleID: client.bundleID,
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
-                                             surfaces: surfaces, order: order))
-            sortActivities()
-            onChange?()
+                                             surfaces: surfaces, order: order,
+                                             showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
+                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects)
+                activities.append(created)
+                activityID = created.id
+                sortActivities()
+                onChange?()
+            }
+            if let pref = req.preferredMode {
+                onExpandRequest?(activityID, pref == .expanded)
+            }
             return encodeActivity(ActivityReply(ok: true, error: nil))
 
         case .update:
@@ -98,9 +120,19 @@ final class ActivityRegistry {
                 return encodeActivity(ActivityReply(ok: false, error: "unknown activity"))
             }
             let surfaces = clampedSurfaces(req.surfaces)
+            let rects = req.interactiveRects.map { parsedRects($0, surfaces: surfaces) }
+            var changed = false
             if activities[idx].surfaces != surfaces {
                 activities[idx].surfaces = surfaces
-                onChange?()
+                changed = true
+            }
+            if let rects, activities[idx].interactiveRects != rects {
+                activities[idx].interactiveRects = rects
+                changed = true
+            }
+            if changed { onChange?() }
+            if let pref = req.preferredMode {
+                onExpandRequest?(activities[idx].id, pref == .expanded)
             }
             return encodeActivity(ActivityReply(ok: true, error: nil))
 
@@ -160,12 +192,44 @@ final class ActivityRegistry {
         enqueue(.tap(activityID: a.activityID, variant: variant, x: Double(point.x), y: Double(point.y)), for: a.token)
     }
 
+    /// Delivers pointer lifecycle (down/drag/up/hover) only to v2+ clients so v1 PollReply decoders stay compatible.
+    func reportPointer(activityID id: String, variant: ActivityVariant, phase: ActivityPointerPhase, point: CGPoint) {
+        guard let a = activities.first(where: { $0.id == id }), (clients[a.token]?.version ?? 1) >= 2 else { return }
+        enqueue(.pointer(activityID: a.activityID, variant: variant, phase: phase, x: Double(point.x), y: Double(point.y)),
+                for: a.token)
+    }
+
+    /// Delivers scroll wheel deltas only to v2+ clients so v1 PollReply decoders stay compatible.
+    func reportScroll(activityID id: String, variant: ActivityVariant, point: CGPoint, deltaX: Double, deltaY: Double) {
+        guard let a = activities.first(where: { $0.id == id }), (clients[a.token]?.version ?? 1) >= 2 else { return }
+        enqueue(.scroll(activityID: a.activityID, variant: variant, x: Double(point.x), y: Double(point.y),
+                        deltaX: deltaX, deltaY: deltaY), for: a.token)
+    }
+
     private func clampedSurfaces(_ raw: [String: ActivitySurface]) -> [ActivityVariant: ActivitySurface] {
         let m = metrics()
         var out: [ActivityVariant: ActivitySurface] = [:]
         for (k, s) in raw {
             guard let v = ActivityVariant(rawValue: k) else { continue }
             out[v] = clampSurface(s, variant: v, metrics: m)
+        }
+        return out
+    }
+
+    private func parsedRects(_ raw: [String: [ActivityRect]]?,
+                             surfaces: [ActivityVariant: ActivitySurface]) -> [ActivityVariant: [CGRect]] {
+        guard let raw else { return [:] }
+        var out: [ActivityVariant: [CGRect]] = [:]
+        for (k, list) in raw {
+            guard let v = ActivityVariant(rawValue: k) else { continue }
+            let bounds = surfaces[v].map { CGRect(x: 0, y: 0, width: $0.width, height: $0.height) }
+            let rects: [CGRect] = list.compactMap { r in
+                guard r.width.isFinite, r.height.isFinite, r.x.isFinite, r.y.isFinite,
+                      r.width > 0, r.height > 0 else { return nil }
+                let rect = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+                return bounds.map { rect.intersection($0) } ?? rect
+            }.filter { !$0.isNull && $0.width > 0 && $0.height > 0 }
+            out[v] = rects
         }
         return out
     }

@@ -247,15 +247,18 @@ struct IslandGeometry {
     let screen: CGRect
     let scale: CGFloat
     let sensor: CGRect
+    let maximumCornerRadius: CGFloat
     /// Diameter of the trailing privacy indicator, 0 when none (CenterHUDPrivacyIndicatorGeometry.trailing).
     var privacyIndicatorDiameter: CGFloat = 0
 
-    init(screen: CGRect, scale: CGFloat) {
+    init(screen: CGRect, scale: CGFloat, sensorFrame: CGRect? = nil,
+         maximumCornerRadius: CGFloat = K.defaultMaximumCornerRadius) {
         self.screen = screen
         self.scale = scale
-        sensor = CGRect(x: screen.minX + (screen.width - K.sensorSize.width) / 2,
-                        y: screen.maxY - K.sensorTopInset - K.sensorSize.height,
-                        width: K.sensorSize.width, height: K.sensorSize.height)
+        self.maximumCornerRadius = maximumCornerRadius
+        self.sensor = sensorFrame ?? CGRect(x: screen.minX + (screen.width - K.sensorSize.width) / 2,
+                                            y: screen.maxY - K.sensorTopInset - K.sensorSize.height,
+                                            width: K.sensorSize.width, height: K.sensorSize.height)
     }
 
     func roundPx(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
@@ -360,7 +363,7 @@ struct IslandGeometry {
         let h = sensor.height, aspect = content.height > 0 ? content.width / content.height : 1
         let w = roundPx(max(h, aspect * h - 2 * K.adjunctAspectWidthInset))
         return IslandShape(frame: CGRect(x: primary.frame.maxX + K.interContainerPadding, y: sensor.minY, width: w, height: h),
-                           cornerRadius: min(min(w, h) / 2, K.defaultMaximumCornerRadius))
+                           cornerRadius: min(min(w, h) / 2, maximumCornerRadius))
     }
 
     /// Where the adjunct starts its mitosis and ends its recombination (sub_1001f79c4 flag branch): size x
@@ -383,13 +386,13 @@ struct IslandGeometry {
         case .standard, .pill, .shortPill:
             size = CGSize(width: min(max(c.width, sensor.width), maxW), height: min(max(c.height, sensor.height), K.squareLargeHeight))
             radius = min(size.width, size.height) / 2
-            if t == .standard { radius = min(radius, K.defaultMaximumCornerRadius) }
+            if t == .standard { radius = min(radius, maximumCornerRadius) }
         case .square:
             let w = min(maxW, max(K.squareMin.width, c.width))
             size = CGSize(width: w, height: w * K.squareMin.height / K.squareMin.width)
             radius = K.squareRadius; yOffset = K.squareYOffset
         case .squareLarge:
-            size = CGSize(width: maxW, height: K.squareLargeHeight); radius = K.defaultMaximumCornerRadius
+            size = CGSize(width: maxW, height: K.squareLargeHeight); radius = maximumCornerRadius
         case .oval:
             let w = min(maxW, max(K.ovalMin.width, c.width))
             size = CGSize(width: w, height: w * K.ovalMin.height / K.ovalMin.width)
@@ -439,4 +442,242 @@ func cornerInset(_ x: Double, radius r: Double) -> Double {
 func islandPath(_ s: IslandShape) -> CGPath {
     let f = s.frame, r = min(s.cornerRadius, min(f.width, f.height) / 2)
     return CGPath(roundedRect: f, cornerWidth: r, cornerHeight: r, transform: nil)
+}
+
+enum PanSource { case direct, indirect }
+enum PanDirection: Equatable { case collapse, expand, none }
+
+/// Horizontal pan / swipe interaction constants (MenuBarAgentSettings.CenterHUD.Interaction.Pan, 0x04a0..0x05b8).
+enum PanMetrics {
+    static let xRubberbanding = 0.45
+    static let yRubberbandingStretch = 0.08
+    static let yRubberbandingCompress = 0.25
+    static let yRangeBeginTracking = 0.8
+    static let yRangeEndTracking = 1.0
+    static let upOffsetFactor = 16.0
+    static let minEdgePadding = 1.0 / 3.0
+    static let sensorXSafetyMargin = 1.1
+    static let outwardResizeGain = 1.0
+    static let startSideDeadZone = 4.0
+    static let recombineXScaleStretch = 0.5
+    static let recombineXScaleCompress = 0.5
+    static let recombineXRubberbandingStretch = 0.1
+    static let recombineXRubberbandingCompress = 0.25
+    static let hysteresis = 10.0
+    static let indirectHysteresis = 10.0
+    static let flickVelocityThreshold = 150.0
+    static let indirectFlickVelocityThreshold = 2000.0
+    static let maxContentBlur = 10.0
+    static let indirectSwipeSensitivity = 0.5
+    static let trackingSpring = (damping: 0.85, response: 0.694, retargetImpulse: 0.02)
+    static let settleSpring = (damping: 0.512, response: 0.6)
+
+    /// 27.3 symmetric rubberband easing (sub_1002e335c).
+    static func rubberBand(lo: Double = 0, hi: Double = 0, limit: Double, value: Double) -> Double {
+        guard limit > 0 else { return min(max(value, lo), hi) }
+        if value < lo {
+            let d = lo - value
+            return lo - limit * (1 - 1 / (d * 0.55 / limit + 1))
+        }
+        if value > hi {
+            let d = value - hi
+            return hi + limit * (1 - 1 / (d * 0.55 / limit + 1))
+        }
+        return value
+    }
+}
+
+/// Tracks pan hysteresis, scaled translation, and peak flick velocity (0x100095920..0x1000966cc).
+struct PanTracker {
+    let source: PanSource
+    let isRTL: Bool
+    private(set) var rawTranslation: CGPoint = .zero
+    private(set) var velocityX: Double = 0
+    private(set) var peakVelocityX: Double = 0
+    private(set) var didCrossHysteresis = false
+
+    init(source: PanSource, isRTL: Bool = false) {
+        self.source = source
+        self.isRTL = isRTL
+    }
+
+    private var scale: Double { source == .indirect ? PanMetrics.indirectSwipeSensitivity : 1.0 }
+    private func normalizedX(_ x: Double) -> Double { (isRTL ? -x : x) * scale }
+
+    mutating func update(translation: CGPoint, velocityX v: Double) {
+        rawTranslation = translation
+        let scaled = normalizedX(Double(translation.x))
+        let h = source == .indirect ? PanMetrics.indirectHysteresis : PanMetrics.hysteresis
+        if abs(scaled) > h { didCrossHysteresis = true }
+        let nv = isRTL ? -v : v
+        velocityX = nv
+        if abs(nv) > abs(peakVelocityX) { peakVelocityX = nv }
+    }
+
+    /// Scaled translation for visual pan feedback; stays 0 inside startSideDeadZone until engaged.
+    var visualTranslation: CGPoint {
+        let sx = normalizedX(Double(rawTranslation.x))
+        guard didCrossHysteresis || abs(sx) >= PanMetrics.startSideDeadZone else { return .zero }
+        return CGPoint(x: sx, y: Double(rawTranslation.y) * scale)
+    }
+
+    /// Release decision (0x1000961bc & 0x100096434).
+    func releaseDirection(canCollapse: Bool) -> PanDirection {
+        let sx = normalizedX(Double(rawTranslation.x))
+        let dir: PanDirection
+        if didCrossHysteresis {
+            dir = sx > 0 ? .expand : (sx < 0 ? .collapse : .none)
+        } else if abs(sx) < PanMetrics.startSideDeadZone {
+            return .none
+        } else {
+            let v = abs(velocityX) >= abs(peakVelocityX) ? velocityX : peakVelocityX
+            let threshold = source == .indirect ? PanMetrics.indirectFlickVelocityThreshold : PanMetrics.flickVelocityThreshold
+            guard abs(v) > threshold else { return .none }
+            dir = v > 0 ? .expand : .collapse
+        }
+        return dir == .collapse && !canCollapse ? .none : dir
+    }
+}
+
+/// Primary and adjunct frame calculations during interactive pan (0x1001fb054, 0x1001fb2e4).
+enum PanLayout {
+    struct PrimaryResult {
+        let frame: CGRect
+        let contentTransitionProgress: Double
+        let direction: PanDirection
+    }
+
+    static func primary(resting: CGRect, sensor: CGRect, containerWidth: CGFloat, translation: CGPoint) -> PrimaryResult {
+        let dx = Double(translation.x), dy = Double(translation.y)
+        let w = Double(resting.width), h = Double(resting.height)
+        guard w > 0, h > 0 else { return PrimaryResult(frame: resting, contentTransitionProgress: 0, direction: .none) }
+
+        let rawScaleX = (w + dx * PanMetrics.outwardResizeGain) / w
+        let roomX: Double
+        if rawScaleX < 1 {
+            let minHalf = min(Double(resting.midX - sensor.minX), Double(sensor.maxX - resting.midX))
+            roomX = max(min(1 - (2 * minHalf * PanMetrics.sensorXSafetyMargin) / w, 1), 0)
+        } else {
+            let avail = Double(containerWidth)
+            roomX = avail > 0 ? max(1 - (w + 2 * PanMetrics.minEdgePadding) / avail, 0) : PanMetrics.xRubberbanding
+        }
+        let xLimit = min(PanMetrics.xRubberbanding, roomX)
+        let adjScaleX = 1 + PanMetrics.rubberBand(limit: xLimit, value: rawScaleX - 1)
+
+        let rawScaleY = (h + dy * PanMetrics.outwardResizeGain) / h
+        let yLimit = rawScaleY < 1 ? PanMetrics.yRubberbandingCompress : PanMetrics.yRubberbandingStretch
+        let adjScaleY = 1 + PanMetrics.rubberBand(limit: yLimit, value: rawScaleY - 1)
+
+        let newW = CGFloat(w * adjScaleX), newH = CGFloat(h * adjScaleY)
+        let upOffset = CGFloat(adjScaleY < 1 ? PanMetrics.upOffsetFactor * (1 - adjScaleY) : 0)
+        let rawMinX = min(resting.midX - newW / 2, sensor.minX)
+        let rawMaxX = max(resting.midX + newW / 2, sensor.maxX)
+        let frame = CGRect(x: rawMinX, y: resting.midY - newH / 2 + upOffset, width: rawMaxX - rawMinX, height: newH)
+        let progress = xLimit > 0 ? min(max(abs(adjScaleX - 1) / xLimit, 0), 1) : 0
+        let dir: PanDirection = dx == 0 ? .none : (dx < 0 ? .collapse : .expand)
+        return PrimaryResult(frame: frame, contentTransitionProgress: progress, direction: dir)
+    }
+
+    static func adjunct(resting: CGRect, deltaX: Double) -> CGRect {
+        let w = Double(resting.width)
+        guard w > 0 else { return resting }
+        let scaleGain = deltaX < 0 ? PanMetrics.recombineXScaleCompress : PanMetrics.recombineXScaleStretch
+        let limit = deltaX < 0 ? PanMetrics.recombineXRubberbandingCompress : PanMetrics.recombineXRubberbandingStretch
+        let rawScale = (w + deltaX * scaleGain) / w
+        let adjScale = 1 + PanMetrics.rubberBand(limit: limit, value: rawScale - 1)
+        let newW = CGFloat(w * adjScale)
+        return CGRect(x: resting.midX - newW / 2, y: resting.minY, width: newW, height: resting.height)
+    }
+}
+
+/// CenterHUD display style (MenuBarAgent sub_100202c90): 0 hardware aperture, 1 emulated software CenterHUD, 2 none (menu bar).
+enum DisplayStyle: Int, Equatable {
+    case hardware = 0
+    case emulated = 1
+    case none = 2
+}
+
+/// Display properties evaluated by DisplayComponent / sub_100202c90.
+struct DisplayDescriptor: Equatable {
+    let displayID: CGDirectDisplayID
+    let frame: CGRect
+    let scale: CGFloat
+    let millimeters: CGSize
+    let isMain: Bool
+    let hasHardwareAperture: Bool
+    let hardwareEnabled: Bool
+    let hardwareMaximumCornerRadius: CGFloat?
+    let hardwareSensorFrame: CGRect?
+
+    init(displayID: CGDirectDisplayID, frame: CGRect, scale: CGFloat, millimeters: CGSize = .zero,
+         isMain: Bool, hasHardwareAperture: Bool = false, hardwareEnabled: Bool = true,
+         hardwareMaximumCornerRadius: CGFloat? = nil, hardwareSensorFrame: CGRect? = nil) {
+        self.displayID = displayID
+        self.frame = frame
+        self.scale = scale
+        self.millimeters = millimeters
+        self.isMain = isMain
+        self.hasHardwareAperture = hasHardwareAperture
+        self.hardwareEnabled = hardwareEnabled
+        self.hardwareMaximumCornerRadius = hardwareMaximumCornerRadius
+        self.hardwareSensorFrame = hardwareSensorFrame
+    }
+}
+
+/// Per-display CenterHUD display metrics (sub_100202814, sub_100202d1c, sub_100202d48).
+struct CenterHUDDisplayMetrics: Equatable {
+    let style: DisplayStyle
+    let displayID: CGDirectDisplayID
+    let displayFrame: CGRect
+    let availableFrame: CGRect
+    let dynamicSensorFrame: CGRect
+    let physicalSensorFrame: CGRect
+    let defaultMaximumCornerRadius: CGFloat
+    let scale: CGFloat
+    let millimeters: CGSize
+
+    var geometry: IslandGeometry {
+        IslandGeometry(screen: displayFrame, scale: scale,
+                       sensorFrame: dynamicSensorFrame,
+                       maximumCornerRadius: defaultMaximumCornerRadius)
+    }
+}
+
+/// DisplayComponent + sub_100202c90 style selector and per-display metrics builder.
+enum DisplayComponent {
+    static func style(disabled: Bool = false, emulate: Bool, descriptor: DisplayDescriptor) -> DisplayStyle {
+        if disabled { return .none }
+        if descriptor.hasHardwareAperture { return descriptor.hardwareEnabled ? .hardware : .none }
+        if emulate && descriptor.isMain { return .emulated }
+        return .none
+    }
+
+    static func displayMetrics(disabled: Bool = false, emulate: Bool, descriptor: DisplayDescriptor) -> CenterHUDDisplayMetrics? {
+        let s = style(disabled: disabled, emulate: emulate, descriptor: descriptor)
+        guard s != .none else { return nil }
+        let f = descriptor.frame
+        let dynSensor: CGRect
+        let radius: CGFloat
+        if s == .hardware, let hwSensor = descriptor.hardwareSensorFrame {
+            dynSensor = hwSensor
+            radius = descriptor.hardwareMaximumCornerRadius ?? K.defaultMaximumCornerRadius
+        } else {
+            dynSensor = CGRect(x: f.minX + (f.width - K.sensorSize.width) / 2,
+                               y: f.maxY - K.sensorTopInset - K.sensorSize.height,
+                               width: K.sensorSize.width, height: K.sensorSize.height)
+            radius = s == .hardware
+                ? (descriptor.hardwareMaximumCornerRadius ?? K.defaultMaximumCornerRadius)
+                : K.defaultMaximumCornerRadius
+        }
+        let phys = CGRect(x: dynSensor.minX + 0.6, y: dynSensor.minY,
+                          width: dynSensor.width - 1.2, height: dynSensor.height - 1)
+        return CenterHUDDisplayMetrics(style: s, displayID: descriptor.displayID, displayFrame: f, availableFrame: f,
+                                       dynamicSensorFrame: dynSensor, physicalSensorFrame: phys,
+                                       defaultMaximumCornerRadius: radius, scale: descriptor.scale,
+                                       millimeters: descriptor.millimeters)
+    }
+
+    static func resolveAll(_ descriptors: [DisplayDescriptor], disabled: Bool = false, emulate: Bool) -> [CenterHUDDisplayMetrics] {
+        descriptors.compactMap { displayMetrics(disabled: disabled, emulate: emulate, descriptor: $0) }
+    }
 }

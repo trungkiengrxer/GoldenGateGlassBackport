@@ -1,8 +1,11 @@
 // Off-screen render surface for IslandActivityKit clients (compiled into ClientKit and GGApp).
 // Renders an NSView (or SwiftUI view wrapped in NSHostingView on AppKit clients) inside an invisible
 // off-screen borderless window so QuartzCore commits a CAContext that ControlCenter's CALayerHost
-// can display across processes (proven by spikes-2026-11-30/probe.swift).
+// can display across processes (proven by spikes-2026-11-30/probe.swift), and replays synthesized mouse
+// and scroll events sent by the host.
 import AppKit
+import CoreGraphics
+import Foundation
 import QuartzCore
 #if !GGAPP_NO_NSHOSTINGVIEW
 import SwiftUI
@@ -21,6 +24,11 @@ private final class OffscreenWindow: NSWindow {
     private let maxSize: CGSize
     private let fixedHeight: CGFloat?
     private let fallbackSize: CGSize
+    private var updateObserver: NSObjectProtocol?
+    private var eventCounter = 1
+    private var inNestedModalTrack = false
+    private var isPointerInside = false
+    var onLayoutChange: (() -> Void)?
 
     /// Off-screen borderless window at x = -20000, y = -20000 hosting `contentView` (works in AppKit and Mac Catalyst).
     init(contentView: NSView, maxSize: CGSize, fixedHeight: CGFloat?) {
@@ -35,6 +43,7 @@ private final class OffscreenWindow: NSWindow {
         w.backgroundColor = .clear
         w.hasShadow = false
         w.ignoresMouseEvents = true
+        w.acceptsMouseMovedEvents = true
         w.isExcludedFromWindowsMenu = true
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .stationary, .fullScreenAuxiliary]
@@ -44,6 +53,11 @@ private final class OffscreenWindow: NSWindow {
         self.window = w
         _ = measure()
         w.orderFrontRegardless()
+        updateObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didUpdateNotification, object: w, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onLayoutChange?() }
+        }
     }
 
     #if !GGAPP_NO_NSHOSTINGVIEW
@@ -96,7 +110,144 @@ private final class OffscreenWindow: NSWindow {
         return 0
     }
 
+    /// Collects interactive control bounds (SwiftUI KeyViewProxy / buttons and enabled AppKit NSControls)
+    /// in top-left content coordinates so the host avoids collapsing expanded cards when clicking controls.
+    func interactiveRects() -> [ActivityRect] {
+        var out: [ActivityRect] = []
+        collectInteractiveRects(in: contentView, out: &out)
+        return out
+    }
+
+    private func collectInteractiveRects(in view: NSView, out: inout [ActivityRect]) {
+        guard !view.isHidden, view.alphaValue > 0.01 else { return }
+        if view !== contentView, isInteractiveControl(view) {
+            let r = view.convert(view.bounds, to: contentView)
+            let y = contentView.isFlipped ? r.minY : contentView.bounds.height - r.maxY
+            if r.width > 0, r.height > 0 {
+                out.append(ActivityRect(x: Double(r.minX), y: Double(y),
+                                        width: Double(r.width), height: Double(r.height)))
+            }
+            return
+        }
+        for sub in view.subviews {
+            collectInteractiveRects(in: sub, out: &out)
+        }
+    }
+
+    private func isInteractiveControl(_ view: NSView) -> Bool {
+        let cls = NSStringFromClass(type(of: view))
+        if cls.contains("KeyViewProxy") || cls.contains("SwiftUIAppKitButton") {
+            return true
+        }
+        if let c = view as? NSControl, c.isEnabled {
+            if let tf = c as? NSTextField { return tf.isEditable || tf.action != nil }
+            return true
+        }
+        return false
+    }
+
+    /// Replays a host-forwarded pointer event (top-left content coordinates) into the off-screen window.
+    func sendPointer(phase: ActivityPointerPhase, point: CGPoint) {
+        let winPt = NSPoint(x: point.x, y: contentView.bounds.height - point.y)
+        let ts = ProcessInfo.processInfo.systemUptime
+        let wn = window.windowNumber
+        switch phase {
+        case .down:
+            guard let ev = NSEvent.mouseEvent(with: .leftMouseDown, location: winPt, modifierFlags: [],
+                                              timestamp: ts, windowNumber: wn, context: nil,
+                                              eventNumber: nextEventNumber(), clickCount: 1, pressure: 1) else { return }
+            inNestedModalTrack = true
+            window.sendEvent(ev)
+            inNestedModalTrack = false
+        case .drag:
+            guard let ev = NSEvent.mouseEvent(with: .leftMouseDragged, location: winPt, modifierFlags: [],
+                                              timestamp: ts, windowNumber: wn, context: nil,
+                                              eventNumber: nextEventNumber(), clickCount: 1, pressure: 1) else { return }
+            if inNestedModalTrack { NSApp.postEvent(ev, atStart: false) } else { window.sendEvent(ev) }
+        case .up:
+            guard let ev = NSEvent.mouseEvent(with: .leftMouseUp, location: winPt, modifierFlags: [],
+                                              timestamp: ts, windowNumber: wn, context: nil,
+                                              eventNumber: nextEventNumber(), clickCount: 1, pressure: 0) else { return }
+            if inNestedModalTrack { NSApp.postEvent(ev, atStart: false) } else { window.sendEvent(ev) }
+        case .hoverMove:
+            if !isPointerInside {
+                isPointerInside = true
+                if let enter = NSEvent.enterExitEvent(with: .mouseEntered, location: winPt, modifierFlags: [],
+                                                      timestamp: ts, windowNumber: wn, context: nil,
+                                                      eventNumber: nextEventNumber(), trackingNumber: 0, userData: nil) {
+                    window.sendEvent(enter)
+                }
+            }
+            if let move = NSEvent.mouseEvent(with: .mouseMoved, location: winPt, modifierFlags: [],
+                                             timestamp: ts, windowNumber: wn, context: nil,
+                                             eventNumber: nextEventNumber(), clickCount: 0, pressure: 0) {
+                window.sendEvent(move)
+            }
+        case .hoverExit:
+            guard isPointerInside else { return }
+            isPointerInside = false
+            if let exit = NSEvent.enterExitEvent(with: .mouseExited, location: winPt, modifierFlags: [],
+                                                 timestamp: ts, windowNumber: wn, context: nil,
+                                                 eventNumber: nextEventNumber(), trackingNumber: 0, userData: nil) {
+                window.sendEvent(exit)
+            }
+        }
+    }
+
+    /// Replays a scroll gesture at top-left content coordinates (scrolls NSScrollView directly or forwards CGEvent).
+    func sendScroll(point: CGPoint, deltaX: CGFloat, deltaY: CGFloat) {
+        let winPt = NSPoint(x: point.x, y: contentView.bounds.height - point.y)
+        let viewPt = contentView.convert(winPt, from: nil)
+        if let sv = findScrollView(at: viewPt, in: contentView) {
+            let clip = sv.contentView
+            let docSize = sv.documentView?.bounds.size ?? .zero
+            let clipSize = clip.bounds.size
+            let maxX = max(0, docSize.width - clipSize.width)
+            let maxY = max(0, docSize.height - clipSize.height)
+            let cur = clip.bounds.origin
+            let nx = min(max(0, cur.x - deltaX), maxX)
+            let ny = clip.isFlipped ? min(max(0, cur.y - deltaY), maxY) : min(max(0, cur.y + deltaY), maxY)
+            clip.scroll(to: NSPoint(x: nx, y: ny))
+            sv.reflectScrolledClipView(clip)
+            return
+        }
+        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                               wheel1: Int32(deltaY.rounded()), wheel2: Int32(deltaX.rounded()), wheel3: 0) else { return }
+        let mainH = NSScreen.screens.first?.frame.height ?? 1080
+        cg.location = CGPoint(x: winPt.x, y: mainH - winPt.y)
+        if let ev = NSEvent(cgEvent: cg), let target = contentView.hitTest(viewPt) {
+            target.scrollWheel(with: ev)
+        }
+    }
+
+    private func findScrollView(at pointInContent: NSPoint, in view: NSView) -> NSScrollView? {
+        guard !view.isHidden, view.alphaValue > 0.01 else { return nil }
+        let local = view.convert(pointInContent, from: contentView)
+        guard view.bounds.contains(local) else { return nil }
+        for sub in view.subviews.reversed() {
+            if let sv = findScrollView(at: pointInContent, in: sub) { return sv }
+        }
+        return view as? NSScrollView
+    }
+
+    private func nextEventNumber() -> Int {
+        eventCounter += 1
+        return eventCounter
+    }
+
     func close() {
+        if let obs = updateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            updateObserver = nil
+        }
+        if inNestedModalTrack,
+           let up = NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [],
+                                       timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: window.windowNumber, context: nil,
+                                       eventNumber: nextEventNumber(), clickCount: 1, pressure: 0) {
+            NSApp.postEvent(up, atStart: true)
+        }
+        onLayoutChange = nil
         window.orderOut(nil)
         window.contentView = nil
         window.close()

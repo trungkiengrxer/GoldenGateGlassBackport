@@ -42,30 +42,41 @@ island/build/IslandDemo.app/Contents/MacOS/IslandDemo live
 
 ## Island Activity API
 
-Any app can publish its own Live Activity into the backported island, mirroring macOS 27.3 Live Activities (client process draws its own content; `GGIsland.dylib` in ControlCenter hosts the remote `CAContext` layers via `CALayerHost` and owns the island shape, springs, split/merge, and transitions).
+Any app can publish its own interactive Live Activity into the backported island, mirroring macOS 27.3 Live Activities (client process draws its own content; `GGIsland.dylib` in ControlCenter hosts the remote `CAContext` layers via `CALayerHost` and owns the island shape, springs, split/merge, transitions, and lock-screen space).
 
-Add `island/Sources/ActivityWire.swift` and `island/ClientKit/*.swift` to your app target:
+- **Swift Package (macOS 15+, Swift 5 & 6):** add `island/ClientKit/Package` (`IslandActivityKit`)
+- **Direct files:** add `island/Sources/ActivityWire.swift` and `island/ClientKit/*.swift` to your app target
+- **Full integration guide:** see [ClientKit/README.md](ClientKit/README.md)
 
 ```swift
 import SwiftUI
+import IslandActivityKit
 
 if IslandActivityKit.isAvailable {
     let activity = IslandActivity(
         kind: "demo",
+        showsOnLockScreen: false,
+        allowsLockScreenExpansion: false,
         compactLeading: { Image(systemName: "waveform") },
         compactTrailing: { Text("0:12").monospacedDigit() },
         minimal: { Image(systemName: "waveform") },
-        expanded: { Text("Live Activity").frame(width: 260, height: 80) }
+        expanded: {
+            VStack(spacing: 8) {
+                Text("Live Activity")
+                Button("Action") { print("Pressed!") }
+            }
+            .frame(width: 260, height: 108)
+        }
     )
-    activity.onTap = { variant, point in print(variant, point) }
+    activity.onHover = { hovering in print("hover:", hovering) }
     activity.start()
-    // Content updates automatically via SwiftUI state / TimelineView.
-    // Call activity.refreshSizes() if a view's ideal width changes, and activity.end() when done.
 }
 ```
 
 Mac Catalyst apps (which load `iOSSupport/SwiftUI` without `NSHostingView`) can compile with `-D GGAPP_NO_NSHOSTINGVIEW` and use the `NSView` initializer `IslandActivity(kind:compactLeadingView:compactTrailingView:minimalView:expandedView:)`.
 
-**Sandbox:** non-sandboxed apps connect to `com.goldengate.island.api`. Sandboxed apps cannot look up arbitrary Mach names; they need either an app group whose alias (`<group>.com.goldengate.island.api`) the island registers in `ActivityServer.defaultNames`, or the entitlement `com.apple.security.temporary-exception.mach-lookup.global-name = com.goldengate.island.api`.
+**Sandbox:** non-sandboxed apps connect to `com.goldengate.island.api`. Sandboxed apps can use the zero-config shared group `group.com.goldengate.island` (pre-registered as `group.com.goldengate.island.com.goldengate.island.api`), configure custom groups via `defaults write com.goldengate.island activityAppGroups -array "<group>"` (or `-g GGIsland.activityAppGroups`) followed by `notifyutil -p com.goldengate.island.aliases.reload`, or use `com.apple.security.temporary-exception.mach-lookup.global-name = com.goldengate.island.api`.
 
-**Non-goals (v1):** interactive SwiftUI controls inside hosted layers (taps are delivered as variant + top-left point for client hit-testing), multiple displays, banner/alerting takeover for third-party clients, and cross-process identity verification.
+**Interactive controls & lock screen:** pointer events (`down`, `drag`, `up`, `hover`) and scroll events are forwarded to the off-screen variant window (`NSEvent` synthesis) so SwiftUI `Button`s, `Slider`s, `ScrollView`s, and AppKit `NSControl`s work natively without collapsing the expanded island when clicked; clicking empty background collapses the island. Lock-screen display and expansion are opt-in per activity (`showsOnLockScreen`, `allowsLockScreenExpansion`, both defaulting to `false`).
+
+**Non-goals (v2):** multiple displays (handled by host display routing), banner/alerting takeover for third-party clients beyond `preferredMode: .expanded`, and cross-process identity verification.

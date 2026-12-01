@@ -1,5 +1,6 @@
 // What the island shows, decided from bridge events (window-free). M3 scope: volume and display brightness (expanded
 // slider, 27.3 preferredPresentationVariant = expanded) and Focus (compact). RE: docs/RE-27-CENTERHUD.md section 6.3b.
+import CoreGraphics
 import Foundation
 
 enum LevelKind: Equatable { case volume, displayBrightness }
@@ -170,4 +171,332 @@ struct IslandController {
     }
 
     func suppressesBanner(now: Double) -> Bool { now < suppressUntil }
+}
+
+enum PanCapability: Equatable { case none, revealOnly, hideOrReveal }
+
+enum SwipeZone: Equatable { case inert, compact, split, expanded, momentary }
+
+protocol SwipeHideable: Hashable {
+    var isUserHideable: Bool { get }
+}
+
+/// LIFO stack of user-hidden Live Activities (MenuBarCore.HiddenLiveActivityStack).
+struct HiddenLiveActivityStack<Element: Hashable> {
+    private(set) var items: [Element] = []
+
+    var isEmpty: Bool { items.isEmpty }
+    func contains(_ e: Element) -> Bool { items.contains(e) }
+
+    mutating func hide(_ e: Element) {
+        items.removeAll { $0 == e }
+        items.append(e)
+    }
+
+    mutating func revealLast(where predicate: (Element) -> Bool = { _ in true }) -> Element? {
+        guard let idx = items.lastIndex(where: predicate) else { return nil }
+        return items.remove(at: idx)
+    }
+
+    mutating func prune(keeping active: Set<Element>) {
+        items.removeAll { !active.contains($0) }
+    }
+}
+
+enum SwipePolicy {
+    static func capability(for zone: SwipeZone, primary: PassiveElement?, hasHidden: Bool) -> PanCapability {
+        switch zone {
+        case .inert: return hasHidden ? .revealOnly : .none
+        case .compact, .split:
+            if primary?.isUserHideable == true { return .hideOrReveal }
+            return hasHidden ? .revealOnly : .none
+        case .expanded, .momentary: return .none
+        }
+    }
+
+    static func capability<Element: SwipeHideable>(for zone: SwipeZone, element: Element?, hasHidden: Bool) -> PanCapability {
+        switch zone {
+        case .inert: return hasHidden ? .revealOnly : .none
+        case .compact, .split:
+            if element?.isUserHideable == true { return .hideOrReveal }
+            return hasHidden ? .revealOnly : .none
+        case .expanded, .momentary: return .none
+        }
+    }
+}
+
+struct SwipeContext<Element: SwipeHideable> {
+    let zone: SwipeZone
+    let primary: Element?
+    let isInteractiveControlHit: Bool
+    let eligibleRaw: Set<Element>
+    let lockEligible: Set<Element>
+    let isRTL: Bool
+}
+
+enum SwipeOutcome<Element: Hashable>: Equatable {
+    case none
+    case interactive
+    case tap
+    case panning(CGPoint)
+    case cancelPan
+    case hide(Element)
+    case reveal(Element)
+}
+
+/// Disambiguates taps, interactive control drags, and horizontal hide/reveal pans.
+struct SwipeInteractionState<Element: SwipeHideable> {
+    enum Phase { case began, changed, ended }
+
+    var hidden = HiddenLiveActivityStack<Element>()
+    private var tracker: PanTracker?
+    private var startPoint: CGPoint?
+    private var lastPoint: CGPoint?
+    private var lastTime: Double = 0
+    private var owningInteractive = false
+    private var engagedPan = false
+
+    private var scrollTracker: PanTracker?
+    private var scrollDelta: CGPoint = .zero
+    private var scrollLastTime: Double = 0
+    private var scrollActive = false
+
+    mutating func handleDirect(phase: Phase, pointX: Double, pointY: Double, timestamp: Double,
+                               context: SwipeContext<Element>) -> SwipeOutcome<Element> {
+        hidden.prune(keeping: context.eligibleRaw)
+        switch phase {
+        case .began:
+            engagedPan = false
+            owningInteractive = context.isInteractiveControlHit
+            startPoint = CGPoint(x: pointX, y: pointY)
+            lastPoint = startPoint
+            lastTime = timestamp
+            guard !owningInteractive else { return .interactive }
+            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            tracker = cap == .none ? nil : PanTracker(source: .direct, isRTL: context.isRTL)
+            return .none
+
+        case .changed:
+            if owningInteractive { return .interactive }
+            guard let start = startPoint, var t = tracker else { return .none }
+            let dx = pointX - Double(start.x), dy = pointY - Double(start.y)
+            let dt = max(timestamp - lastTime, 1.0 / 240.0)
+            let vx = (pointX - Double(lastPoint?.x ?? start.x)) / dt
+            lastPoint = CGPoint(x: pointX, y: pointY)
+            lastTime = timestamp
+            if !engagedPan {
+                guard abs(dx) >= PanMetrics.startSideDeadZone, abs(dx) >= abs(dy) else { return .none }
+                engagedPan = true
+            }
+            t.update(translation: CGPoint(x: dx, y: dy), velocityX: vx)
+            tracker = t
+            return .panning(t.visualTranslation)
+
+        case .ended:
+            defer { startPoint = nil; lastPoint = nil; tracker = nil; owningInteractive = false; engagedPan = false }
+            if owningInteractive { return .interactive }
+            guard engagedPan, let t = tracker else { return .tap }
+            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: context)
+        }
+    }
+
+    mutating func handleScroll(isBegan: Bool, isChanged: Bool, isEnded: Bool,
+                               dx: Double, dy: Double, timestamp: Double,
+                               context: SwipeContext<Element>) -> SwipeOutcome<Element> {
+        hidden.prune(keeping: context.eligibleRaw)
+        if isBegan {
+            scrollActive = false
+            scrollDelta = .zero
+            scrollLastTime = timestamp
+            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            scrollTracker = cap == .none ? nil : PanTracker(source: .indirect, isRTL: context.isRTL)
+            return .none
+        }
+        if isChanged {
+            guard var t = scrollTracker else { return .none }
+            scrollDelta.x += dx
+            scrollDelta.y += dy
+            let dt = max(timestamp - scrollLastTime, 1.0 / 240.0)
+            let vx = dx / dt
+            scrollLastTime = timestamp
+            if !scrollActive {
+                guard abs(Double(scrollDelta.x)) * PanMetrics.indirectSwipeSensitivity >= PanMetrics.startSideDeadZone,
+                      abs(scrollDelta.x) >= abs(scrollDelta.y) else { return .none }
+                scrollActive = true
+            }
+            t.update(translation: scrollDelta, velocityX: vx)
+            scrollTracker = t
+            return .panning(t.visualTranslation)
+        }
+        if isEnded {
+            defer { scrollActive = false; scrollDelta = .zero; scrollTracker = nil }
+            guard scrollActive, let t = scrollTracker else { return .none }
+            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: context)
+        }
+        return .none
+    }
+
+    private mutating func resolve(direction: PanDirection, context: SwipeContext<Element>) -> SwipeOutcome<Element> {
+        switch direction {
+        case .collapse:
+            if let primary = context.primary, primary.isUserHideable {
+                hidden.hide(primary)
+                return .hide(primary)
+            }
+            return .cancelPan
+        case .expand:
+            if let revealed = hidden.revealLast(where: { context.lockEligible.contains($0) }) {
+                return .reveal(revealed)
+            }
+            return .cancelPan
+        case .none:
+            return .cancelPan
+        }
+    }
+}
+
+struct TargetedIslandEvent: Equatable {
+    let event: IslandEvent
+    let targetDisplayID: CGDirectDisplayID?
+}
+
+/// Extracts explicit targetDisplayID from OSD selector args (0 / missing -> nil fallback to main/active display).
+func parseOSDTargetDisplayID(_ event: String, _ args: [Any]) -> CGDirectDisplayID? {
+    func disp(_ i: Int) -> CGDirectDisplayID? {
+        guard i < args.count, let n = args[i] as? NSNumber else { return nil }
+        let v = n.uint32Value
+        return v == 0 ? nil : CGDirectDisplayID(v)
+    }
+    switch event {
+    case chicletsSelector,
+         "showImage:onDisplayID:priority:msecUntilFade:",
+         "showImage:onDisplayID:priority:msecUntilFade:withText:",
+         "showImageAtPath:onDisplayID:priority:msecUntilFade:withText:",
+         "showFullScreenImage:onDisplayID:priority:msecToAnimate:":
+        return disp(1)
+    case "showDisplayBrightness:value:max:isEnabled:", "fadeClassicImageOnDisplay:":
+        return disp(0)
+    default:
+        return nil
+    }
+}
+
+/// Parses OSD bridge event together with its explicit targetDisplayID (RouteSystemBannersStep 0x100018c6c).
+func parseTargetedOSD(_ event: String, _ args: [Any]) -> TargetedIslandEvent? {
+    if let e = parseOSD(event, args) {
+        return TargetedIslandEvent(event: e, targetDisplayID: parseOSDTargetDisplayID(event, args))
+    }
+    if event == "showDisplayBrightness:value:max:isEnabled:",
+       args.count >= 3,
+       let v = (args[1] as? NSNumber)?.doubleValue,
+       let m = (args[2] as? NSNumber)?.doubleValue, m > 0 {
+        return TargetedIslandEvent(event: .level(.displayBrightness, value: min(max(v / m, 0), 1), fadeMs: 1000),
+                                   targetDisplayID: parseOSDTargetDisplayID(event, args))
+    }
+    return nil
+}
+
+/// Routes banners strictly by targetDisplayID when specified, or falls back to main / first active display (0x100018c24..0x100018c88).
+enum DisplayRouter {
+    static func targetDisplay(requested: CGDirectDisplayID?, activeDisplayIDs: [CGDirectDisplayID],
+                              mainDisplayID: CGDirectDisplayID?) -> CGDirectDisplayID? {
+        if let requested {
+            return activeDisplayIDs.contains(requested) ? requested : nil
+        }
+        if let mainDisplayID, activeDisplayIDs.contains(mainDisplayID) { return mainDisplayID }
+        return activeDisplayIDs.first
+    }
+
+    static func shouldForwardToClassicOSD(_ event: String, _ args: [Any],
+                                          activeDisplayIDs: [CGDirectDisplayID],
+                                          mainDisplayID: CGDirectDisplayID?) -> Bool {
+        guard let parsed = parseTargetedOSD(event, args), case .level = parsed.event else { return true }
+        return targetDisplay(requested: parsed.targetDisplayID, activeDisplayIDs: activeDisplayIDs,
+                             mainDisplayID: mainDisplayID) == nil
+    }
+}
+
+/// Reconciles active CenterHUD displays and isolates banner controllers per displayID.
+struct MultiDisplayController {
+    struct DisplayDelta {
+        let added: [CenterHUDDisplayMetrics]
+        let updated: [CenterHUDDisplayMetrics]
+        let removed: [CGDirectDisplayID]
+    }
+
+    var disabled: Bool
+    var emulate: Bool
+    private(set) var metricsByDisplay: [CGDirectDisplayID: CenterHUDDisplayMetrics] = [:]
+    private(set) var activeDisplayIDs: [CGDirectDisplayID] = []
+    private(set) var mainDisplayID: CGDirectDisplayID?
+    private var controllers: [CGDirectDisplayID: IslandController] = [:]
+
+    init(disabled: Bool = false, emulate: Bool = true) {
+        self.disabled = disabled
+        self.emulate = emulate
+    }
+
+    mutating func updateDisplays(_ descriptors: [DisplayDescriptor]) -> DisplayDelta {
+        mainDisplayID = descriptors.first(where: \.isMain)?.displayID
+        let resolved = DisplayComponent.resolveAll(descriptors, disabled: disabled, emulate: emulate)
+        let nextIDs = resolved.map(\.displayID)
+        let nextSet = Set(nextIDs)
+        var added: [CenterHUDDisplayMetrics] = []
+        var updated: [CenterHUDDisplayMetrics] = []
+        let removed = activeDisplayIDs.filter { !nextSet.contains($0) }
+        for id in removed {
+            metricsByDisplay.removeValue(forKey: id)
+            controllers.removeValue(forKey: id)
+        }
+        for m in resolved {
+            if let old = metricsByDisplay[m.displayID] {
+                if old != m { updated.append(m) }
+            } else {
+                added.append(m)
+                controllers[m.displayID] = IslandController()
+            }
+            metricsByDisplay[m.displayID] = m
+        }
+        activeDisplayIDs = nextIDs
+        return DisplayDelta(added: added, updated: updated, removed: removed)
+    }
+
+    func controller(for displayID: CGDirectDisplayID) -> IslandController? { controllers[displayID] }
+
+    mutating func updateController(for displayID: CGDirectDisplayID, _ body: (inout IslandController) -> Void) {
+        guard controllers[displayID] != nil else { return }
+        body(&controllers[displayID]!)
+    }
+
+    mutating func updateAllControllers(_ body: (inout IslandController) -> Void) {
+        for id in activeDisplayIDs where controllers[id] != nil { body(&controllers[id]!) }
+    }
+
+    @discardableResult
+    mutating func handleOSD(_ event: String, _ args: [Any], now: Double) -> CGDirectDisplayID? {
+        guard let parsed = parseTargetedOSD(event, args),
+              let target = DisplayRouter.targetDisplay(requested: parsed.targetDisplayID,
+                                                       activeDisplayIDs: activeDisplayIDs,
+                                                       mainDisplayID: mainDisplayID) else { return nil }
+        _ = controllers[target]?.handle(parsed.event, now: now)
+        return target
+    }
+
+    var nearestDeadline: Double? {
+        controllers.values.compactMap(\.deadline).min()
+    }
+
+    mutating func tickAll(now: Double) {
+        for id in activeDisplayIDs { controllers[id]?.tick(now: now) }
+    }
+
+    func suppressesBanner(now: Double) -> Bool {
+        controllers.values.contains { $0.suppressesBanner(now: now) }
+    }
+
+    func shouldForwardToClassicOSD(_ event: String, _ args: [Any]) -> Bool {
+        DisplayRouter.shouldForwardToClassicOSD(event, args, activeDisplayIDs: activeDisplayIDs, mainDisplayID: mainDisplayID)
+    }
 }

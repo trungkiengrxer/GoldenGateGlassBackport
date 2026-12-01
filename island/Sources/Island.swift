@@ -227,6 +227,23 @@ final class IslandPanel: NSPanel {
     enum DragPhase { case began, changed, ended }
     /// Mouse down/drag/up inside the island, in the coordinates of the current content view.
     var onDrag: ((CGPoint, DragPhase) -> Void)?
+    /// Pointer movement inside the island (top-left coordinates in the current content view), or nil on exit.
+    var onPointerMove: ((CGPoint?) -> Void)?
+    /// Scroll wheel inside the island (top-left coordinates in the current content view, deltaX, deltaY).
+    var onScroll: ((CGPoint, CGFloat, CGFloat) -> Void)?
+    /// Direct pointer gesture in panel window coordinates (with optional content-view point and timestamp).
+    var onDirectDrag: ((CGPoint, CGPoint?, DragPhase, TimeInterval) -> Void)?
+    /// Scroll gesture in panel window/content coordinates with phase and natural-scroll metadata.
+    var onScrollGesture: ((CGPoint?, NSEvent.Phase, NSEvent.Phase, CGFloat, CGFloat, Bool, TimeInterval) -> Void)?
+    /// True when at least one Live Activity is hidden via swipe so the inert pill stays reachable to swipe-reveal.
+    var hasHiddenActivity = false {
+        didSet {
+            guard hasHiddenActivity != oldValue, zone == .inert else { return }
+            setHidden(idleHidden(.inert, showWhenIdle: showsIdle, settled: animator.isSettled))
+            render(animator.current)
+            wake()
+        }
+    }
     private(set) var expandedType: ExpandedType?
     private(set) var zone: Zone = .inert
 
@@ -245,6 +262,7 @@ final class IslandPanel: NSPanel {
     private var animator: IslandAnimator
     private var fade = Tween(1)
     private var hoverScale = Tween(1), leanX = Tween(0), leanY = Tween(0)
+    private var panX = Tween(0), panY = Tween(0)
     private var keyLineAlpha = Tween(0), shadowAlpha = Tween(0)
     /// User hide when idle (IdleHide): whether the black fill is hidden or hiding, and the time since that last changed.
     private var hidden = false, hideTime = IdleHide.duration
@@ -268,29 +286,48 @@ final class IslandPanel: NSPanel {
     private var shown: IslandState = .inert   // last state passed to show, re-laid out when the privacy indicator changes
     /// Privacy indicator dot, fixed on screen at the sensor's maxX + 6 (WindowServer draws it there on 27.3).
     private let privacyDot = CALayer()
-    private let privacyDiameter: CGFloat
+    private var privacyDiameter: CGFloat
+    private let captureView: NSVisualEffectView
     private var privacyExit: DispatchWorkItem?
     private var link: CADisplayLink!
     private var lastTimestamp: CFTimeInterval?
+    let displayID: CGDirectDisplayID
 
     var isIdle: Bool { link.isPaused }
     /// Display-link intervals of animated frames (demo frame-pacing check).
     var frameIntervals: [Double] = []
     var currentShape: IslandShape { animator.current }
-    /// What is on screen: the current shape with the hover scale and lean applied.
+    /// What is on screen: the current shape with pan rubberbanding, hover scale, and lean applied.
     var displayedShape: IslandShape {
-        hovered(animator.current, scale: CGFloat(hoverScale.value), offset: CGPoint(x: leanX.value, y: leanY.value))
+        let base = panned(animator.current, sensor: geometry.sensor).shape
+        return hovered(base, scale: CGFloat(hoverScale.value), offset: CGPoint(x: leanX.value, y: leanY.value))
     }
 
-    init(screen: NSScreen) {
-        geometry = IslandGeometry(screen: screen.frame, scale: screen.backingScaleFactor)
+    convenience init(screen: NSScreen) {
+        let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        let desc = DisplayDescriptor(displayID: CGDirectDisplayID(id), frame: screen.frame, scale: screen.backingScaleFactor,
+                                     millimeters: id != 0 ? CGDisplayScreenSize(CGDirectDisplayID(id)) : .zero,
+                                     isMain: true, hasHardwareAperture: false)
+        let metrics = DisplayComponent.displayMetrics(emulate: true, descriptor: desc)
+            ?? CenterHUDDisplayMetrics(style: .emulated, displayID: CGDirectDisplayID(id), displayFrame: screen.frame,
+                                       availableFrame: screen.frame,
+                                       dynamicSensorFrame: IslandGeometry(screen: screen.frame, scale: screen.backingScaleFactor).sensor,
+                                       physicalSensorFrame: IslandGeometry(screen: screen.frame, scale: screen.backingScaleFactor).physicalSensor,
+                                       defaultMaximumCornerRadius: 32, scale: screen.backingScaleFactor, millimeters: .zero)
+        self.init(displayMetrics: metrics)
+    }
+
+    init(displayMetrics metrics: CenterHUDDisplayMetrics) {
+        displayID = metrics.displayID
+        geometry = metrics.geometry
         animator = IslandAnimator(geometry.inert)
         // Density of the real panel (SkyLight keys the table on points per inch; no physical size gives 5).
-        let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         privacyDiameter = PrivacyIndicatorMetrics.diameter(pointsPerInch: PrivacyIndicatorMetrics.pointsPerInch(
-            points: screen.frame.size, millimeters: display.map { CGDisplayScreenSize($0) } ?? .zero))
+            points: metrics.displayFrame.size, millimeters: metrics.millimeters))
         let size = CGSize(width: 520, height: 480)   // squareLarge (430 x 423) + offsets + shadow
-        let frame = CGRect(x: screen.frame.midX - size.width / 2, y: screen.frame.maxY - size.height, width: size.width, height: size.height)
+        let frame = CGRect(x: metrics.displayFrame.midX - size.width / 2, y: metrics.displayFrame.maxY - size.height,
+                           width: size.width, height: size.height)
+        captureView = NSVisualEffectView()
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
@@ -311,7 +348,7 @@ final class IslandPanel: NSPanel {
         island.layerUsesCoreImageFilters = true
         blob.frame = island.bounds   // filters render within the layer's bounds
         blob.fillColor = NSColor.black.cgColor
-        blob.filters = Metaball.filters(scale: screen.backingScaleFactor)
+        blob.filters = Metaball.filters(scale: metrics.scale)
         island.layer!.addSublayer(blob)
         // Key line = lighten of #262626 over what is behind the window (Apple's kit; 27.3 draws it inside a backdrop
         // group). A compositing filter alone only sees this window's transparent backing, so the ring holds a
@@ -347,17 +384,40 @@ final class IslandPanel: NSPanel {
         // layer order (a 1 px dot of 38/255), so 1 x 1 pt at alpha 0.01 at the centre of the idle pill (reads 0).
         // hitTest never returns subviews.
         let inert = geometry.inert.frame
-        let capture = NSVisualEffectView(frame: CGRect(x: inert.midX - frame.minX, y: inert.midY - frame.minY, width: 1, height: 1))
-        capture.blendingMode = .behindWindow
-        capture.state = .active
-        capture.alphaValue = 0.01
-        island.addSubview(capture, positioned: .below, relativeTo: nil)
+        captureView.frame = CGRect(x: inert.midX - frame.minX, y: inert.midY - frame.minY, width: 1, height: 1)
+        captureView.blendingMode = .behindWindow
+        captureView.state = .active
+        captureView.alphaValue = 0.01
+        island.addSubview(captureView, positioned: .below, relativeTo: nil)
 
         link = island.displayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
         link.isPaused = true
         hidden = idleHidden(.inert, showWhenIdle: showsIdlePill(), settled: true)
         render(animator.current)
+    }
+
+    /// Updates frame, geometry, filter scale, and indicator density when display resolution/arrangement changes.
+    func updateDisplayMetrics(_ metrics: CenterHUDDisplayMetrics) {
+        let dotDiameter = geometry.privacyIndicatorDiameter > 0
+            ? PrivacyIndicatorMetrics.diameter(pointsPerInch: PrivacyIndicatorMetrics.pointsPerInch(
+                points: metrics.displayFrame.size, millimeters: metrics.millimeters))
+            : 0
+        privacyDiameter = PrivacyIndicatorMetrics.diameter(pointsPerInch: PrivacyIndicatorMetrics.pointsPerInch(
+            points: metrics.displayFrame.size, millimeters: metrics.millimeters))
+        var g = metrics.geometry
+        g.privacyIndicatorDiameter = dotDiameter
+        geometry = g
+        let size = frame.size
+        let newOrigin = CGPoint(x: metrics.displayFrame.midX - size.width / 2, y: metrics.displayFrame.maxY - size.height)
+        setFrame(CGRect(origin: newOrigin, size: size), display: false)
+        blob.filters = Metaball.filters(scale: metrics.scale)
+        let inert = geometry.inert.frame
+        captureView.frame = CGRect(x: inert.midX - frame.minX, y: inert.midY - frame.minY, width: 1, height: 1)
+        if let c = geometry.privacyIndicatorCenter {
+            privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY)
+        }
+        relayout()
     }
 
     private func setHidden(_ h: Bool) {
@@ -426,6 +486,8 @@ final class IslandPanel: NSPanel {
         if case .expanded(let t) = zone { expandedType = t } else { expandedType = nil }
         let t = Springs.transition
         let response = t.response * (momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale)
+        panX.set(0, response: response, damping: t.damping)
+        panY.set(0, response: response, damping: t.damping)
         let s = zone.shadow
         background.shadowRadius = s.radius
         background.shadowOffset = CGSize(width: 0, height: -s.offsetY)
@@ -567,8 +629,32 @@ final class IslandPanel: NSPanel {
         wake()
     }
 
-    /// The idle pill stays visible while it holds a privacy indicator.
-    private var showsIdle: Bool { showsIdlePill() || geometry.privacyIndicatorDiameter > 0 }
+    /// The idle pill stays visible while it holds a privacy indicator or a swipe-hidden activity.
+    private var showsIdle: Bool { showsIdlePill() || geometry.privacyIndicatorDiameter > 0 || hasHiddenActivity }
+
+    /// Tracks live horizontal swipe displacement using 27.3 pan tracking spring (0.694 / 0.85).
+    func setPan(translation: CGPoint) {
+        let s = PanMetrics.trackingSpring
+        panX.set(Double(translation.x), response: s.response, damping: s.damping)
+        panY.set(Double(translation.y), response: s.response, damping: s.damping)
+        wake()
+    }
+
+    /// Snaps an un-committed pan back using 27.3 pan settle spring (0.6 / 0.512).
+    func cancelPan() {
+        let s = PanMetrics.settleSpring
+        panX.set(0, response: s.response, damping: s.damping)
+        panY.set(0, response: s.response, damping: s.damping)
+        wake()
+    }
+
+    private func panned(_ shape: IslandShape, sensor: CGRect) -> (shape: IslandShape, blur: Double) {
+        guard abs(panX.value) > 0.01 || abs(panY.value) > 0.01 else { return (shape, 0) }
+        let res = PanLayout.primary(resting: shape.frame, sensor: sensor, containerWidth: geometry.screen.width,
+                                    translation: CGPoint(x: panX.value, y: panY.value))
+        return (IslandShape(frame: res.frame, cornerRadius: shape.cornerRadius),
+                res.contentTransitionProgress * PanMetrics.maxContentBlur)
+    }
 
     private func wake() {
         lastTimestamp = nil
@@ -588,6 +674,11 @@ final class IslandPanel: NSPanel {
         let dt = lastTimestamp.map { min(max(l.timestamp - $0, 0), 1.0 / 30) } ?? l.duration
         if let last = lastTimestamp, frameIntervals.count < 600 { frameIntervals.append(l.timestamp - last) }   // bounded
         lastTimestamp = l.timestamp
+        advance(dt: dt)
+    }
+
+    /// Advances panel springs by `dt` seconds and renders one frame.
+    func advance(dt: Double) {
         let shape = animator.step(dt)
         if let p = pending,
            collapseProgress(start: p.startWidth, current: shape.frame.width, inert: geometry.inert.frame.width) >= Springs.collisionProgress {
@@ -595,7 +686,8 @@ final class IslandPanel: NSPanel {
         }
         setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
         hideTime = min(hideTime + dt, IdleHide.duration)
-        let tweens = [fade.step(dt), hoverScale.step(dt), leanX.step(dt), leanY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
+        let tweens = [fade.step(dt), hoverScale.step(dt), leanX.step(dt), leanY.step(dt),
+                      panX.step(dt), panY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
                       front.scale.step(dt), back.scale.step(dt), hideTime >= IdleHide.duration]
         var adjunctSettled = true
         if var a = adjunct {
@@ -618,8 +710,9 @@ final class IslandPanel: NSPanel {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let local = IslandShape(frame: shape.frame.offsetBy(dx: -frame.minX, dy: -frame.minY), cornerRadius: shape.cornerRadius)
+        let (panLocal, panBlur) = panned(local, sensor: geometry.sensor.offsetBy(dx: -frame.minX, dy: -frame.minY))
         let k = CGFloat(hoverScale.value), offset = CGPoint(x: leanX.value, y: leanY.value)
-        let shown = hovered(local, scale: k, offset: offset)
+        let shown = hovered(panLocal, scale: k, offset: offset)
         let path = islandPath(shown)
         // IdleHide shrinks the black fill only: the key line and shadow are already 0 when idle, and the 1 pt capture
         // view must stay as it is to keep the key line backdrop alive.
@@ -630,7 +723,9 @@ final class IslandPanel: NSPanel {
         // Adjunct capsule: drawn in the same black fill and key line, no hover transform of its own [I].
         let adj = adjunct.map { a -> IslandShape in
             let s = a.motion.shape(primary: shape, in: geometry)   // follows the unhovered primary
-            return IslandShape(frame: s.frame.offsetBy(dx: -frame.minX, dy: -frame.minY), cornerRadius: s.cornerRadius)
+            var af = s.frame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            if abs(panX.value) > 0.01 { af = PanLayout.adjunct(resting: af, deltaX: panX.value) }
+            return IslandShape(frame: af, cornerRadius: s.cornerRadius)
         }
         var hit = path
         if let adj {
@@ -673,7 +768,7 @@ final class IslandPanel: NSPanel {
             // sublayerTransform applies about the layer's anchor point; AppKit layers use (0, 0), not the center.
             guard let layer = c.view.layer else { continue }
             let anchor = CGPoint(x: layer.bounds.width * layer.anchorPoint.x, y: layer.bounds.height * layer.anchorPoint.y)
-            let d = CGPoint(x: local.frame.midX - anchor.x, y: local.frame.midY - anchor.y), s = k * CGFloat(c.scale.value)
+            let d = CGPoint(x: panLocal.frame.midX - anchor.x, y: panLocal.frame.midY - anchor.y), s = k * CGFloat(c.scale.value)
             let a = CGAffineTransform(translationX: d.x + offset.x, y: d.y + offset.y).scaledBy(x: s, y: s).translatedBy(x: -d.x, y: -d.y)
             layer.sublayerTransform = CATransform3DMakeAffineTransform(a)
             // The mask is transformed by sublayerTransform too: give it the island path in pre-transform space so it
@@ -682,13 +777,13 @@ final class IslandPanel: NSPanel {
             c.mask.path = path.copy(using: &inverse)
         }
         let p = min(max(fade.value, 0), 1)
-        place(incoming, local.frame, alpha: p, followShape: followsShape)
-        place(outgoing, local.frame, alpha: 1 - p, followShape: false)
+        place(incoming, panLocal.frame, alpha: p, followShape: followsShape, extraBlur: panBlur)
+        place(outgoing, panLocal.frame, alpha: 1 - p, followShape: false, extraBlur: panBlur)
         CATransaction.commit()
     }
 
-    private func place(_ views: [(NSView, Anchor)], _ f: CGRect, alpha: Double, followShape: Bool) {
-        let blur = (1 - alpha) * contentBlurRadius
+    private func place(_ views: [(NSView, Anchor)], _ f: CGRect, alpha: Double, followShape: Bool, extraBlur: Double) {
+        let blur = (1 - alpha) * contentBlurRadius + extraBlur
         for (v, a) in views {
             if followShape, case .center = a, v.frame.size != f.size { v.setFrameSize(f.size) }
             let s = v.frame.size
@@ -712,12 +807,24 @@ final class IslandPanel: NSPanel {
         updateHover()
         wake()
         if inside != wasInside { onHover?(inside) }
+        onPointerMove?(inside ? contentPoint(windowPoint) : nil)
     }
-    fileprivate func dragged(_ windowPoint: NSPoint, _ phase: DragPhase) {
-        guard let v = incoming.first?.0 else { return }
+    fileprivate func dragged(_ windowPoint: NSPoint, _ phase: DragPhase, timestamp: TimeInterval) {
+        let cp = contentPoint(windowPoint)
+        if let cp { onDrag?(cp, phase) }
+        onDirectDrag?(windowPoint, cp, phase, timestamp)
+    }
+    fileprivate func scrolled(_ event: NSEvent) {
+        let cp = contentPoint(event.locationInWindow)
+        if let cp { onScroll?(cp, event.scrollingDeltaX, event.scrollingDeltaY) }
+        onScrollGesture?(cp, event.phase, event.momentumPhase, event.scrollingDeltaX, event.scrollingDeltaY,
+                         event.isDirectionInvertedFromDevice, event.timestamp)
+    }
+    private func contentPoint(_ windowPoint: NSPoint) -> CGPoint? {
+        guard let v = incoming.first?.0 else { return nil }
         var p = v.convert(windowPoint, from: nil)
         if !v.isFlipped { p.y = v.bounds.height - p.y }
-        onDrag?(p, phase)
+        return p
     }
 }
 
@@ -742,8 +849,13 @@ private final class IslandView: NSView {
     }
     override func mouseMoved(with event: NSEvent) { track(event) }
     override func mouseEntered(with event: NSEvent) { track(event) }
-    override func mouseExited(with event: NSEvent) { track(event) }
-    override func mouseDown(with event: NSEvent) { panel?.clicked(); panel?.dragged(event.locationInWindow, .began) }
-    override func mouseDragged(with event: NSEvent) { panel?.dragged(event.locationInWindow, .changed) }
-    override func mouseUp(with event: NSEvent) { panel?.dragged(event.locationInWindow, .ended) }
+    override func mouseExited(with event: NSEvent) {
+        if inside { inside = false; panel?.pointerMoved(false, at: event.locationInWindow) }
+    }
+    override func mouseDown(with event: NSEvent) { panel?.clicked(); panel?.dragged(event.locationInWindow, .began, timestamp: event.timestamp) }
+    override func mouseDragged(with event: NSEvent) { panel?.dragged(event.locationInWindow, .changed, timestamp: event.timestamp) }
+    override func mouseUp(with event: NSEvent) { panel?.dragged(event.locationInWindow, .ended, timestamp: event.timestamp) }
+    override func scrollWheel(with event: NSEvent) {
+        panel?.scrolled(event)
+    }
 }

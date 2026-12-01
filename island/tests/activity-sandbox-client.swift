@@ -13,6 +13,11 @@ import Foundation
                                                      bundleID: Bundle.main.bundleIdentifier ?? "test.ggisland.client"),
                                 reply: HelloReply.self) {
             print("hello alias: token \(rep.token)")
+            let startReq = StartRequest(token: rep.token, activityID: "sb-1", kind: "sandbox", priority: .standard,
+                                        surfaces: [ActivityVariant.compactLeading.rawValue: ActivitySurface(contextID: 1, width: 40, height: 34)])
+            if let sRep = alias.send(.start, startReq, reply: ActivityReply.self), sRep.ok {
+                print("start alias: ok")
+            }
         } else {
             print("hello alias: failed")
         }

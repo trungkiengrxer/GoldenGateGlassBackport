@@ -19,16 +19,37 @@ private func activityServerCallback(
 }
 
 final class ActivityServer {
-    /// Names the island registers: the generic name + one alias per known sandboxed client app group.
-    static let defaultNames: [String] = [
-        activityPortName,
-        activityAliasPortName(group: "group.com.apple.VoiceMemos.shared"),
-    ]
+    static let appGroupsDefaultsKey = "activityAppGroups"
+    static let globalAppGroupsDefaultsKey = "GGIsland.activityAppGroups"
+
+    /// Names the island registers: generic name + shared sandbox group + Voice Memos + configured app groups.
+    static var defaultNames: [String] { defaultNames() }
+
+    static func defaultNames(
+        suiteDefaults: UserDefaults? = UserDefaults(suiteName: "com.goldengate.island"),
+        globalDefaults: UserDefaults = .standard
+    ) -> [String] {
+        let base = [
+            activityPortName,
+            activityAliasPortName(group: activitySharedAppGroup),
+            activityAliasPortName(group: "group.com.apple.VoiceMemos.shared"),
+        ]
+        let extra = (suiteDefaults?.stringArray(forKey: appGroupsDefaultsKey) ?? [])
+            + (globalDefaults.stringArray(forKey: globalAppGroupsDefaultsKey) ?? [])
+        var seen: Set<String> = []
+        var out: [String] = []
+        for name in base + activityAliasPortNames(groups: extra) where seen.insert(name).inserted {
+            out.append(name)
+        }
+        return out
+    }
 
     fileprivate let registry: ActivityRegistry
     private let runLoop: CFRunLoop
     private var ports: [(CFMessagePort, CFRunLoopSource)] = []
+    private var registeredNames: Set<String> = []
     private var pidSources: [Int32: DispatchSourceProcess] = [:]
+    private var aliasReloadToken: Int32 = NOTIFY_TOKEN_INVALID
 
     /// Registers a local CFMessagePort for each name on the current run loop (common modes); requests go to registry.handle.
     /// Starts a DispatchSource process-exit source (queue .main) for every pid registry.watchPID reports, dispatching
@@ -38,16 +59,8 @@ final class ActivityServer {
     init?(registry: ActivityRegistry, names: [String]) {
         self.registry = registry
         self.runLoop = CFRunLoopGetCurrent()
-        var ctx = CFMessagePortContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
-                                       retain: nil, release: nil, copyDescription: nil)
         for name in names {
-            guard let port = CFMessagePortCreateLocal(nil, name as CFString, activityServerCallback, &ctx, nil),
-                  let source = CFMessagePortCreateRunLoopSource(nil, port, 0) else {
-                activityServerLog.error("failed to register CFMessagePort \(name, privacy: .public)")
-                continue
-            }
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-            ports.append((port, source))
+            _ = registerPort(name: name)
         }
         guard !ports.isEmpty else { return nil }
         registry.notifyClient = { token in
@@ -56,10 +69,56 @@ final class ActivityServer {
         registry.watchPID = { [weak self] pid in
             self?.watch(pid: pid)
         }
+        let rl = runLoop
+        var tok: Int32 = NOTIFY_TOKEN_INVALID
+        if notify_register_dispatch(activityAliasesReloadNotification, &tok, .main, { [weak self] _ in
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                self?.reloadConfiguredAliases()
+            }
+            CFRunLoopWakeUp(rl)
+        }) == NOTIFY_STATUS_OK {
+            aliasReloadToken = tok
+        }
         notify_post(activityHostReadyNotification)
     }
 
+    @discardableResult
+    func registerPort(name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if registeredNames.contains(trimmed) { return true }
+        var ctx = CFMessagePortContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                       retain: nil, release: nil, copyDescription: nil)
+        guard let port = CFMessagePortCreateLocal(nil, trimmed as CFString, activityServerCallback, &ctx, nil),
+              let source = CFMessagePortCreateRunLoopSource(nil, port, 0) else {
+            activityServerLog.error("failed to register CFMessagePort \(trimmed, privacy: .public)")
+            return false
+        }
+        CFRunLoopAddSource(runLoop, source, .commonModes)
+        ports.append((port, source))
+        registeredNames.insert(trimmed)
+        return true
+    }
+
+    @discardableResult
+    func registerAlias(group: String) -> Bool {
+        let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let name = trimmed.hasSuffix(".\(activityPortName)") ? trimmed : activityAliasPortName(group: trimmed)
+        return registerPort(name: name)
+    }
+
+    private func reloadConfiguredAliases() {
+        for name in Self.defaultNames() {
+            _ = registerPort(name: name)
+        }
+    }
+
     func stop() {
+        if aliasReloadToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(aliasReloadToken)
+            aliasReloadToken = NOTIFY_TOKEN_INVALID
+        }
         for (_, src) in pidSources { src.cancel() }
         pidSources.removeAll()
         for (port, source) in ports {
@@ -67,6 +126,7 @@ final class ActivityServer {
             CFMessagePortInvalidate(port)
         }
         ports.removeAll()
+        registeredNames.removeAll()
     }
 
     deinit { stop() }

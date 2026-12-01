@@ -41,7 +41,7 @@ struct LockScreenInputs: Equatable {
 /// Authoritative CoreGraphics session dictionary parser (cannot be spoofed by untrusted same-user notifications).
 enum LockScreenSessionParser {
     static func parse(_ dict: [String: Any]?) -> (isLocked: Bool, onConsole: Bool) {
-        guard let dict else { return (false, true) }
+        guard let dict else { return (true, true) }
         func bool(_ key: String, default fallback: Bool) -> Bool {
             if let b = dict[key] as? Bool { return b }
             if let n = dict[key] as? NSNumber { return n.boolValue }
@@ -76,7 +76,8 @@ enum LockScreenPolicy {
     }
 
     static func allowsDisplay(_ element: PassiveElement, bundleID: String?, isAirDropFinished: Bool,
-                              mode: LockScreenMode, showLiveActivities: Bool = true) -> Bool {
+                              mode: LockScreenMode, showLiveActivities: Bool = true,
+                              showsOnLockScreen: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
         if !mode.isLocked { return true }
         switch element {
@@ -86,11 +87,14 @@ enum LockScreenPolicy {
             return true
         case .client:
             if bundleID == TimerActivityClient.bundleID { return true }
-            return showLiveActivities
+            return showLiveActivities && showsOnLockScreen
         }
     }
 
-    static func allowsUserExpansion(_ element: PassiveElement, bundleID: String?, mode: LockScreenMode) -> Bool {
+    static func allowsUserExpansion(_ element: PassiveElement, bundleID: String?, mode: LockScreenMode,
+                                    showLiveActivities: Bool = true,
+                                    showsOnLockScreen: Bool = false,
+                                    allowsLockScreenExpansion: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
         if case .media(.av) = element { return false }   // 27.3 0x1000b9e5c: AV module never expands
         if !mode.isLocked { return true }
@@ -98,15 +102,22 @@ enum LockScreenPolicy {
         case .nowPlaying:
             return true
         case .client:
-            return bundleID == TimerActivityClient.bundleID
+            if bundleID == TimerActivityClient.bundleID { return true }
+            return showLiveActivities && showsOnLockScreen && allowsLockScreenExpansion
         case .airDrop, .media:
             return false
         }
     }
 
-    static func shouldCollapseOnLock(expanded: PassiveElement?, bundleID: String?, mode: LockScreenMode) -> Bool {
+    static func shouldCollapseOnLock(expanded: PassiveElement?, bundleID: String?, mode: LockScreenMode,
+                                     showLiveActivities: Bool = true,
+                                     showsOnLockScreen: Bool = false,
+                                     allowsLockScreenExpansion: Bool = false) -> Bool {
         guard mode.isLocked, let expanded else { return false }
-        return !allowsUserExpansion(expanded, bundleID: bundleID, mode: mode)
+        return !allowsUserExpansion(expanded, bundleID: bundleID, mode: mode,
+                                    showLiveActivities: showLiveActivities,
+                                    showsOnLockScreen: showsOnLockScreen,
+                                    allowsLockScreenExpansion: allowsLockScreenExpansion)
     }
 
     static func allowsAction(_ action: LockScreenAction, mode: LockScreenMode) -> Bool {
@@ -130,12 +141,14 @@ final class LockScreenSpace {
     static let lockScreenSpaceLevel: Int32 = 400
 
     private typealias MainConnFn = @convention(c) () -> Int32
-    private typealias SpaceCreateFn = @convention(c) (Int32, Int32, Int32) -> UInt64
-    private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
-    private typealias SpaceSetLevelFn = @convention(c) (Int32, UInt64, Int32) -> Int32
-    private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Int32
-    private typealias AddWindowsFn = @convention(c) (Int32, UInt64, CFArray, Int32) -> Int32
-    private typealias RemoveWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
+    // 26.6 SkyLight: create 0x7ff8094f41ae takes an optional dictionary and returns a 64-bit space ID;
+    // add 0x7ff8094f27cb, destroy 0x7ff8094f44ef and show 0x7ff8094f2c27 have no status return [V].
+    private typealias SpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
+    private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Void
+    private typealias SpaceSetLevelFn = @convention(c) (Int32, UInt64, Int32) -> Void
+    private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Void
+    private typealias AddWindowsFn = @convention(c) (Int32, UInt64, CFArray, Int32) -> Void
+    private typealias RemoveWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Void
 
     private struct API {
         let mainConn: MainConnFn
@@ -149,7 +162,8 @@ final class LockScreenSpace {
 
     private let api: API?
     private var spaceID: UInt64 = 0
-    private var delegatedWindow: Int?
+    private var delegatedWindows: Set<Int> = []
+    var delegatedWindowCount: Int { delegatedWindows.count }
 
     init() {
         guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
@@ -175,9 +189,9 @@ final class LockScreenSpace {
     }
 
     deinit {
-        if let w = delegatedWindow { undelegate(windowNumber: w) }
+        for w in Array(delegatedWindows) { undelegate(windowNumber: w) }
         if let api, spaceID != 0 {
-            _ = api.destroy(api.mainConn(), spaceID)
+            api.destroy(api.mainConn(), spaceID)
             spaceID = 0
         }
     }
@@ -185,29 +199,25 @@ final class LockScreenSpace {
     @discardableResult
     func delegate(windowNumber: Int) -> Bool {
         guard let api, windowNumber > 0 else { return false }
-        if delegatedWindow == windowNumber { return true }
+        if delegatedWindows.contains(windowNumber) { return true }
         let cid = api.mainConn()
         if spaceID == 0 {
-            spaceID = api.create(cid, 1, 0)
+            spaceID = api.create(cid, 1, nil)
             guard spaceID != 0 else { return false }
-            _ = api.setLevel(cid, spaceID, Self.lockScreenSpaceLevel)
-            _ = api.show(cid, [NSNumber(value: spaceID)] as CFArray)
+            api.setLevel(cid, spaceID, Self.lockScreenSpaceLevel)
+            api.show(cid, [NSNumber(value: spaceID)] as CFArray)
         }
-        let err = api.addWindows(cid, spaceID, [NSNumber(value: windowNumber)] as CFArray, 7)
-        if err == 0 {
-            delegatedWindow = windowNumber
-            lockLog.info("delegated island window \(windowNumber) to lock space \(self.spaceID) at level \(Self.lockScreenSpaceLevel)")
-            return true
-        }
-        lockLog.error("SLSSpaceAddWindowsAndRemoveFromSpaces failed: \(err)")
-        return false
+        api.addWindows(cid, spaceID, [NSNumber(value: windowNumber)] as CFArray, 7)
+        delegatedWindows.insert(windowNumber)
+        lockLog.info("delegated island window \(windowNumber) to lock space \(self.spaceID) at level \(Self.lockScreenSpaceLevel)")
+        return true
     }
 
     func undelegate(windowNumber: Int) {
-        guard let api, spaceID != 0, delegatedWindow == windowNumber else { return }
+        guard let api, spaceID != 0, delegatedWindows.contains(windowNumber) else { return }
         let cid = api.mainConn()
-        _ = api.removeWindows(cid, [NSNumber(value: windowNumber)] as CFArray, [NSNumber(value: spaceID)] as CFArray)
-        delegatedWindow = nil
+        api.removeWindows(cid, [NSNumber(value: windowNumber)] as CFArray, [NSNumber(value: spaceID)] as CFArray)
+        delegatedWindows.remove(windowNumber)
         lockLog.info("undelegated island window \(windowNumber) from lock space")
     }
 }
@@ -216,6 +226,10 @@ final class LockScreenSpace {
 
 /// Observes macOS 26.6 lock/unlock/sleep/console transitions and reconciles against CGSessionCopyCurrentDictionary.
 final class LockScreenObserver {
+    private let sessionProvider: () -> (isLocked: Bool, onConsole: Bool)
+    private let schedule: (TimeInterval, DispatchWorkItem) -> Void
+    private var reconciliation: [DispatchWorkItem] = []
+    private var reconciliationGeneration = 0
     private var inputs: LockScreenInputs
     private var debugOverride: LockScreenMode?
     private var distObservers: [NSObjectProtocol] = []
@@ -224,12 +238,19 @@ final class LockScreenObserver {
     private(set) var mode: LockScreenMode
     var onChange: ((LockScreenMode, Bool) -> Void)?   // (newMode, isDebugOverride)
 
-    init() {
-        let s = LockScreenSessionParser.current()
+    init(sessionProvider: @escaping () -> (isLocked: Bool, onConsole: Bool) = LockScreenSessionParser.current,
+         schedule: @escaping (TimeInterval, DispatchWorkItem) -> Void = {
+             DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1)
+         }, observeSystem: Bool = true) {
+        self.sessionProvider = sessionProvider
+        self.schedule = schedule
+        let s = sessionProvider()
         let initial = LockScreenInputs(isConsoleConnected: s.onConsole, isDisplayAwake: true,
                                        isShieldWindowShown: s.isLocked, isShowingLockUI: s.isLocked)
         inputs = initial
         mode = LockScreenMode.resolve(initial)
+
+        guard observeSystem else { return }
 
         let dnc = DistributedNotificationCenter.default()
         distObservers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -244,33 +265,35 @@ final class LockScreenObserver {
             self?.update { $0.isDisplayAwake = false }
         })
         wsObservers.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.reconcileSession { $0.isDisplayAwake = true }
+            self?.reconcileAfterUnlockSignal { $0.isDisplayAwake = true }
         })
         wsObservers.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.update { $0.isDisplayAwake = false }
         })
         wsObservers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.reconcileSession { $0.isDisplayAwake = true }
+            self?.reconcileAfterUnlockSignal { $0.isDisplayAwake = true }
         })
         wsObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reconcileSession { $0.isConsoleConnected = false }
         })
         wsObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.reconcileSession { $0.isConsoleConnected = true }
+            self?.reconcileAfterUnlockSignal { $0.isConsoleConnected = true }
         })
 
         registerDarwin("com.apple.sessionagent.screenLockUIIsShown") { [weak self] in
+            self?.cancelReconciliation()
             self?.reconcileSession { $0.isShowingLockUI = true }
         }
         registerDarwin("com.apple.sessionagent.screenLockUIIsHidden") { [weak self] in
-            self?.reconcileSession { $0.isShowingLockUI = false }
+            self?.handleLockUIHidden()
         }
         registerDarwin("com.apple.sessionagent.screenIsLocked") { [weak self] in
-            self?.reconcileSession { _ in }
+            self?.handleLockSignal(locked: true)
         }
     }
 
     deinit {
+        cancelReconciliation()
         let dnc = DistributedNotificationCenter.default()
         for o in distObservers { dnc.removeObserver(o) }
         let ws = NSWorkspace.shared.notificationCenter
@@ -290,8 +313,9 @@ final class LockScreenObserver {
         }
     }
 
-    private func handleLockSignal(locked: Bool) {
-        let s = LockScreenSessionParser.current()
+    func handleLockSignal(locked: Bool) {
+        cancelReconciliation()
+        let s = sessionProvider()
         update { i in
             i.isConsoleConnected = s.onConsole
             // Verify against CGSession so a spoofed unlock notification cannot unlock while CGSession is still locked.
@@ -299,10 +323,46 @@ final class LockScreenObserver {
             i.isShieldWindowShown = effectiveLocked
             i.isShowingLockUI = effectiveLocked
         }
+        if !locked && s.isLocked { scheduleReconciliation() }
+    }
+
+    func handleLockUIHidden() {
+        reconcileAfterUnlockSignal { $0.isShowingLockUI = false }
+    }
+
+    func reconcileIfNeeded() {
+        guard debugOverride == nil, mode.isLocked else { return }
+        reconcileSession { _ in }
+    }
+
+    private func reconcileAfterUnlockSignal(_ mutate: (inout LockScreenInputs) -> Void) {
+        cancelReconciliation()
+        reconcileSession(mutate)
+        if inputs.isShieldWindowShown { scheduleReconciliation() }
+    }
+
+    private func scheduleReconciliation() {
+        let generation = reconciliationGeneration
+        // 26.6 unlock notifications precede CGSession by hundreds of ms. Bound retries; never trust notifications alone.
+        for delay in [0.15, 0.4, 0.8, 1.5] {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.reconciliationGeneration == generation else { return }
+                self.reconcileSession { _ in }
+            }
+            reconciliation.append(work)
+            schedule(delay, work)
+        }
+    }
+
+    private func cancelReconciliation() {
+        reconciliationGeneration &+= 1
+        for work in reconciliation { work.cancel() }
+        reconciliation.removeAll()
     }
 
     private func reconcileSession(_ mutate: (inout LockScreenInputs) -> Void) {
-        let s = LockScreenSessionParser.current()
+        let s = sessionProvider()
+        if !s.isLocked { cancelReconciliation() }
         update { i in
             i.isConsoleConnected = s.onConsole
             i.isShieldWindowShown = s.isLocked

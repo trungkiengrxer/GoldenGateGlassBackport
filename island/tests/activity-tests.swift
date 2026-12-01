@@ -17,6 +17,7 @@ private func ok(_ c: Bool, _ name: String) {
         wire()
         vmSliceWindow()
         registry()
+        lockScreenAndHostHelpers()
         transport()
         MainActor.assumeIsolated {
             surfaces()
@@ -135,8 +136,52 @@ private func ok(_ c: Bool, _ name: String) {
         ok(zero == ActivitySurface(contextID: 4, width: 1, height: 1), "clamp.zero")
 
         ok(activityClientNotification(token: 7) == "com.goldengate.island.client.7"
-           && activityAliasPortName(group: "group.com.apple.VoiceMemos.shared") == "group.com.apple.VoiceMemos.shared.com.goldengate.island.api",
+           && activityAliasPortName(group: "group.com.apple.VoiceMemos.shared") == "group.com.apple.VoiceMemos.shared.com.goldengate.island.api"
+           && activityAliasPortNames(groups: [" group.a ", "", "group.a", "group.b"])
+              == ["group.a.com.goldengate.island.api", "group.b.com.goldengate.island.api"],
            "names")
+
+        // v2 fields round-trip and v1 backward-compatible decoding (missing optional v2 keys).
+        struct V1StartRequest: Codable {
+            var token: UInt64
+            var activityID: String
+            var kind: String
+            var priority: ActivityPriority
+            var surfaces: [String: ActivitySurface]
+        }
+        let v1StartBytes = encodeActivity(V1StartRequest(token: 4, activityID: "v1", kind: "vm", priority: .standard,
+                                                         surfaces: [ActivityVariant.compactLeading.rawValue: s1]))
+        let decodedV1 = decodeActivity(StartRequest.self, v1StartBytes)
+        ok(decodedV1?.token == 4 && decodedV1?.activityID == "v1"
+           && decodedV1?.showsOnLockScreen == nil && decodedV1?.allowsLockScreenExpansion == nil
+           && decodedV1?.preferredMode == nil && decodedV1?.hidesAttachedAVModule == nil
+           && decodedV1?.interactiveRects == nil,
+           "roundTrip.v1StartBackwardCompat")
+
+        let rects = [ActivityVariant.expanded.rawValue: [ActivityRect(x: 10, y: 20, width: 80, height: 30)]]
+        let v2Start = StartRequest(token: 9, activityID: "a2", kind: "auth", priority: .high,
+                                   surfaces: [ActivityVariant.expanded.rawValue: s1],
+                                   showsOnLockScreen: true, allowsLockScreenExpansion: true,
+                                   preferredMode: .expanded, hidesAttachedAVModule: true,
+                                   interactiveRects: rects)
+        let v2Start2 = decodeActivity(StartRequest.self, encodeActivity(v2Start))
+        ok(v2Start2 == v2Start, "roundTrip.v2StartRequest")
+
+        let v2Update = UpdateRequest(token: 9, activityID: "a2", surfaces: [ActivityVariant.expanded.rawValue: s1],
+                                     preferredMode: .compact, interactiveRects: rects)
+        let v2Update2 = decodeActivity(UpdateRequest.self, encodeActivity(v2Update))
+        ok(v2Update2 == v2Update, "roundTrip.v2UpdateRequest")
+
+        let v2Events: [ActivityEvent] = [
+            .pointer(activityID: "a2", variant: .expanded, phase: .down, x: 15, y: 25),
+            .pointer(activityID: "a2", variant: .expanded, phase: .drag, x: 16, y: 26),
+            .pointer(activityID: "a2", variant: .expanded, phase: .up, x: 16, y: 26),
+            .pointer(activityID: "a2", variant: .expanded, phase: .hoverMove, x: 20, y: 20),
+            .pointer(activityID: "a2", variant: .expanded, phase: .hoverExit, x: 0, y: 0),
+            .scroll(activityID: "a2", variant: .expanded, x: 30, y: 40, deltaX: -1.5, deltaY: 12.0),
+        ]
+        let v2Poll = PollReply(events: v2Events)
+        ok(decodeActivity(PollReply.self, encodeActivity(v2Poll))?.events == v2Events, "roundTrip.v2Events")
     }
 
     static func registry() {
@@ -181,11 +226,62 @@ private func ok(_ c: Bool, _ name: String) {
             ok(h1?.token == 1 && h2?.token == 2 && h3?.token == 3 && watched() == [10, 20], "registry.helloToken")
         }
 
-        // helloBadVersion
+        // helloBadVersion (unsupported future version rejected; v1 kept for backward compatibility)
         do {
             let (r, _, _, watched) = make()
-            let h = hello(r, pid: 10, bundle: "com.a", version: 2)
+            let h = hello(r, pid: 10, bundle: "com.a", version: activityProtocolVersion + 1)
             ok(h?.token == 0 && h?.version == activityProtocolVersion && watched().isEmpty, "registry.helloBadVersion")
+        }
+
+        // helloV1Compat: v1 client still gets token, version 1 reply, and never receives v2-only event cases
+        do {
+            let (r, _, _, _) = make()
+            let h = hello(r, pid: 12, bundle: "com.apple.VoiceMemos", version: 1)
+            let tok = h?.token ?? 0
+            _ = start(r, token: tok, id: "vm", surfaces: [:])
+            let cid = r.activities.first?.id ?? ""
+            r.report(mode: .compact, activityID: cid)
+            r.reportPointer(activityID: cid, variant: .expanded, phase: .down, point: CGPoint(x: 10, y: 10))
+            r.reportScroll(activityID: cid, variant: .expanded, point: CGPoint(x: 10, y: 10), deltaX: 0, deltaY: -5)
+            r.reportTap(activityID: cid, variant: .expanded, point: CGPoint(x: 10, y: 10))
+            let ev = poll(r, token: tok)
+            ok(h?.version == 1 && tok > 0
+               && ev == [.mode(activityID: "vm", mode: .compact), .tap(activityID: "vm", variant: .expanded, x: 10, y: 10)],
+               "registry.helloV1Compat")
+        }
+
+        // v2 flags, auto-expand request, and v2 pointer/scroll queue
+        do {
+            let (r, _, _, _) = make()
+            var expandRequests: [(String, Bool)] = []
+            r.onExpandRequest = { expandRequests.append(($0, $1)) }
+            let tok = hello(r, pid: 22, bundle: "com.example.glance")!.token
+            let rect = ActivityRect(x: 12, y: 14, width: 90, height: 32)
+            let req = StartRequest(token: tok, activityID: "g1", kind: "auth", priority: .high,
+                                   surfaces: [ActivityVariant.expanded.rawValue: ActivitySurface(contextID: 9, width: 240, height: 140)],
+                                   showsOnLockScreen: true, allowsLockScreenExpansion: true,
+                                   preferredMode: .expanded, hidesAttachedAVModule: true,
+                                   interactiveRects: [ActivityVariant.expanded.rawValue: [rect]])
+            let rep = r.handle(ActivityMessage.start.rawValue, encodeActivity(req)).flatMap { decodeActivity(ActivityReply.self, $0) }
+            let act = r.activities.first
+            let cid = act?.id ?? ""
+            r.reportPointer(activityID: cid, variant: .expanded, phase: .hoverMove, point: CGPoint(x: 20, y: 20))
+            r.reportScroll(activityID: cid, variant: .expanded, point: CGPoint(x: 20, y: 20), deltaX: 1, deltaY: -8)
+            let upd = UpdateRequest(token: tok, activityID: "g1",
+                                    surfaces: [ActivityVariant.expanded.rawValue: ActivitySurface(contextID: 9, width: 240, height: 140)],
+                                    preferredMode: .compact,
+                                    interactiveRects: [ActivityVariant.expanded.rawValue: []])
+            _ = r.handle(ActivityMessage.update.rawValue, encodeActivity(upd))
+            let ev = poll(r, token: tok)
+            ok(rep?.ok == true
+               && act?.showsOnLockScreen == true && act?.allowsLockScreenExpansion == true
+               && act?.hidesAttachedAVModule == true
+               && act?.interactiveRects[.expanded] == [CGRect(x: 12, y: 14, width: 90, height: 32)]
+               && expandRequests.count == 2 && expandRequests[0] == (cid, true) && expandRequests[1] == (cid, false)
+               && ev == [.pointer(activityID: "g1", variant: .expanded, phase: .hoverMove, x: 20, y: 20),
+                         .scroll(activityID: "g1", variant: .expanded, x: 20, y: 20, deltaX: 1, deltaY: -8)]
+               && r.activities.first?.interactiveRects[.expanded] == [],
+               "registry.v2MetadataAndEvents")
         }
 
         // startClamps
@@ -311,13 +407,68 @@ private func ok(_ c: Bool, _ name: String) {
         }
     }
 
+    static func lockScreenAndHostHelpers() {
+        let otherClient = PassiveElement.client("2/custom")
+        let timerEl = PassiveElement.client("1/clock-timer")
+
+        // (c) LockScreenPolicy flags: default client safe (hidden/collapsed when locked), opt-in client visible/expandable.
+        ok(!LockScreenPolicy.allowsDisplay(otherClient, bundleID: "com.example.app", isAirDropFinished: false,
+                                          mode: .lockedLogin),
+           "lockPolicy.ordinaryClientHidden")
+        ok(LockScreenPolicy.allowsDisplay(otherClient, bundleID: "com.glance.app", isAirDropFinished: false,
+                                          mode: .lockedLogin, showsOnLockScreen: true),
+           "lockPolicy.optInClientVisible")
+        ok(!LockScreenPolicy.allowsDisplay(otherClient, bundleID: "com.glance.app", isAirDropFinished: false,
+                                           mode: .lockedLogin, showLiveActivities: false, showsOnLockScreen: true),
+           "lockPolicy.globalFlagOverridesOptIn")
+        ok(!LockScreenPolicy.allowsDisplay(otherClient, bundleID: "com.glance.app", isAirDropFinished: false,
+                                           mode: .blackshield, showsOnLockScreen: true),
+           "lockPolicy.blackshieldStillHides")
+        ok(!LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: "com.glance.app", mode: .lockedLogin,
+                                                 showsOnLockScreen: true, allowsLockScreenExpansion: false),
+           "lockPolicy.expansionRequiresFlag")
+        ok(LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: "com.glance.app", mode: .lockedLogin,
+                                                showsOnLockScreen: true, allowsLockScreenExpansion: true),
+           "lockPolicy.optInExpansionAllowed")
+        ok(!LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: "com.glance.app", mode: .lockedLogin,
+                                                 showsOnLockScreen: false, allowsLockScreenExpansion: true),
+           "lockPolicy.expansionRequiresVisibility")
+        ok(LockScreenPolicy.shouldCollapseOnLock(expanded: otherClient, bundleID: "com.example.app", mode: .lockedLogin),
+           "lockPolicy.ordinaryCollapsesOnLock")
+        ok(!LockScreenPolicy.shouldCollapseOnLock(expanded: otherClient, bundleID: "com.glance.app", mode: .lockedLogin,
+                                                  showsOnLockScreen: true, allowsLockScreenExpansion: true),
+           "lockPolicy.optInStaysExpandedOnLock")
+        // Security gates unchanged
+        ok(LockScreenPolicy.allowsDisplay(timerEl, bundleID: TimerActivityClient.bundleID, isAirDropFinished: false, mode: .lockedLogin)
+           && LockScreenPolicy.allowsUserExpansion(timerEl, bundleID: TimerActivityClient.bundleID, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsUserExpansion(.media(.av(.camera)), bundleID: nil, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsAction(.openFile, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsAction(.openApp, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsAction(.stopRecording, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsAction(.stopVoiceMemos, mode: .lockedLogin),
+           "lockPolicy.securityGatesPreserved")
+
+        // Bootstrap client helpers: AV indicator pill suppression, interactive collapse guard, high-priority client ordering, shape
+        ok(effectiveMediaActivities([.screenRecording, .av(.camera)], clientBundles: ["com.glance.app"], hideAttachedAVModule: true)
+           == [.screenRecording],
+           "host.hidesAttachedAVModule")
+        ok(!shouldCollapseExpandedClient(at: CGPoint(x: 50, y: 50), interactiveRects: [CGRect(x: 20, y: 40, width: 80, height: 30)])
+           && shouldCollapseExpandedClient(at: CGPoint(x: 10, y: 10), interactiveRects: [CGRect(x: 20, y: 40, width: 80, height: 30)]),
+           "host.interactiveCollapseGuard")
+        ok(orderedPassiveElements(airDrop: true, media: [.screenRecording, .av(.camera)],
+                                  highClients: ["1/hi"], standardClients: ["2/std"], hasNowPlaying: true)
+           == [.airDrop, .media(.screenRecording), .client("1/hi"), .media(.av(.camera)), .client("2/std"), .nowPlaying],
+           "host.highClientAboveAV")
+    }
+
     /// Runs an ActivityRegistry + ActivityServer on a dedicated thread's CFRunLoop so synchronous client requests
     /// from the test thread never deadlock.
     final class TestServer: @unchecked Sendable {
         let names: [String]
         let metrics = HostMetrics(compactMaxWidth: 112, compactHeight: 34, minimalMaxWidth: 45, minimalHeight: 34, expandedMaxWidth: 408)
         private(set) var registry: ActivityRegistry!
-        private var server: ActivityServer?
+        private(set) var server: ActivityServer?
         private var runLoop: CFRunLoop?
         private let ready = DispatchSemaphore(value: 0)
         private var thread: Thread?
@@ -446,6 +597,69 @@ private func ok(_ c: Bool, _ name: String) {
             ok(out.contains("lookup generic: failed") && out.contains("hello alias: token 1"),
                "transport.sandboxAlias (\(out.replacingOccurrences(of: "\n", with: " | ")))")
         }
+
+        // defaultNamesFromDefaults + dynamicAliasRegister + aliasesReloadNotification
+        do {
+            let suiteName = "test.ggisland.defaults.\(pid)"
+            let globalName = "test.ggisland.global.\(pid)"
+            let suite = UserDefaults(suiteName: suiteName)!
+            let global = UserDefaults(suiteName: globalName)!
+            suite.removePersistentDomain(forName: suiteName)
+            global.removePersistentDomain(forName: globalName)
+            suite.set(["group.custom.one", "  "], forKey: ActivityServer.appGroupsDefaultsKey)
+            global.set(["group.custom.two", "group.custom.one"], forKey: ActivityServer.globalAppGroupsDefaultsKey)
+            let names = ActivityServer.defaultNames(suiteDefaults: suite, globalDefaults: global)
+            suite.removePersistentDomain(forName: suiteName)
+            global.removePersistentDomain(forName: globalName)
+            ok(names.contains(activityPortName)
+               && names.contains(activityAliasPortName(group: activitySharedAppGroup))
+               && names.contains(activityAliasPortName(group: "group.com.apple.VoiceMemos.shared"))
+               && names.contains(activityAliasPortName(group: "group.custom.one"))
+               && names.contains(activityAliasPortName(group: "group.custom.two")),
+               "transport.defaultNamesFromDefaults")
+
+            let dynGroup = "group.test.ggisland.dyn.\(pid)"
+            let dynAlias = activityAliasPortName(group: dynGroup)
+            let baseName = "test.ggisland.\(pid).dyn.api"
+            let dynSrv = TestServer(names: [baseName])
+            defer { dynSrv.stop() }
+            let before = IslandClientTransport(names: [dynAlias]).isConnected
+            var registered = false
+            dynSrv.onServer { registered = dynSrv.server?.registerAlias(group: dynGroup) ?? false }
+            let after = IslandClientTransport(names: [dynAlias]).isConnected
+            ok(!before && registered && after, "transport.dynamicAliasRegister")
+
+            // Sandboxed third-party app with non-Voice-Memos group connecting via dynamically registered alias
+            let tpBin = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+                .appendingPathComponent("activity-sandbox-thirdparty")
+            if FileManager.default.isExecutableFile(atPath: tpBin.path) {
+                let tpGroup = "group.test.thirdparty.island"
+                let tpGeneric = "test.ggisland.\(pid).tp.api"
+                let tpSrv = TestServer(names: [tpGeneric])
+                defer { tpSrv.stop() }
+                var sawStart = false
+                tpSrv.onServer {
+                    tpSrv.registry.onChange = {
+                        if !tpSrv.registry.activities.isEmpty { sawStart = true }
+                    }
+                    _ = tpSrv.server?.registerAlias(group: tpGroup)
+                }
+                let p = Process()
+                p.executableURL = tpBin
+                p.arguments = [tpGeneric]
+                let pipe = Pipe()
+                p.standardOutput = pipe
+                p.standardError = pipe
+                try? p.run()
+                p.waitUntilExit()
+                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                var recordedStart = false
+                tpSrv.onServer { recordedStart = sawStart }
+                ok(out.contains("lookup generic: failed") && out.contains("hello alias: token 1")
+                   && out.contains("start alias: ok") && recordedStart,
+                   "transport.thirdPartySandboxAlias (\(out.replacingOccurrences(of: "\n", with: " | ")))")
+            }
+        }
     }
 
     @MainActor static func surfaces() {
@@ -495,6 +709,83 @@ private func ok(_ c: Bool, _ name: String) {
         ok(subs.count == 1 && isHostClass && initialID == 42 && updatedID == 43
            && host.hitTest(NSPoint(x: 5, y: 5)) == nil,
            "surfaces.hostLayer (count=\(subs.count) init=\(String(describing: initialID)) upd=\(String(describing: updatedID)))")
+
+        // interactiveSwiftUIButtonSynthesis + interactiveRects discovery
+        do {
+            var clicks = 0
+            let btnView = VStack(spacing: 0) {
+                Text("Header").frame(width: 180, height: 30)
+                Button("Tap") { clicks += 1 }
+                    .frame(width: 100, height: 30)
+            }
+            .frame(width: 180, height: 70)
+            let s = RenderSurface(view: AnyView(btnView), maxSize: CGSize(width: 180, height: 70), fixedHeight: nil)
+            defer { s.close() }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            let rects = s.interactiveRects()
+            let btnCenter = rects.first.map { CGPoint(x: $0.x + $0.width / 2, y: $0.y + $0.height / 2) }
+            // Click header first (outside button)
+            s.sendPointer(phase: .down, point: CGPoint(x: 20, y: 10))
+            s.sendPointer(phase: .up, point: CGPoint(x: 20, y: 10))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let afterHeader = clicks
+            if let c = btnCenter {
+                s.sendPointer(phase: .down, point: c)
+                s.sendPointer(phase: .up, point: c)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            ok(rects.count == 1 && afterHeader == 0 && clicks == 1,
+               "surfaces.interactiveSwiftUIButton (rects=\(rects.count) clicks=\(clicks))")
+        }
+
+        // interactiveNSButtonSynthesis (AppKit NSButton modal tracking via MainActor async up)
+        do {
+            final class AKTarget: NSObject {
+                var hits = 0
+                @objc func hit(_ sender: Any?) { hits += 1 }
+            }
+            let tgt = AKTarget()
+            let akBtn = NSButton(title: "AK", target: tgt, action: #selector(AKTarget.hit(_:)))
+            akBtn.frame = NSRect(x: 20, y: 10, width: 80, height: 30)
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 50))
+            container.addSubview(akBtn)
+            let s = RenderSurface(contentView: container, maxSize: CGSize(width: 120, height: 50), fixedHeight: nil)
+            defer { s.close() }
+            let rects = s.interactiveRects()
+            if let r = rects.first {
+                let c = CGPoint(x: r.x + r.width / 2, y: r.y + r.height / 2)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                    s.sendPointer(phase: .up, point: c)
+                }
+                s.sendPointer(phase: .down, point: c)
+            }
+            ok(rects.count == 1 && tgt.hits == 1, "surfaces.interactiveNSButton (rects=\(rects.count) hits=\(tgt.hits))")
+        }
+
+        // scrollSynthesis
+        do {
+            let svView = ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(0..<20, id: \.self) { i in
+                        Text("Item \(i)").frame(width: 160, height: 24)
+                    }
+                }
+            }
+            .frame(width: 180, height: 60)
+            let s = RenderSurface(view: AnyView(svView), maxSize: CGSize(width: 180, height: 60), fixedHeight: nil)
+            defer { s.close() }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            func findSV(_ v: NSView) -> NSScrollView? {
+                if let sv = v as? NSScrollView { return sv }
+                for sub in v.subviews { if let f = findSV(sub) { return f } }
+                return nil
+            }
+            let y0 = findSV(s.window.contentView!)?.documentVisibleRect.origin.y ?? -1
+            s.sendScroll(point: CGPoint(x: 90, y: 30), deltaX: 0, deltaY: -30)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let y1 = findSV(s.window.contentView!)?.documentVisibleRect.origin.y ?? -1
+            ok(y0 == 0 && y1 > 0, "surfaces.scrollSynthesis (y0=\(y0) y1=\(y1))")
+        }
     }
 
     @MainActor static func api() {
@@ -526,19 +817,34 @@ private func ok(_ c: Bool, _ name: String) {
         ok(started && registered != nil && registered?.surfaces.count == 4 && allFourNonZero,
            "api.startRegisters (started=\(started) count=\(registered?.surfaces.count ?? 0))")
 
-        // tapDelivered
+        // tapDelivered + pointer button + hover + hostMetrics + requestExpanded
         var gotTap: (ActivityVariant, CGPoint)?
         act.onTap = { v, p in gotTap = (v, p) }
+        var hoverEvents: [Bool] = []
+        act.onHover = { hoverEvents.append($0) }
         if let cid = registered?.id {
             srv1.onServer {
                 srv1.registry.reportTap(activityID: cid, variant: .expanded, point: CGPoint(x: 24, y: 18))
+                srv1.registry.reportPointer(activityID: cid, variant: .expanded, phase: .hoverMove, point: CGPoint(x: 24, y: 18))
+                srv1.registry.reportPointer(activityID: cid, variant: .expanded, phase: .hoverExit, point: CGPoint(x: 0, y: 0))
             }
         }
         let tapDeadline = Date().addingTimeInterval(1.0)
-        while Date() < tapDeadline && gotTap == nil {
+        while Date() < tapDeadline && (gotTap == nil || hoverEvents.count < 2) {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
         ok(gotTap?.0 == .expanded && gotTap?.1 == CGPoint(x: 24, y: 18), "api.tapDelivered (\(String(describing: gotTap)))")
+        ok(hoverEvents == [true, false], "api.hoverDelivered (\(hoverEvents))")
+
+        let hm = IslandActivityKit.hostMetrics
+        ok(hm?.sensorSize == CGSize(width: 59, height: 34) && hm?.expandedMaxWidth == 408, "api.hostMetrics")
+
+        var expandReq: (String, Bool)?
+        srv1.onServer {
+            srv1.registry.onExpandRequest = { expandReq = ($0, $1) }
+        }
+        act.requestExpanded(true)
+        ok(expandReq?.1 == true, "api.requestExpanded")
 
         // hostRestart (Review Focus 1): stop srv1, start fresh srv2 on same name (posts activityHostReadyNotification).
         srv1.stop()
@@ -559,6 +865,50 @@ private func ok(_ c: Bool, _ name: String) {
         var emptyAfterEnd = false
         srv2.onServer { emptyAfterEnd = srv2.registry.activities.isEmpty }
         ok(emptyAfterEnd, "api.endRemoves")
+
+        // End-to-end SwiftUI Button click + lockScreen/AV flags via IslandActivity -> TestServer -> ClientSession.poll
+        var btnHits = 0
+        var flagExpand = false
+        srv2.onServer {
+            srv2.registry.onExpandRequest = { _, exp in if exp { flagExpand = true } }
+        }
+        let interactiveAct = IslandActivity(
+            kind: "auth",
+            priority: .high,
+            showsOnLockScreen: true,
+            allowsLockScreenExpansion: true,
+            preferredMode: .expanded,
+            hidesAttachedAVModule: true,
+            compactLeading: { Text("L") },
+            compactTrailing: { Text("T") },
+            minimal: { Text("M") },
+            expanded: {
+                VStack {
+                    Button("Increment") { btnHits += 1 }
+                        .frame(width: 120, height: 32)
+                }
+                .frame(width: 200, height: 80)
+            }
+        )
+        let iStarted = interactiveAct.start()
+        var regAuth: ClientActivity?
+        srv2.onServer { regAuth = srv2.registry.activities.first(where: { $0.kind == "auth" }) }
+        if let auth = regAuth, let rect = auth.interactiveRects[.expanded]?.first {
+            let pt = CGPoint(x: rect.midX, y: rect.midY)
+            srv2.onServer {
+                srv2.registry.reportPointer(activityID: auth.id, variant: .expanded, phase: .down, point: pt)
+                srv2.registry.reportPointer(activityID: auth.id, variant: .expanded, phase: .up, point: pt)
+            }
+            let clickDeadline = Date().addingTimeInterval(1.0)
+            while Date() < clickDeadline && btnHits == 0 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        ok(iStarted && regAuth?.showsOnLockScreen == true && regAuth?.allowsLockScreenExpansion == true
+           && regAuth?.hidesAttachedAVModule == true && flagExpand,
+           "api.lockScreenAndAVFlags")
+        ok(btnHits == 1, "api.buttonClickViaHostPointer (hits=\(btnHits))")
+        interactiveAct.end()
 
         // absent
         IslandActivity.transportNames = ["nobody.ggisland.api"]

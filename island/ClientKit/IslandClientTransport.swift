@@ -1,5 +1,6 @@
 // Client-side CFMessagePort transport for IslandActivityKit (compiled into ClientKit and GGApp).
-// Depends only on ActivityWire.swift, Foundation, Security and os.
+// Depends only on ActivityWire.swift, CoreFoundation, Foundation, Security and os.
+import CoreFoundation
 import Foundation
 import Security
 import os

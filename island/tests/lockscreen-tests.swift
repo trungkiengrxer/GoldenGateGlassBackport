@@ -1,6 +1,27 @@
 // Window-free unit tests for Lock Screen (27.3 LockScreenStateObserver state machine, 26.6 CGSession parsing,
 // CenterHUD lock-screen visibility/expansion policy, and security boundaries).
 import Foundation
+import AppKit
+
+private final class SessionClock {
+    var locked = true
+    var reads = 0
+    var now: TimeInterval = 0
+    var jobs: [(TimeInterval, DispatchWorkItem)] = []
+    func session() -> (isLocked: Bool, onConsole: Bool) {
+        reads += 1
+        return (locked, true)
+    }
+    func schedule(_ delay: TimeInterval, _ work: DispatchWorkItem) { jobs.append((now + delay, work)) }
+    func advance(to time: TimeInterval) {
+        while let next = jobs.indices.min(by: { jobs[$0].0 < jobs[$1].0 }), jobs[next].0 <= time {
+            let (deadline, work) = jobs.remove(at: next)
+            now = deadline
+            work.perform()
+        }
+        now = time
+    }
+}
 
 @main
 struct LockScreenTests {
@@ -17,6 +38,9 @@ struct LockScreenTests {
         testVisibilityAndExpansionPolicy()
         testActionSecurityGate()
         testSpaceLevelConstant()
+        testDelayedUnlock()
+        testSpoofedUnlockAndNewLock()
+        testSpaceTracking()
 
         print("lockscreen-tests: \(passed) OK, \(failed) FAIL")
         if failed > 0 { exit(1) }
@@ -59,7 +83,7 @@ struct LockScreenTests {
     // 2. Authoritative CGSessionCopyCurrentDictionary parsing
     static func testSessionParsing() {
         let nilRes = LockScreenSessionParser.parse(nil)
-        check(!nilRes.isLocked && nilRes.onConsole, "nil session dict defaults to unlocked on console")
+        check(nilRes.isLocked && nilRes.onConsole, "unavailable CGSession cannot confirm an unlock")
 
         let lockedDict: [String: Any] = ["CGSSessionScreenIsLocked": NSNumber(value: true), "kCGSSessionOnConsoleKey": NSNumber(value: true)]
         let lockedRes = LockScreenSessionParser.parse(lockedDict)
@@ -135,6 +159,57 @@ struct LockScreenTests {
     }
 
     // 5. SkyLight absolute space level constant
+    static func testDelayedUnlock() {
+        let clock = SessionClock()
+        let observer = LockScreenObserver(sessionProvider: clock.session, schedule: clock.schedule, observeSystem: false)
+        observer.handleLockUIHidden()
+        observer.handleLockSignal(locked: false)
+        check(observer.mode.isLocked, "26.6 early unlock signals cannot override CGSession")
+        clock.advance(to: 0.3)
+        clock.locked = false
+        clock.advance(to: 0.4)
+        check(observer.mode == .unlocked, "26.6 delayed CGSession unlock reconciles without another notification")
+        let reads = clock.reads
+        clock.advance(to: 10)
+        check(clock.reads == reads, "successful unlock cancels remaining reconciliation")
+        observer.handleLockSignal(locked: true)
+        observer.reconcileIfNeeded()
+        check(observer.mode == .unlocked, "new activity can immediately recover stale lock state")
+        observer.setDebugOverride(.lockedLogin)
+        observer.reconcileIfNeeded()
+        check(observer.mode == .lockedLogin, "activity recovery preserves debug override")
+        observer.setDebugOverride(nil)
+    }
+
+    static func testSpoofedUnlockAndNewLock() {
+        let clock = SessionClock()
+        let observer = LockScreenObserver(sessionProvider: clock.session, schedule: clock.schedule, observeSystem: false)
+        observer.handleLockSignal(locked: false)
+        clock.advance(to: 10)
+        check(observer.mode.isLocked, "spoofed unlock stays locked when CGSession remains locked")
+        check(clock.reads == 6, "unlock reconciliation performs exactly four bounded rechecks")
+        observer.handleLockUIHidden()
+        observer.handleLockSignal(locked: true)
+        clock.locked = false
+        let reads = clock.reads
+        clock.advance(to: 20)
+        check(observer.mode == .lockedLogin && clock.reads == reads, "new lock signal cancels pending unlock checks")
+    }
+
+    static func testSpaceTracking() {
+        _ = NSApplication.shared
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
+                            styleMask: .borderless, backing: .buffered, defer: false)
+        let space = LockScreenSpace()
+        check(space.delegate(windowNumber: panel.windowNumber), "SkyLight void add-window call succeeds")
+        check(space.delegatedWindowCount == 1, "delegated window is tracked regardless of return register")
+        check(space.delegate(windowNumber: panel.windowNumber) && space.delegatedWindowCount == 1,
+              "repeated delegation is idempotent")
+        space.undelegate(windowNumber: panel.windowNumber)
+        check(space.delegatedWindowCount == 0, "unlock removes tracked window from lock space")
+        panel.close()
+    }
+
     static func testSpaceLevelConstant() {
         check(LockScreenSpace.lockScreenSpaceLevel == 400, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock = 400 [V]")
     }
