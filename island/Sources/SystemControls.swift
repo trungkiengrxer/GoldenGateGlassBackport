@@ -6,6 +6,10 @@ import Foundation
 import IOKit.ps
 
 enum SystemControls {
+    static func brightnessFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+        // island.tsv I10 DisplayServicesGetBrightness / DisplayServicesSetBrightness rows 114-115.
+        ggSymbolsFailure(displayServices, ["DisplayServicesGetBrightness", "DisplayServicesSetBrightness"], symbols: symbols)
+    }
     /// kAudioHardwareServiceDeviceProperty_VirtualMainVolume ('vmvc', AudioToolbox AudioServices.h).
     private static var volumeAddress = AudioObjectPropertyAddress(mSelector: 0x766d_7663, mScope: kAudioObjectPropertyScopeOutput,
                                                                   mElement: kAudioObjectPropertyElementMain)
@@ -38,15 +42,20 @@ enum SystemControls {
 
     static func brightness(display: CGDirectDisplayID) -> Double? {
         var v = Float(0)
-        guard let f = getBrightness, f(display, &v) == 0 else { return nil }
+        guard brightnessFailure() == nil, let f = getBrightness, f(display, &v) == 0 else { return nil }
         return Double(v)
     }
 
     @discardableResult
     static func setBrightness(_ value: Double, display: CGDirectDisplayID) -> Bool {
-        guard let f = setBrightnessFn else { return false }
+        guard brightnessFailure() == nil, let f = setBrightnessFn else { return false }
         return f(display, Float(min(max(value, 0), 1))) == 0
     }
+}
+
+func energyModeFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+    // island.tsv I11 IOPMSetEnergyModePreference row 118; Step 0 mode/source fixes remain unchanged.
+    ggSymbolsFailure(UnsafeMutableRawPointer(bitPattern: -2), ["IOPMSetEnergyModePreference"], symbols: symbols)
 }
 
 /// Internal battery (public IOPowerSources) and Low Power Mode, for the charging / low battery banners.

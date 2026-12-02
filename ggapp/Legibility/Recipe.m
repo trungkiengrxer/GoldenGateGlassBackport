@@ -10,32 +10,40 @@
 #import <notify.h>
 #import "Recipe27.h"
 #import "Legibility.h"
+void gg_legibility_feature(const char *name, BOOL on, const char *reason);
+BOOL gg_legibility_method(const char *feature, const char *cls, const char *sel, const char *encoding, BOOL meta);
+static BOOL gContractFailed;
 
 // MARK: - Shader handshake and settings
 
 /// GGGlass sets the notify state ABI = 2 when the shader understands recipe codes. Anything else (old GGGlass, off) and the
 /// app writes nothing new. GG_ABI_FAKE: fake value for tests; GG_ABI_NAME: test name.
 static int ggABI(void) {
-    static int abi = -1;
-    if (abi >= 0) return abi;
     const char *fake = getenv("GG_ABI_FAKE");
-    if (fake) return abi = atoi(fake);
-    int token; uint64_t st = 0;
-    const char *name = getenv("GG_ABI_NAME") ?: "com.goldengate.glass.abi";
-    if (notify_register_check(name, &token) == NOTIFY_STATUS_OK) { notify_get_state(token, &st); notify_cancel(token); }
-    return abi = (int)st;
+    if (fake) return atoi(fake);
+    // Reflection is lazy in WindowServer. A first state of zero is not a permanent incompatibility.
+    static int token = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *name = getenv("GG_ABI_NAME") ?: "com.goldengate.glass.abi";
+        if (notify_register_check(name, &token) != NOTIFY_STATUS_OK) token = -1;
+    });
+    uint64_t state = 0;
+    if (token >= 0) notify_get_state(token, &state);
+    return (int)state;
 }
 
 static BOOL ggEnabled(void) {
+    if (gContractFailed) return NO;
     static int on = -1;
     if (on < 0) {
         const char *alt = getenv("GG_PREFS");
         NSDictionary *s = alt ? [NSDictionary dictionaryWithContentsOfFile:@(alt)]
                               : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
         id v = s[@"GGApp.appRecipes"];
-        on = (v ? [v boolValue] : YES) && ggABI() == 2;
+        on = v ? [v boolValue] : YES;
     }
-    return on;
+    return on && ggABI() == 2;
 }
 
 // MARK: - Glass identity
@@ -314,6 +322,7 @@ static BOOL ggFaceUnchanged(id f, NSDictionary *v) {
 }
 
 bool gg_recipe_apply(id f, CALayer *l, float a) {
+    gg_recipe_install();
     if (!ggEnabled() || !ggIsGlassFilter(f)) return false;
     // The filter already carries a recipe code (written earlier by the app, AppKit reassigned the same object): the face is
     // a 27 face, use the remembered face.
@@ -364,6 +373,7 @@ static BOOL ggIsWidgetForeground(const float *m) {
 typedef struct CAColorMatrix { float m[20]; } CAColorMatrix;
 
 bool gg_recipe_foreground(id f) {
+    gg_recipe_install();
     static Class caFilter;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ caFilter = NSClassFromString(@"CAFilter"); });
@@ -380,6 +390,7 @@ bool gg_recipe_foreground(id f) {
 }
 
 bool gg_recipe_recode(CALayer *l, float a) {
+    gg_recipe_install();
     if (!ggEnabled()) return false;
     GGFace face;
     if (!ggGetFace(l, &face)) return false;
@@ -426,9 +437,31 @@ static void hBackdropSetBounds(CALayer *self, SEL _cmd, CGRect b) {
 }
 
 void gg_recipe_install(void) {
+    static BOOL reportedWaiting;
+    if (!ggEnabled()) {
+        if (!reportedWaiting && !gContractFailed) {
+            const char *alt = getenv("GG_PREFS");
+            NSDictionary *s = alt ? [NSDictionary dictionaryWithContentsOfFile:@(alt)]
+                                  : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
+            gg_legibility_feature("appRecipes", NO, s[@"GGApp.appRecipes"] && ![s[@"GGApp.appRecipes"] boolValue]
+                                  ? "disabled in settings" : "shader ABI 2 not reported");
+            reportedWaiting = YES;
+        }
+        return;
+    }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if (!ggEnabled()) return;
+        // app.tsv A49/A63/A67 rows 312/328/332/404: validate before installing or applying recipes.
+        if (!gg_legibility_method("appRecipes", "CABackdropLayer", "setBounds:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", NO)
+            || !gg_legibility_method("appRecipes", "CABackdropLayer", "setScale:", "v24@0:8d16", NO)
+            || !gg_legibility_method("appRecipes", "CABackdropLayer", "scale", "d16@0:8", NO)
+            || !gg_legibility_method("appRecipes", "CABackdropLayer", "marginWidth", "d16@0:8", NO)
+            || !gg_legibility_method("appRecipes", "CABackdropLayer", "captureOnly", "c16@0:8", NO)
+            || !gg_legibility_method("appRecipes", "CABackdropLayer", "groupName", "@16@0:8", NO)
+            || (NSClassFromString(@"NSApplication") && (!gg_legibility_method("appRecipes", "NSGlassEffectView", "_variant", "q16@0:8", NO)
+                || !gg_legibility_method("appRecipes", "NSWindow", "_hasActiveAppearance", "c16@0:8", NO)))) {
+            gContractFailed = YES; return;
+        }
         Class bl = NSClassFromString(@"CABackdropLayer");
         Method m = class_getInstanceMethod(bl, @selector(setBounds:));
         BOOL inherited = m && method_getImplementation(m) == class_getMethodImplementation([CALayer class], @selector(setBounds:));
@@ -444,5 +477,6 @@ void gg_recipe_install(void) {
                 CALayer *root = (frame ?: cv) ? ((CALayer *(*)(id, SEL))objc_msgSend)(frame ?: cv, sel_registerName("layer")) : nil;
                 if (root) ggCommit(^{ ggRecodeTree(root, 0); });
             }];
+        gg_legibility_feature("appRecipes", YES, "checks passed");
     });
 }

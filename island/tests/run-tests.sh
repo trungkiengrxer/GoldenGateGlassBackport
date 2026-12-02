@@ -35,9 +35,45 @@ codesign -f -s - --entitlements $b/activity-sandbox-tp.ent $b/activity-sandbox-t
 $b/activity-tests
 rm -rf ~/Library/Containers/test.ggisland.client ~/Library/Containers/test.thirdparty.island 2>/dev/null || true
 ISLAND_BUILD=$b ${here:h}/build.sh > /dev/null
-cc=(clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -framework Foundation)
+imports=$(nm -m -u $b/GGIsland.dylib)
+for symbol in '_$s7SwiftUI4ViewPAAE12_colorMatrixyQrAA06_ColorE0VF' '_$s7SwiftUI4ViewPAAE12_colorMatrixyQrAA06_ColorE0VFQOMQ'; do
+    if ! print -r -- "$imports" | grep -F "$symbol" | grep -q 'weak external'; then
+        print "FAIL feature.strongOrMissingColorMatrixImport $symbol"
+        exit 1
+    fi
+done
+print 'OK   feature.colorMatrixImportsWeak'
+if print -r -- "$imports" | grep -q '_CGSessionCopyCurrentDictionary'; then
+    print 'FAIL feature.strongSessionImport'
+    exit 1
+fi
+print 'OK   feature.sessionResolvedByName'
+cc=(clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -framework Foundation -framework AppKit)
 $cc -o $b/bridge-tests $here/bridge.m $b/GGIsland.dylib
 $cc -DNOCLASS -o $b/bridge-noclass $here/bridge.m $b/GGIsland.dylib
 $b/bridge-tests
 GG_ISLAND_DISABLE=1 $b/bridge-tests
 $b/bridge-noclass
+# Maintained feature contracts: real APIs without windows, isolated test-only faults and constructor fixtures.
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -Xlinker -export_dynamic \
+    -Xlinker -weak_framework -Xlinker SwiftUI -o $b/feature-tests \
+    ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/feature-tests.swift
+$b/feature-tests
+clang -arch x86_64 -dynamiclib -framework Foundation -Wl,-weak_framework,SwiftUI \
+    -o $b/feature-fault.dylib $here/color-fault.c
+for fault in symbol layout; do
+    GG_TEST_COLOR_FAULT=$fault DYLD_INSERT_LIBRARIES=$b/feature-fault.dylib $b/feature-tests
+done
+GG_TEST_VOICE_FAULT=1 DYLD_INSERT_LIBRARIES=$b/feature-fault.dylib $b/feature-tests
+$cc -framework AppKit -o $b/bridge-contracts $here/bridge-contracts.m
+for mode in happy class selector encoding banner focus disabled preactivation; do
+    test_home=$(mktemp -d /tmp/gg-island-bridge.XXXXXX)
+    if [[ $mode == disabled ]]; then
+        GG_HOME=$test_home GG_ISLAND_DISABLE=1 $b/bridge-contracts $b/GGIsland.dylib $mode
+    else
+        GG_HOME=$test_home $b/bridge-contracts $b/GGIsland.dylib $mode
+    fi
+    rm -r $test_home
+done
+python3 $here/multi-build-offline-test.py
+GG_APPLE_BIN=$b/nonexistent-apple-bin python3 $here/multi-build-offline-test.py

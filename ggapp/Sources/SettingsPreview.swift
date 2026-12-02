@@ -49,14 +49,40 @@ private let toolbarControlGroupStyle: (any ControlGroupStyle)? = {
     let rt = UnsafeMutableRawPointer(bitPattern: -2)
     guard let acc = dlsym(rt, "$s7SwiftUI24ToolbarControlGroupStyleVMa"),
           let cd = dlsym(rt, "$s7SwiftUI24ToolbarControlGroupStyleVAA0deF0AAMc"),
-          let gwt = dlsym(rt, "swift_getWitnessTable") else { return nil }
+          let gwt = dlsym(rt, "swift_getWitnessTable") else {
+        ggFeatureLog("settingsToolbarStyle", false, "missing optional toolbar style export"); return nil
+    }
     let meta = unsafeBitCast(acc, to: Acc.self)(0)
     let vwt = meta.load(fromByteOffset: -8, as: UnsafeRawPointer.self)
+    // app.tsv A28 VWT rows 56/144: empty size 0, stride 1; missing on all three 26.5 builds.
     guard vwt.load(fromByteOffset: 0x40, as: Int.self) == 0,
-          let wt = unsafeBitCast(gwt, to: GetWT.self)(UnsafeRawPointer(cd), meta, nil) else { return nil }
+          vwt.load(fromByteOffset: 0x48, as: Int.self) == 1,
+          let wt = unsafeBitCast(gwt, to: GetWT.self)(UnsafeRawPointer(cd), meta, nil) else {
+        ggFeatureLog("settingsToolbarStyle", false, "optional toolbar style layout/witness mismatch"); return nil
+    }
+    ggFeatureLog("settingsToolbarStyle", true, "checks passed")
     struct Existential { var b0 = 0, b1 = 0, b2 = 0; var meta: UnsafeRawPointer; var wt: UnsafeRawPointer }
     return unsafeBitCast(Existential(meta: meta, wt: wt), to: (any ControlGroupStyle).self)
 }()
+
+private let moofCompatible: Bool = {
+    if !ggSettingDefault("GGApp.settingsMoof", true) {
+        ggFeatureLog("settingsMoof", false, "disabled in settings"); return false
+    }
+    guard dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_LAZY) != nil else {
+        ggFeatureLog("settingsMoof", false, "AuthKit unavailable"); return false
+    }
+    // app.tsv A79: resolved AuthKit sharedBag and signed-char/block completion declaration.
+    guard ggCheckMethod("settingsMoof", "AKURLBag", "sharedBag", "@16@0:8", true),
+          ggCheckMethod("settingsMoof", "AKURLBag", "configurationValueForKey:fromCache:completion:", "v36@0:8@16c24@?28", false) else { return false }
+    ggFeatureLog("settingsMoof", true, "checks passed")
+    return true
+}()
+
+@_cdecl("gg_settings_preview_check") public func ggSettingsPreviewCheck() {
+    _ = toolbarControlGroupStyle
+    _ = moofCompatible
+}
 
 extension View {
     fileprivate func ggToolbarControlGroupStyle() -> AnyView {
@@ -74,6 +100,9 @@ extension View {
 private var ggNoForwardKey: UInt8 = 0
 private var ggPreviewScrollDepth = 0   // > 0: inside scrollWheel: of the preview scroll area (main thread)
 private let ggInstallNoForward: Void = {
+    // app.tsv A77/A78: validate both hooks before either IMP changes.
+    guard ggCheckMethod("settingsSlider", "_TtC7SwiftUI17HostingScrollView", "wantsForwardedScrollEventsForAxis:", "c24@0:8q16", false),
+          ggCheckMethod("settingsSlider", "_TtC7SwiftUI17HostingScrollView", "scrollWheel:", "v24@0:8@16", false) else { return }
     let sel = #selector(NSResponder.wantsForwardedScrollEvents(for:))
     guard let cls = NSClassFromString("_TtC7SwiftUI17HostingScrollView"),
           let m = class_getInstanceMethod(cls, sel) else { return }
@@ -170,6 +199,7 @@ final class GGPreviewModel: ObservableObject {
         if let e = ProcessInfo.processInfo.environment["GG_OAKRIDGE"] { orEnabled = e == "1"; return }
         let forced = ggSettingDefault("GGApp.settingsMoof", false) == ggSettingDefault("GGApp.settingsMoof", true)   // key is set
         if forced { orEnabled = ggSettingDefault("GGApp.settingsMoof", false); return }
+        guard moofCompatible else { return }
         dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW)
         guard let cls = NSClassFromString("AKURLBag") as? NSObject.Type,
               let bag = cls.perform(NSSelectorFromString("sharedBag"))?.takeUnretainedValue() as? NSObject else { return }

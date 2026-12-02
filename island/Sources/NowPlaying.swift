@@ -85,6 +85,21 @@ enum NowPlayingCommand: UInt32 { case play = 0, pause = 1, togglePlayPause = 2, 
 
 /// MediaRemote.framework entry points, resolved once. nil when the framework or a symbol is missing.
 final class MediaRemote {
+    static func compatibilityFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+        let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+        // island.tsv I08 exported C functions rows 120-124; optional SetElapsedTime row 125 stays independent.
+        if let failure = ggSymbolsFailure(handle, [
+            "MRMediaRemoteRegisterForNowPlayingNotifications", "MRMediaRemoteGetNowPlayingInfo",
+            "MRMediaRemoteGetNowPlayingApplicationIsPlaying", "MRMediaRemoteGetNowPlayingApplicationPID", "MRMediaRemoteSendCommand"
+        ], symbols: symbols) { return failure }
+        // island.tsv I09 exact global -> CFString -> literal chains, rows 132-141.
+        return ggStringConstantFailure(handle, [
+            "kMRMediaRemoteNowPlayingInfoDidChangeNotification", "kMRMediaRemoteNowPlayingApplicationDidChangeNotification",
+            "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification", "kMRMediaRemoteNowPlayingInfoArtist",
+            "kMRMediaRemoteNowPlayingInfoArtworkData", "kMRMediaRemoteNowPlayingInfoDuration", "kMRMediaRemoteNowPlayingInfoElapsedTime",
+            "kMRMediaRemoteNowPlayingInfoPlaybackRate", "kMRMediaRemoteNowPlayingInfoTimestamp", "kMRMediaRemoteNowPlayingInfoTitle"
+        ], symbols: symbols)
+    }
     static let shared = MediaRemote()
 
     typealias Register = @convention(c) (DispatchQueue) -> Void
@@ -99,7 +114,8 @@ final class MediaRemote {
     let notifications: [Notification.Name]
 
     private init?() {
-        guard let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY) else { return nil }
+        guard Self.compatibilityFailure() == nil,
+              let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY) else { return nil }
         func fn<T>(_ n: String, _: T.Type) -> T? { dlsym(h, n).map { unsafeBitCast($0, to: T.self) } }
         func name(_ n: String) -> Notification.Name? {
             dlsym(h, n).map { Notification.Name($0.assumingMemoryBound(to: CFString.self).pointee as String) }

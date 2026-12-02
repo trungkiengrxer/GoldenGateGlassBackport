@@ -6,6 +6,42 @@
 import Foundation
 import os
 
+func voiceMemosActionFailure(path: String = "/System/Applications/VoiceMemos.app/Contents/Resources/Metadata.appintents/extract.actionsdata") -> String? {
+    // island.tsv I20.VoiceMemos.StopRecording (25G72 row 62; all ten builds).
+    guard let data = FileManager.default.contents(atPath: path),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let actions = json["actions"] as? [String: Any],
+          let action = actions["StopRecording"] as? [String: Any],
+          action["identifier"] as? String == "StopRecording",
+          action["mangledTypeName"] as? String == "10VoiceMemos13StopRecordingV" else {
+        return "VoiceMemos StopRecording metadata unavailable or changed"
+    }
+    return nil
+}
+
+func voiceMemosStopFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+    guard dlopen("/System/Library/PrivateFrameworks/LinkServices.framework/LinkServices", RTLD_NOW) != nil,
+          dlopen("/System/Library/PrivateFrameworks/WorkflowKit.framework/WorkflowKit", RTLD_NOW) != nil else {
+        return "LinkServices or WorkflowKit unavailable"
+    }
+    // island.tsv I12 LNAction row 214; I13 runner/delegate rows 186,188,216,218,289-293.
+    if let failure = ggMethodFailure(classes("LNAction"), "initWithIdentifier:mangledTypeName:openAppWhenRun:parameters:", "@44@0:8@16@24c32@36") { return failure }
+    if let failure = ggMethodsFailure(classes("WFLinkActionWorkflowRunnerClient"), [
+        ("initWithLinkAction:bundleIdentifier:runSource:", "@40@0:8@16@24q32"),
+        ("setDelegate:", "v24@0:8@16"), ("start", "v16@0:8")
+    ]) { return failure }
+    guard let proto = NSProtocolFromString("WFWorkflowRunnerClientDelegate") else { return "missing protocol WFWorkflowRunnerClientDelegate" }
+    for (selector, encoding) in [
+        ("workflowRunnerClient:didStartRunningWorkflowWithProgress:", "v32@0:8@16@24"),
+        ("workflowRunnerClient:didFinishRunningWorkflowWithError:cancelled:", "v36@0:8@16@24c32"),
+        ("workflowRunnerClient:didFinishRunningWorkflowWithOutput:error:cancelled:", "v44@0:8@16@24@32c40")
+    ] {
+        let description = protocol_getMethodDescription(proto, NSSelectorFromString(selector), false, true)
+        guard let types = description.types, String(cString: types) == encoding else { return "wrong protocol method \(selector)" }
+    }
+    return voiceMemosActionFailure()
+}
+
 @objc private protocol GGLNActionInit { func initWithIdentifier(_ i: String, mangledTypeName m: String, openAppWhenRun o: Bool, parameters p: [AnyObject]) -> AnyObject? }
 // island.tsv I13: -[WFLinkActionWorkflowRunnerClient initWithLinkAction:bundleIdentifier:runSource:] and
 // WFLinkActionWorkflowRunnerClient.runSource.encoding (@40@0:8@16@24q32 -> Int64 runSource).
@@ -20,6 +56,10 @@ final class VoiceMemosStopper: NSObject {
 
     static func stop() {
         guard running == nil else { return }
+        if let failure = voiceMemosStopFailure() {
+            ggFeatureLog("voicememos-stop", failure)
+            return
+        }
         let s = VoiceMemosStopper()
         if s.start() { running = s }
     }

@@ -362,6 +362,25 @@ struct TimerExpandedView: View {
 /// Event-driven observer of macOS 26.6 MobileTimer (MTTimerManager). Works inside ControlCenter (which holds
 /// com.apple.private.mobiletimerd) even when Clock.app is closed; zero polling.
 final class MobileTimerBridge {
+    static func compatibilityFailure(classes: GGClassLookup = NSClassFromString, symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+        let handle = dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY)
+        guard handle != nil else { return "MobileTimer unavailable" }
+        // island.tsv I05/I06 named methods rows 152-184; NAFuture.addSuccessBlock: row 212.
+        if let failure = ggMethodsFailure(classes("MTTimerManager"), [
+            ("init", "@16@0:8"), ("notificationCenter", "@16@0:8"), ("timers", "@16@0:8"),
+            ("removeTimer:", "@24@0:8@16"), ("dismissTimerWithIdentifier:", "@24@0:8@16"),
+            ("repeatTimerWithIdentifier:", "@24@0:8@16"), ("updateTimer:", "@24@0:8@16")
+        ]) { return failure }
+        if let failure = ggMethodsFailure(classes("MTTimer"), [
+            ("timerIDString", "@16@0:8"), ("state", "Q16@0:8"), ("duration", "d16@0:8"),
+            ("remainingTime", "d16@0:8"), ("fireDate", "@16@0:8"), ("isFiring", "c16@0:8"),
+            ("title", "@16@0:8"), ("hasDefaultTitle", "c16@0:8"), ("isCurrentTimer", "c16@0:8"),
+            ("timerByUpdatingWithState:", "@24@0:8Q16")
+        ]) { return failure }
+        if let failure = ggMethodFailure(classes("NAFuture"), "addSuccessBlock:", "@24@0:8@?16") { return failure }
+        // island.tsv I07 MTTimerManager* CFString rows 196-210 (literal equals symbol spelling).
+        return ggStringConstantFailure(handle, notificationNames.map(\.rawValue), symbols: symbols)
+    }
     private static let notificationNames: [Notification.Name] = [
         "MTTimerManagerTimersAdded",
         "MTTimerManagerTimersUpdated",
@@ -379,7 +398,7 @@ final class MobileTimerBridge {
     var onChange: (([TimerSnapshot]) -> Void)?
 
     init?() {
-        guard dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY) != nil,
+        guard Self.compatibilityFailure() == nil,
               let cls = NSClassFromString("MTTimerManager") as? NSObject.Type else {
             return nil
         }

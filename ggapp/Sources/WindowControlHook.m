@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 void ggLog(NSString *fmt, ...);
@@ -79,6 +80,17 @@ static NSEvent *hNext(NSWindow *self, SEL _cmd, NSEventMask mask, NSDate *until,
 }
 
 BOOL gg_wc_hook(void) {
+    // app.tsv A29-A35 (177/179/181/302/304/375/376): runtime offsets, exact encodings.
+    if (!ggCheckMethod("trafficLights", "NSThemeWidgetAquaduckVisualProvider", "updateBezelConfiguration:", "Q24@0:8@16", NO)
+        || !ggCheckMethod("trafficLights", "NSThemeWidgetAquaduckVisualProvider", "layout", "v16@0:8", NO)
+        || !ggCheckMethod("trafficLights", "_NSThemeWidget", "mouseDown:", "v24@0:8@16", NO)
+        || !ggCheckMethod("trafficLights", "NSWindow", "nextEventMatchingMask:untilDate:inMode:dequeue:", "@44@0:8Q16@24@32c40", NO)
+        || !ggCheckMethod("trafficLights", "NSThemeWidgetBezelConfiguration", "buttonID", "q16@0:8", NO)
+        || !ggCheckMethod("trafficLights", "NSThemeWidgetBezelConfiguration", "isEdited", "c16@0:8", NO)
+        || !ggCheckMethod("trafficLights", "NSThemeWidgetBezelConfiguration", "isObscured", "c16@0:8", NO)
+        || !ggCheckMethod("trafficLights", "NSButtonBezelConfiguration", "interactionState", "q16@0:8", NO)
+        || !ggCheckIvar("trafficLights", "NSThemeWidgetAquaduckVisualProvider", "button", "")
+        || !ggCheckIvar("trafficLights", "NSButtonBezelConfiguration", "_interactionState", "q")) return NO;
     Class c = NSClassFromString(@"NSThemeWidgetAquaduckVisualProvider");
     cButtonCfg = NSClassFromString(@"NSButtonBezelConfiguration");
     cWidgetCfg = NSClassFromString(@"NSThemeWidgetBezelConfiguration");
@@ -110,4 +122,38 @@ BOOL gg_wc_hook(void) {
         });
     }
     return YES;
+}
+
+BOOL gg_wc_spi_check(void) {
+    // app.tsv A13-A22 VWT rows 37-44 and A08/A09 full rows 113/115.
+    static const uint32_t provider[] = {0, 0x11, 0x11, 0x11, 0x11, 0x11}, fill[] = {0, 0x11, 0x11, 0x11};
+    const char *types[] = {"MaterialProvider", "CustomFillProvider", "8Material", "_ShapeSet", "_ColorMatrix", "materialEffect", "4Body7SwiftUI4View", NULL};
+    for (size_t i = 0; types[i]; i++) if (!ggCheckSPI("trafficLights", types[i])) return NO;
+    // app.tsv A08/A09 full records and exported anchors: defaulted requirements also keep their exact slots.
+    const char *providerRequirements[] = {
+        "$s7SwiftUI16MaterialProviderPSHTb",
+        "$s7SwiftUI16MaterialProviderP13resolveLayers2inSayAA0C0VAAE5LayerVGAgAE7ContextV_tFTq",
+        "$s7SwiftUI16MaterialProviderP22resolveForegroundStyle5level2inAA0C0VAAE0fG0VSgSi_AhAE7ContextVtFTq",
+        "$s7SwiftUI16MaterialProviderP20resolveAdaptiveColor_2inAA0C0VAAE15ForegroundStyleVAA0G0VAAE11ResolvedHDRV_AgAE7ContextVtFTq",
+        "$s7SwiftUI16MaterialProviderP21foregroundEnvironment_3foryAA0F6ValuesVz_AA0C0VtFTq",
+        "$s7SwiftUI16MaterialProviderP22resolveBackgroundStyle5level2inAA0C0VAAE010ForegroundG0VSgSi_AhAE7ContextVtFTq"};
+    const char *fillRequirements[] = {"$s7SwiftUI28_Material_CustomFillProviderPSQTb",
+        "$s7SwiftUI28_Material_CustomFillProviderP11makeCALayerSo0H0CSgyFTq",
+        "$s7SwiftUI28_Material_CustomFillProviderP13updateCALayeryySo0H0CFTq",
+        "$s7SwiftUI28_Material_CustomFillProviderP4draw2in6boundsyAA15GraphicsContextVz_So6CGRectVtFTq"};
+    for (uint32_t i = 0; i < 6; i++)
+        if (!ggCheckRequirement("trafficLights", "$s7SwiftUI16MaterialProviderMp", providerRequirements[i], i)) return NO;
+    for (uint32_t i = 0; i < 4; i++)
+        if (!ggCheckRequirement("trafficLights", "$s7SwiftUI28_Material_CustomFillProviderMp", fillRequirements[i], i)) return NO;
+    return ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerV8SDFLayerV05GroupD0V5BlendOMa", 8, 8)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerV8SDFLayerV05GroupD0VMa", 52, 56)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerVMa", 49, 56)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerV8SDFLayerVMa", 16, 16)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerV8SDFLayerV8ContentsO21GlassKeyFillHighlightVMa", 136, 136)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVAAE5LayerV6FilterVMa", 124, 128)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI9_ShapeSetVMa", 16, 16)
+        && ggCheckVWT("trafficLights", "$s7SwiftUI8MaterialVMa", 17, 24)
+        && ggCheckProtocol("trafficLights", "$s7SwiftUI16MaterialProviderMp", 1, 6, provider)
+        && ggCheckProtocol("trafficLights", "$s7SwiftUI28_Material_CustomFillProviderMp", 1, 4, fill)
+        && ggCheckRequirement("trafficLights", "$s7SwiftUI16MaterialProviderMp", "$s7SwiftUI16MaterialProviderP13resolveLayers2inSayAA0C0VAAE5LayerVGAgAE7ContextV_tFTq", 1);
 }

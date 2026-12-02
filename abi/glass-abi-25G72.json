@@ -1,4 +1,14 @@
 {
+  "evidence" : "docs/multi-build/glass.tsv G10-G31 (all ten builds)",
+  "freeFragmentBufferIndices" : [28],
+  "vertexFunctions" : ["sdf_filter_vert_lpf", "sdf_filter_vert_lph", "variable_blur_vert_lpf", "variable_blur_vert_lph"],
+  "fixedFunctions" : {
+    "fragments" : ["fixed_frag_lph_cph", "fixed_frag_lph_cpf", "fixed_frag_lpf_cpf"],
+    "vertices" : ["fixed_vert_lph_spc", "fixed_vert_lph_gen", "fixed_vert_lpf_gen"],
+    "genericUniformSizes" : {"fixed_frag_lph_cph" : 256, "fixed_frag_lph_cpf" : 256, "fixed_frag_lpf_cpf" : 368},
+    "constants" : {"fc_generic" : {"index" : 0, "type" : "bool"}, "fc_texture_function" : {"index" : 28, "type" : "uchar"}},
+    "config" : {"buffer" : 0, "size" : 52, "alignment" : 32, "airTypeAlignment" : 4, "evidence" : "glass.tsv G29 and reference-only G39", "images" : {"offset" : 0, "count" : 2, "stride" : 16}, "texture_function" : {"offset" : 33, "type" : "uchar"}}
+  },
   "device" : "Intel(R) UHD Graphics 630",
   "functionCount" : 180,
   "glassFunctions" : [

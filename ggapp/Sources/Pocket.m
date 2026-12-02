@@ -16,6 +16,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 void ggLog(NSString *fmt, ...);
@@ -346,6 +347,15 @@ const char *gg_pocket_debug(void) {
 
 void gg_pocket_install(void) {
     if (gPockets) return;
+    // app.tsv A37-A39, A60/A62/A63 (rows 183/185/187/322/326/328). Realized offsets are discovered.
+    if (!ggCheckMethod("pocket", "NSScrollPocket", "layout", "v16@0:8", NO)
+        || !ggCheckIvar("pocket", "NSScrollPocket", "edge", "q")
+        || !ggCheckIvar("pocket", "NSScrollPocket", "style", "q")
+        || !ggCheckMethod("pocket", "CAFilter", "filterWithType:", "@24@0:8@16", YES)
+        || !ggCheckMethod("pocket", "NSValue", "valueWithCAColorMatrix:", "@96@0:8{CAColorMatrix=ffffffffffffffffffff}16", YES)
+        || !ggCheckMethod("pocket", "CABackdropLayer", "groupName", "@16@0:8", NO)
+        || !ggCheckMethod("pocket", "CABackdropLayer", "scale", "d16@0:8", NO)
+        || !ggCheckMethod("pocket", "CABackdropLayer", "setScale:", "v24@0:8d16", NO)) return;
     gPockets = [NSHashTable weakObjectsHashTable];
     BOOL a = ggSwizzle(NSClassFromString(@"NSScrollPocket"), @selector(layout), (IMP)hPocketLayout, &oPocketLayout);
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -358,4 +368,5 @@ void gg_pocket_install(void) {
         for (NSView *p in gPockets.allObjects) if (p.superview == clip.superview) p.needsLayout = YES;
     }];
     ggLog(@"pocket: NSScrollPocket %@", a ? @"hooked" : @"not hooked");
+    gg_feature_log("pocket", a, "pocket swizzle failed");
 }

@@ -3,6 +3,25 @@
 import AppKit
 import SwiftUI
 
+func colorMatrixLayoutFailure(size: UInt, stride: UInt, flags: UInt32) -> String? {
+    // island.tsv I19._ColorMatrix.layout (25G72 row 63): 80/80, alignment4, flags0x20003.
+    size == 80 && stride == 80 && flags == 0x20003 ? nil : "wrong _ColorMatrix value witness layout"
+}
+
+func colorMatrixFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+    let handle = dlopen("/System/Library/Frameworks/SwiftUI.framework/SwiftUI", RTLD_LAZY)
+    // island.tsv I19 SwiftUICore named SPI rows 57-59; metadata/VWT association in I19._ColorMatrix.layout.
+    if let failure = ggSymbolsFailure(handle, ["$s7SwiftUI4ViewPAAE12_colorMatrixyQrAA06_ColorE0VF",
+        "$s7SwiftUI4ViewPAAE12_colorMatrixyQrAA06_ColorE0VFQOMQ", "$s7SwiftUI12_ColorMatrixVACycfC"], symbols: symbols) { return failure }
+    guard let metadata = symbols(handle, "$s7SwiftUI12_ColorMatrixVN") else { return "missing _ColorMatrix metadata" }
+    let witness = metadata.advanced(by: -MemoryLayout<UnsafeRawPointer>.size).load(as: UnsafeRawPointer.self)
+    return colorMatrixLayoutFailure(size: witness.load(fromByteOffset: 64, as: UInt.self),
+                                    stride: witness.load(fromByteOffset: 72, as: UInt.self),
+                                    flags: witness.load(fromByteOffset: 80, as: UInt32.self))
+}
+
+private let colorMatrixAvailable = colorMatrixFailure() == nil
+
 enum NowPlayingMetrics {
     // Compact leading: NowPlayingLeadingActivitySurface.body 0x2a166ac4c (values for a non-zero obstruction).
     static let compactArtwork: CGFloat = 20, compactArtworkPadding: CGFloat = 4, compactArtworkRadius: CGFloat = 5
@@ -454,13 +473,22 @@ struct NowPlayingArtwork: View {
 
     var body: some View {
         // ArtworkLegibilityModifier: a backdrop of the face (over the black island) through the color matrix.
-        face.overlay { face.background(.black).compositingGroup()._colorMatrix(M.legibilityMatrix).clipShape(shape) }
+        legibleFace
             .modifier(FlipRotation(angle: angle, target: angle, lastFace: flip.shownFace, onMidFlip: reveal))
             .shadow(color: .black.opacity(M.artworkShadow.opacity), radius: M.artworkShadow.radius, x: 0, y: M.artworkShadow.y)
             .onChange(of: model.image, initial: true) { _, img in react(img) }
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+
+    private var legibleFace: AnyView {
+        if colorMatrixAvailable { return colorMatrixFace() }
+        return AnyView(face)
+    }
+
+    @inline(never) private func colorMatrixFace() -> AnyView {
+        AnyView(face.overlay { face.background(.black).compositingGroup()._colorMatrix(M.legibilityMatrix).clipShape(shape) })
+    }
 
     @ViewBuilder private var face: some View {
         // Before the first reaction (an off-screen render) the model's image is drawn directly.

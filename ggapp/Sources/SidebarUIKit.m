@@ -22,6 +22,8 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "Checks.h"
+BOOL ggSettingDefault(NSString *key, BOOL def);
 
 void ggLog(NSString *fmt, ...);
 
@@ -82,10 +84,22 @@ static BOOL ggReplace(NSString *cls, SEL sel, IMP imp, IMP *orig) {
 
 void gg_sidebar_uikit_install(void) {
     if (!NSClassFromString(@"_UISidebarPlatformMetrics")) return;   // not a Catalyst process
+    if (!ggSettingDefault(@"GGApp.sidebarCatalyst", YES)) { gg_feature_log("sidebarCatalyst", NO, "disabled in settings"); return; }
+    // app.tsv A50-A55, rows 22/24/26/218/220/222/224/226/340.
+    if (!ggCheckMethod("sidebarCatalyst", "_UIFloatingTabBarPlatformMetrics_GlassMac", "init", "@16@0:8", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UIFloatingTabBarPlatformMetrics", "setSupportsFloatingSidebar:", "v20@0:8c16", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISidebarPlatformMetrics_Floating_Mac", "init", "@16@0:8", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISidebarPlatformMetrics", "setFallbackCornerRadius:", "v24@0:8d16", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISidebarPlatformMetrics", "setPlatterInsets:", "v48@0:8{NSDirectionalEdgeInsets=dddd}16", NO)
+        || !ggCheckMethod("sidebarCatalyst", "NSWindow", "_isSidebarFloating", "c16@0:8", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISplitViewControllerAdaptiveImpl", "_layoutColumnViewForColumn:layout:", "v32@0:8@16@24", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISplitViewControllerAdaptiveImpl", "primaryBackgroundStyle", "q16@0:8", NO)
+        || !ggCheckMethod("sidebarCatalyst", "_UISplitViewControllerAdaptivePanelLayout", "backgroundStyleForSplitViewControllerColumn:", "q24@0:8q16", NO)) return;
     BOOL tab = ggReplace(@"_UIFloatingTabBarPlatformMetrics_GlassMac", @selector(init), (IMP)hGlassMacInit, &gGlassMacInit);
     BOOL metrics = ggReplace(@"_UISidebarPlatformMetrics_Floating_Mac", @selector(init), (IMP)hFloatingMacInit, &gFloatingMacInit);
     BOOL top = ggReplace(@"NSWindow", sel_registerName("_isSidebarFloating"), (IMP)retNO, NULL);
     BOOL split = ggReplace(@"_UISplitViewControllerAdaptiveImpl", sel_registerName("_layoutColumnViewForColumn:layout:"), (IMP)hLayoutColumn, &gLayoutColumn)
               && ggReplace(@"_UISplitViewControllerAdaptivePanelLayout", sel_registerName("backgroundStyleForSplitViewControllerColumn:"), (IMP)hPanelBgStyle, &gPanelBgStyle);
     ggLog(@"Catalyst sidebar 27: non-floating tab sidebar %d, metrics %d, top inset without +8 %d, split view column background %d", tab, metrics, top, split);
+    gg_feature_log("sidebarCatalyst", tab && metrics && top && split, "Catalyst swizzle failed");
 }

@@ -4,10 +4,14 @@
 # Run: ggglass/tests/run-tests.sh   (exits 1 if any case fails)
 set -u
 here=${0:A:h}; top=${here:h}
+# All child activation/failure cases must leave the real app handshake namespace untouched.
+export GG_ABI_NAME=com.goldengate.glass.tests.$$
 build=$top/build; mkdir -p $build
 # SkyLight is linked into the host as in WindowServer (to test the coordinated notification type limit patch).
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework Metal -F/System/Library/PrivateFrameworks -framework SkyLight \
     -o $build/host $here/host.m || exit 1
+clang -arch x86_64 -dynamiclib -fobjc-arc -framework Foundation -framework Metal -o $build/fault.dylib $here/fault.m || exit 1
+clang -arch x86_64 -fobjc-arc -framework Foundation -o $build/handshake $here/handshake.m || exit 1
 [ -f $build/GGGlass.dylib ] || { echo "FAIL: missing $build/GGGlass.dylib (run ggglass/build.sh)"; exit 1; }
 src=${top:h}/glass-harness/shaders/glass26_replica.metal
 fail=0
@@ -64,7 +68,7 @@ grep -q "after glass:" $root/ggglass.log 2>/dev/null && { print "FAIL traceDraws
 fresh; touch $root/disable; run >/dev/null 2>&1
 grep -q "skip 26.6 highlight draw" $root/ggglass.log 2>/dev/null && { print "FAIL kill-switch: still skips generic uber draws"; fail=1; } || print "OK  kill-switch: skips no draws"
 fresh; touch $root/disable; check "kill-switch: Apple function" "sdf=glass_background_sdf_lpf" run
-fresh; check "build other than 25G72: Apple function" "sdf=glass_background_sdf_lpf" run GG_FAKE_BUILD=25A100
+fresh; check "build string does not override feature contracts" "sdf=gg27_glass_background_sdf_lpf" run GG_FAKE_BUILD=25A100
 fresh; check "missing shader source: Apple function" "sdf=glass_background_sdf_lpf" env GG_ROOT=$root GG_STATE=$root GG_SOURCE=/nonexistent.metal DYLD_INSERT_LIBRARIES=$build/GGGlass.dylib $build/host
 fresh; defaults write $root/settings enabled -bool false; check "settings enabled=false: Apple function" "sdf=glass_background_sdf_lpf" run
 fresh; print 'not metal' > $root/bad.metal
@@ -283,6 +287,9 @@ sleep 2; st=$(notifyutil -g $abi2 2>/dev/null | awk '{print $2}'); wait
 [ "$st" != "2" ] && print "OK  app ABI: kill-switch does not set state" || { print "FAIL app ABI: kill-switch still sets state 2"; fail=1; }
 
 [ "$(realstate)" = "$real_before" ] && print "OK  did not touch $real" || { print "FAIL tests wrote to $real"; fail=1; }
+
+zsh "$here/features.sh" || fail=1
+fresh; "$build/handshake" "$build" "$src" "$root" || fail=1
 
 rm -rf /tmp/gg-test.*
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"

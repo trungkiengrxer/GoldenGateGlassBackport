@@ -2,7 +2,7 @@
 
 A `.pkg` that installs GGGlass (macOS 27 shaders in WindowServer) and ggapp (in-app effects), keeps them active across restarts and logins without modifying the system volume, and adds the management app `Golden Gate Glass.app`.
 
-Only for macOS 26.6 (25G72), Intel, SIP Filesystem Protections off, AMFI off (`amfi_get_out_of_my_way=0x1`). The package checks this itself and refuses other machines.
+For macOS 26.5 to 26.x (before 27), Intel, SIP Filesystem Protections off, AMFI off (`amfi_get_out_of_my_way=0x1`). The package and management app check these requirements without a build allowlist. Components independently verify the contracts each feature needs and log why a feature is off. The ten builds from 26.5 (25F71) through 26.7.3 (25G342) were checked statically; only 26.6 (25G72) has a local runtime test machine. Other builds are verified statically only.
 
 ## Build
 
@@ -13,7 +13,7 @@ Produces `installer/build/GoldenGateGlass.pkg` (and `installer/build/Golden Gate
 
 `ggapp/Resources/` (Settings preview assets extracted from macOS 27) is not in the repository. Without it the package still builds and installs; only the System Settings slider preview lacks its images and strings. `GG_APP_RESOURCES=<folder>` points the build at another copy.
 
-Tests: `installer/tests/run.sh` (pure functions of ggd and the app, `ggd daemon --once` with fake commands, `check.sh`, `postinstall`, `uninstall.sh`; does not touch the real system).
+Tests: `installer/tests/run.sh` (pure functions of ggd and the app, feature log parsing and merging, `ggd daemon --once` with fake commands, `check.sh`, `postinstall`, `uninstall.sh`; does not touch the real system). Eligibility checks read every retained 26.x SystemVersion plist in `apple-bin/`, with a matching-host fallback for the reference build. Missing `apple-bin/` prints SKIP; `GG_APPLE_BIN=<path>` selects an isolated test asset root.
 
 ## What is installed where
 
@@ -26,7 +26,9 @@ Tests: `installer/tests/run.sh` (pure functions of ggd and the app, `ggd daemon 
 | `/Library/LaunchAgents/com.goldengateglass.agent.plist` | `ggd agent`: safety net, relaunches processes that have not loaded the loader |
 | `/Applications/Golden Gate Glass.app` | management app |
 
-Logs: `/Library/Logs/GoldenGate/ggd.log` (daemon), `~/Library/Logs/GoldenGate/agent.log` (agent), `/Library/Logs/WindowServer/GoldenGate/ggglass.log` (GGGlass), `~/Library/Logs/GoldenGate/ggapp.log` (ggapp).
+Logs: `/Library/Logs/GoldenGate/ggd.log` (daemon), `~/Library/Logs/GoldenGate/agent.log` (agent), `/Library/Logs/WindowServer/GoldenGate/ggglass.log` (GGGlass), `~/Library/Logs/GoldenGate/ggapp.log` (ggapp and standalone GGLegibility/system UI), `~/Library/Logs/GoldenGate/ggisland.log` (GGIsland). Sandboxed apps use `~/Library/Containers/<bundle>/Data/Library/Logs/GoldenGate/ggapp.log`. `GG_HOME` overrides the user home for tests.
+
+Feature rows use `<date> [<pid>] feature <name>=on|off (<reason>)`, with `checks passed` for on and a concrete reason for off. The app's Features section reads a bounded tail from each log. GGGlass uses the current WindowServer PID; GGIsland uses its latest reporting PID; ggapp merges the latest report per feature across home/container logs so host-specific features remain visible. Rows are labeled last reported, not proof a host is running. Features omitted outside their host, global early exits, or lazy shader checks may have no report yet. Equal timestamps use deterministic source/line order; old rows outside the bounded tail are unavailable.
 
 ## Uninstall
 

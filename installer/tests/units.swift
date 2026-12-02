@@ -10,7 +10,10 @@ enum ModelTests {
         }
 
         check(machineProblem(checkExitCode: 0) == nil, "supported machine")
+        check(machineProblem(checkExitCode: 1) == "This Mac is not running macOS 26.5 to 26.x (before 27).", "unsupported version explains the supported range")
+        check(machineProblem(checkExitCode: 2) == "Golden Gate Glass requires an Intel Mac.", "architecture requirement message")
         check(machineProblem(checkExitCode: 3) == "System Integrity Protection (filesystem) must be disabled.", "SIP requirement message")
+        check(machineProblem(checkExitCode: 4) == "AMFI must be disabled (amfi_get_out_of_my_way=1 in boot-args).", "AMFI requirement message")
         check(machineProblem(checkExitCode: 99) == "Could not check this Mac.", "unknown check code")
 
         let log = "2026-11-20 00:46:19 +0000 [443] enabled (tint 0.5)"
@@ -23,6 +26,77 @@ enum ModelTests {
         check(effects.count == 14 && Set(effects.map(\.key)).count == 14, "all 14 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(!effects.contains { ["sidebarCatalyst", "settingsMoof"].contains($0.key) }, "experimental keys not exposed in the app")
+
+        func featureLine(_ time: String = "08:00:00", pid: Int32 = 10, name: String = "flex",
+                         state: String = "on (checks passed)") -> String {
+            "2026-12-02 \(time) +0000 [\(pid)] feature \(name)=\(state)"
+        }
+        let reportedAt = ISO8601DateFormatter().date(from: "2026-12-02T08:00:00Z")!
+        let active = parseFeatureStatuses(log: featureLine())
+        check(active == [FeatureStatus(name: "flex", active: true, reason: "checks passed", pid: 10, reportedAt: reportedAt)],
+              "feature parser retains on reason, PID and timestamp")
+        for reason in ["SkyLight UUID unknown", "disabled in settings", "expected (Q24@0:8@16), slot [0] missing", "size=8 (expected 16)"] {
+            let result = parseFeatureStatuses(log: featureLine(state: "off (\(reason))"))
+            check(result.count == 1 && result.first?.active == false && result.first?.reason == reason,
+                  "feature parser preserves off reason: \(reason)")
+        }
+        for state in ["on", "off", "on ()", "off ()", "on ( )", "off ( )", "on (enabled)", "maybe (checks passed)",
+                      "off (missing", "off (missing) trailing"] {
+            check(parseFeatureStatuses(log: featureLine(state: state)).isEmpty, "rejects malformed feature state \(state)")
+        }
+        for prefix in ["", "not a date", "2026-02-30 08:00:00 +0000", "2026-12-02 25:00:00 +0000",
+                       "2026-12-02 08:00:00 +0000 com.apple.Finder", "2026-12-02 08:00:00 +0000 Finder",
+                       "2026-12-02 08:00:00 +0000 "] {
+            check(parseFeatureStatuses(log: "\(prefix) [10] feature flex=on (checks passed)").isEmpty,
+                  "rejects invalid date or legacy feature prefix: \(prefix)")
+        }
+        for pidText in ["abc", "0", "-1", "+10", "١٠", "2147483648", "", "1 0"] {
+            check(parseFeatureStatuses(log: "2026-12-02 08:00:00 +0000 [\(pidText)] feature flex=on (checks passed)").isEmpty,
+                  "rejects invalid feature PID \(pidText)")
+        }
+        for input in ["", " ", "00 +0000 [10] feature flex=on (checks passed)",
+                      "2026-12-02 08:00:00 +0000 10 feature flex=on (checks passed)",
+                      featureLine(name: ""), featureLine(name: "two names"),
+                      "2026-12-02 08:00:00 +0000 [10] feature flex on (checks passed)", log] {
+            check(parseFeatureStatuses(log: input).isEmpty, "ignores malformed, partial or diagnostic line: \(input)")
+        }
+        check(parseFeatureStatuses(log: featureLine(name: "futureFeature")).first?.name == "futureFeature",
+              "unknown valid feature names remain visible")
+
+        let home = [featureLine("08:00:01", pid: 100, name: "systemUI"),
+                    featureLine("08:00:07", pid: 101),
+                    featureLine("08:00:00", pid: 100, state: "off (old report)")].joined(separator: "\n")
+        let appearance = featureLine("08:00:02", pid: 200, name: "settingsSlider")
+        let voice = featureLine("08:00:03", pid: 300, name: "voiceMemosWaveform", state: "off (disabled in settings)")
+        let catalyst = featureLine("08:00:04", pid: 400, name: "sidebarCatalyst")
+        let appStore = featureLine("08:00:05", pid: 500, name: "searchField")
+        let reports = [home, appearance, voice, catalyst, appStore, ""].flatMap { parseFeatureStatuses(log: $0) }
+        let merged = latestFeatureStatuses(reports)
+        check(merged.map(\.name) == ["flex", "searchField", "settingsSlider", "sidebarCatalyst", "systemUI", "voiceMemosWaveform"],
+              "APP merges home and container host features across interleaved PIDs")
+        check(merged.first?.active == true && merged.first?.pid == 101,
+              "APP uses report time rather than source order or latest PID for every feature")
+        check(merged.last?.active == false && merged.last?.reason == "disabled in settings",
+              "APP retains evaluated disabled feature and reason")
+        check(latestFeatureStatuses(reports, pid: 100).map(\.name) == ["flex", "systemUI"],
+              "GGGlass selection keeps only the current PID even if another reports later")
+        check(latestFeatureStatuses(reports, pid: 100).first?.reason == "old report",
+              "GGGlass never borrows another PID's newer feature status")
+        check(latestFeatureStatuses(reports, pid: 0).isEmpty && latestFeatureStatuses(reports, pid: -1).isEmpty,
+              "no current WindowServer PID means no feature status")
+        check(latestFeatureStatuses(reports, pid: 999).isEmpty, "unreported current PID remains unknown")
+        let malformedLater = parseFeatureStatuses(log: featureLine("08:00:09", pid: 101, state: "off"))
+        check(latestFeatureStatuses(reports + malformedLater) == merged, "malformed later report cannot overwrite valid state")
+        let equalTime = parseFeatureStatuses(log: [featureLine(), featureLine(pid: 11, state: "off (wrong bytes)")].joined(separator: "\n"))
+        check(latestFeatureStatuses(equalTime).first?.reason == "wrong bytes", "equal timestamp uses later source or line order")
+        check(latestReportingPID(equalTime) == 11, "latest reporting PID uses later input for equal timestamp")
+        let islandReports = parseFeatureStatuses(log: [featureLine("08:00:01", pid: 40, name: "oldOnly"),
+                                                       featureLine("08:00:03", pid: 41, name: "focus"),
+                                                       featureLine("08:00:02", pid: 40, name: "volume")].joined(separator: "\n"))
+        check(latestReportingPID(islandReports) == 41, "ISLAND selects latest reporting PID by date despite interleaving")
+        check(latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports)).map(\.name) == ["focus"],
+              "ISLAND excludes features reported only by older PID")
+        check(latestFeatureStatuses([]).isEmpty && latestReportingPID([]) == nil, "missing feature reports stay unknown")
 
         // ggd (installer/ggd/Logic.swift)
         check(envTarget(consoleUser: "alice", uid: 501) == 501, "variable set for user 501")

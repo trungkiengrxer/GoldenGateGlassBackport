@@ -6,6 +6,12 @@ import SwiftUI
 
 @_silgen_name("gg_log_c") func ggLogC(_ s: UnsafePointer<CChar>)
 func ggLog(_ s: String) { s.withCString { ggLogC($0) } }
+@_silgen_name("gg_feature_log") func ggFeatureLog(_ name: UnsafePointer<CChar>, _ on: Bool, _ reason: UnsafePointer<CChar>)
+@_silgen_name("ggCheckMethod") func ggCheckMethod(_ feature: UnsafePointer<CChar>, _ cls: UnsafePointer<CChar>, _ selector: UnsafePointer<CChar>, _ encoding: UnsafePointer<CChar>, _ classMethod: Bool) -> Bool
+@_silgen_name("ggCheckSPI") func ggCheckSPI(_ feature: UnsafePointer<CChar>, _ type: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ggCheckVWT") func ggCheckVWT(_ feature: UnsafePointer<CChar>, _ accessor: UnsafePointer<CChar>, _ size: Int, _ stride: Int) -> Bool
+@_silgen_name("ggCheckProtocol") func ggCheckProtocol(_ feature: UnsafePointer<CChar>, _ symbol: UnsafePointer<CChar>, _ signatures: UInt32, _ requirements: UInt32, _ flags: UnsafePointer<UInt32>) -> Bool
+@_silgen_name("ggCheckRequirement") func ggCheckRequirement(_ feature: UnsafePointer<CChar>, _ proto: UnsafePointer<CChar>, _ requirement: UnsafePointer<CChar>, _ index: UInt32) -> Bool
 
 // GGFlexParams, ggVibrant, GGFlexGlow (the two glow layers): Glow.swift.
 
@@ -205,16 +211,71 @@ let ggTrace = ProcessInfo.processInfo.environment["GG_TRACE"] != nil
 @_silgen_name("gg_setting_c") func ggSettingC(_ key: UnsafePointer<CChar>) -> Bool
 
 private var flexInstalled = false
+private func flexChecks() -> Bool {
+    // app.tsv A05-A07/A12/A22-A23, rows 109/111/173/364: exported names, layouts and requirement order.
+    for type in ["PlatformGlassInteraction", "PlatformSystemDefinition", "CoreInteraction", "_GlassVMa", "_GlassV16debugDescription"] {
+        if !type.withCString({ ggCheckSPI("flex", $0) }) { return false }
+    }
+    let layouts: [(String, Int, Int)] = [
+        ("$s7SwiftUI29PlatformGlassInteractionStateVMa", 33, 40),
+        ("$s7SwiftUI24PlatformSystemDefinitionVMa", 1, 1),
+        ("$s7SwiftUI29PlatformGlassInteractionProxyVMa", 24, 24),
+        ("$s7SwiftUI31PlatformGlassInteractionContextVMa", 200, 200),
+        ("$s7SwiftUI45CoreInteractionRepresentableInteractionsProxyVMa", 8, 8),
+        ("$s7SwiftUI46CoreInteractionRepresentableFeatureBufferProxyVMa", 16, 16),
+        ("$s7SwiftUI46CoreInteractionViewParentGestureContainerProxyVMa", 32, 32),
+        ("$s7SwiftUI6_GlassVMa", 41, 48)]
+    for (name, size, stride) in layouts {
+        if !name.withCString({ ggCheckVWT("flex", $0, size, stride) }) { return false }
+    }
+    let view: [UInt32] = [8, 7, 2, 0x13, 0x14, 0x16, 0x11, 0x11, 0x11]
+    let rep: [UInt32] = [8, 7, 1, 0x11, 0x11]
+    guard ggCheckProtocol("flex", "$s7SwiftUI19CoreInteractionViewMp", 2, 9, view),
+          ggCheckProtocol("flex", "$s7SwiftUI28CoreInteractionRepresentableMp", 2, 5, rep),
+          ggCheckRequirement("flex", "$s7SwiftUI19CoreInteractionViewMp", "$s7Content7SwiftUI19CoreInteractionViewPTl", 1),
+          ggCheckRequirement("flex", "$s7SwiftUI28CoreInteractionRepresentableMp", "$s15InteractionView7SwiftUI04CoreA13RepresentablePTl", 1),
+          let descriptor = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI34PlatformGlassInteractionDefinitionCMn"),
+          descriptor.load(as: UInt32.self) & 0x80000000 != 0,
+          descriptor.load(fromByteOffset: 44, as: UInt32.self) == 10,
+          descriptor.load(fromByteOffset: 48, as: UInt32.self) == 4 else {
+        ggFeatureLog("flex", false, "interaction protocol/vtable mismatch"); return false
+    }
+    // app.tsv A06/A07 full records: named anchors identify same-flag requirements, not just their kinds.
+    let viewRequirements = [
+        "$s7SwiftUI19CoreInteractionViewP7ContentAC_AA0cD13RepresentableTn", "$s7Content7SwiftUI19CoreInteractionViewPTl",
+        "$s7SwiftUI19CoreInteractionViewP16coreInteractionsxAA0cd13RepresentableG5ProxyV_tcfCTq",
+        "$s7SwiftUI19CoreInteractionViewP16coreInteractionsAA0cd13RepresentableG5ProxyVvgTq",
+        "$s7SwiftUI19CoreInteractionViewP16coreInteractionsAA0cd13RepresentableG5ProxyVvsTq",
+        "$s7SwiftUI19CoreInteractionViewP16coreInteractionsAA0cd13RepresentableG5ProxyVvMTq",
+        "$s7SwiftUI19CoreInteractionViewP07coreAddD0yyyXlFTq", "$s7SwiftUI19CoreInteractionViewP010coreRemoveD0yyyXlFTq",
+        "$s7SwiftUI19CoreInteractionViewP34coreSetParentGestureContainerProxyyyAA0cdehijK0VFTq"]
+    let representableRequirements = [
+        "$s7SwiftUI28CoreInteractionRepresentableP0D4ViewAC_AA0cdF0Tn", "$s15InteractionView7SwiftUI04CoreA13RepresentablePTl",
+        "$s7SwiftUI28CoreInteractionRepresentableP13appendFeature2toyAA0cdeG11BufferProxyVz_tFZTq",
+        "$s7SwiftUI28CoreInteractionRepresentableP18appendInteractions2toyAA0cdeG5ProxyVz_tFTq",
+        "$s7SwiftUI28CoreInteractionRepresentableP06updateD0_3tagyyXl_SitFTq"]
+    for (i, name) in viewRequirements.enumerated() {
+        if !name.withCString({ ggCheckRequirement("flex", "$s7SwiftUI19CoreInteractionViewMp", $0, UInt32(i)) }) { return false }
+    }
+    for (i, name) in representableRequirements.enumerated() {
+        if !name.withCString({ ggCheckRequirement("flex", "$s7SwiftUI28CoreInteractionRepresentableMp", $0, UInt32(i)) }) { return false }
+    }
+    return true
+}
 @_cdecl("gg_flex_install") public func ggFlexInstall() {
     guard !flexInstalled else { return }
     flexInstalled = true
+    guard flexChecks() else { ggFeatureLog("flexGlassButton", false, "flex checks failed"); return }
     PlatformGlassInteractionDefinition.setDefinition(GGFlexDefinition.self, system: .appKit)
     let cur = PlatformGlassInteractionDefinition.appKit
     ggLog("flex: definition .appKit = \(cur.map { String(describing: $0) } ?? "nil")")
-    guard ggSettingC("GGApp.flexGlassButton") else { return }
+    ggFeatureLog("flex", true, "checks passed")
+    guard ggSettingC("GGApp.flexGlassButton") else { ggFeatureLog("flexGlassButton", false, "disabled in settings"); return }
+    guard ggCheckSPI("flexGlassButton", "_GlassV7regular"), ggCheckSPI("flexGlassButton", "_GlassV11interactive") else { return }
     let target = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI6_GlassV7regularACvgZ")
     let repl = dlsym(UnsafeMutableRawPointer(bitPattern: -3), "gg_glass_regular")
     let n = ggPatchGOT("/DesignLibrary", target, repl)
     ggLog("flex: patched \(n) DesignLibrary GOT slots for _Glass.regular")
+    ggFeatureLog("flexGlassButton", target != nil && repl != nil && n >= 0, "missing symbol or shared GOT slot")
     if ggTrace { print("TRACE patched GOT \(n)") }
 }

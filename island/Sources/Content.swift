@@ -190,10 +190,15 @@ func systemColor(_ name: String) -> Color {
 
 /// SF Symbol by name, public or private (27.3 Focus uses Image(_internalSystemName:); e.g. "rocket.fill" for Gaming is
 /// private on 26.6 and loads through +[NSImage imageWithPrivateSystemSymbolName:]).
+func privateSymbolFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+    // island.tsv I19 +[NSImage imageWithPrivateSystemSymbolName:] row 53 and resolved AppKit metadata.
+    ggMethodFailure(classes("NSImage"), "imageWithPrivateSystemSymbolName:", "@24@0:8@16", classMethod: true)
+}
+
 func symbolImage(_ name: String, pointSize: CGFloat) -> Image {
     let sel = NSSelectorFromString("imageWithPrivateSystemSymbolName:")
     let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
-        ?? (NSImage.responds(to: sel) ? NSImage.perform(sel, with: name)?.takeUnretainedValue() as? NSImage : nil)
+        ?? (privateSymbolFailure() == nil ? NSImage.perform(sel, with: name)?.takeUnretainedValue() as? NSImage : nil)
     guard let img, let sized = img.withSymbolConfiguration(.init(pointSize: pointSize, weight: .regular)) else {
         return Image(systemName: "questionmark")
     }

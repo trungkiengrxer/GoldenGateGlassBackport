@@ -2,8 +2,9 @@
 set -u
 export LC_ALL=C
 
-build=${GG_OSVERSION:-$(/usr/sbin/sysctl -n kern.osversion)}
-[[ $build == 25G72 ]] || exit 1
+version=${GG_PRODUCT_VERSION-$(/usr/bin/plutil -extract ProductVersion raw -o - "${GG_SYSTEM_VERSION_PLIST:-/System/Library/CoreServices/SystemVersion.plist}" 2>/dev/null)}
+versionPattern='^26\.([5-9]|[1-9][0-9]+)(\.(0|[1-9][0-9]*))?$'
+[[ $version =~ $versionPattern ]] || exit 1
 arch=${GG_ARCH:-$(/usr/bin/uname -m)}
 [[ $arch == x86_64 ]] || exit 2
 

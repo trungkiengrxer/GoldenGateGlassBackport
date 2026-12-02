@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 void ggLog(NSString *fmt, ...);
@@ -27,6 +28,13 @@ void gg_corners_install(void) {
     static BOOL done;
     if (done) return;
     done = YES;
+    // app.tsv A93/A94 (rows 64/320/435): checked before any swizzle.
+    if (!ggCheckMethod("windowCorners", "NSThemeFrame", "_getCachedWindowCornerRadius", "d16@0:8", NO)
+        || !ggCheckMethod("windowCorners", "NSThemeFrame", "_hasSolariumAppearance", "c16@0:8", NO)
+        || !ggCheckMethod("windowCorners", "NSThemeFrame", "_convolutionOverride", "d16@0:8", NO)
+        || !ggCheckMethod("windowCorners", "NSThemeFrame", "_effectiveStyleMask", "Q16@0:8", NO)
+        || !ggCheckMethod("windowCorners", "NSWindow", "_isAlertWindow", "c16@0:8", NO)) return;
     BOOL ok = ggSwizzle(NSClassFromString(@"NSThemeFrame"), sel_registerName("_getCachedWindowCornerRadius"), (IMP)hCornerRadius, &oCornerRadius);
     ggLog(@"window corners 27: %d", ok);
+    gg_feature_log("windowCorners", ok, "corner swizzle failed");
 }

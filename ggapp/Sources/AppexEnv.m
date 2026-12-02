@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 void ggLog(NSString *fmt, ...);
@@ -59,6 +60,14 @@ void gg_appex_env_install(void) {
     gLoader = [[@(me.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"GGAppLoader.dylib"];
     if (![[NSFileManager defaultManager] fileExistsAtPath:gLoader]) { ggLog(@"appex: missing %@, not injecting", gLoader); return; }
     dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW);
+    dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_NOW);
+    // app.tsv A71-A76, rows 189/191/193/195/197/199.
+    if (!ggCheckMethod("appex", "_EXLaunchConfiguration", "additionalEnvironmentVariables", "@16@0:8", NO)
+        || !ggCheckMethod("appex", "_EXHostConfiguration", "additionalEnvironmentVariables", "@16@0:8", NO)
+        || !ggCheckMethod("appex", "_EXLaunchConfiguration", "encodeWithCoder:", "v24@0:8@16", NO)
+        || !ggCheckMethod("appex", "_EXLaunchConfiguration", "setAdditionalEnvironmentVariables:", "v24@0:8@16", NO)
+        || !ggCheckMethod("appex", "RBSLaunchContext", "setEnvironment:", "v24@0:8@16", NO)
+        || !ggCheckMethod("appex", "RBSLaunchContext", "_setAdditionalEnvironment:", "v24@0:8@16", NO)) return;
     Class lc = NSClassFromString(@"_EXLaunchConfiguration"), hc = NSClassFromString(@"_EXHostConfiguration");
     Class rc = NSClassFromString(@"RBSLaunchContext");
     BOOL a = ggSwizzle(lc, @selector(additionalEnvironmentVariables), (IMP)hLaunchGet, &oLaunchGet);
@@ -67,4 +76,5 @@ void gg_appex_env_install(void) {
     BOOL d = ggSwizzle(rc, @selector(setEnvironment:), (IMP)hSetCtx, &oSetCtx);
     BOOL e = ggSwizzle(rc, NSSelectorFromString(@"_setAdditionalEnvironment:"), (IMP)hSetCtxAdd, &oSetCtxAdd);
     ggLog(@"appex: injecting %@ (launch get %d, host get %d, encode %d, rbs env %d/%d)", gLoader, a, b, c, d, e);
+    gg_feature_log("appex", a && b && c && d && e, "extension environment swizzle failed");
 }

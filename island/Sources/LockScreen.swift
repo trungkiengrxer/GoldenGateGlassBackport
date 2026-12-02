@@ -52,7 +52,12 @@ enum LockScreenSessionParser {
     }
 
     static func current() -> (isLocked: Bool, onConsole: Bool) {
-        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        // island.tsv I18 CGSessionCopyCurrentDictionary->SLSessionCopyCurrentDictionary rows 285-286.
+        typealias Copy = @convention(c) () -> Unmanaged<CFDictionary>?
+        guard let pointer = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSessionCopyCurrentDictionary") else {
+            return parse(nil)
+        }
+        let dict = unsafeBitCast(pointer, to: Copy.self)()?.takeRetainedValue() as? [String: Any]
         return parse(dict)
     }
 }
@@ -137,6 +142,15 @@ enum LockScreenPolicy {
 /// (`kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock`) while locked, and removes it on unlock so the panel
 /// stays at normal `.statusBar` level (below menus) during normal desktop use.
 final class LockScreenSpace {
+    static func compatibilityFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+        let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        // island.tsv I17 named SkyLight exports rows 2-8 and uint32 lock-space level row 9.
+        if let failure = ggSymbolsFailure(handle, ["SLSMainConnectionID", "SLSSpaceCreate", "SLSSpaceDestroy",
+            "SLSSpaceSetAbsoluteLevel", "SLSShowSpaces", "SLSSpaceAddWindowsAndRemoveFromSpaces", "SLSRemoveWindowsFromSpaces"], symbols: symbols) { return failure }
+        guard let level = symbols(handle, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock"),
+              level.load(as: UInt32.self) == 400 else { return "wrong lock-screen space level" }
+        return ggSymbolsFailure(UnsafeMutableRawPointer(bitPattern: -2), ["CGSessionCopyCurrentDictionary"], symbols: symbols)
+    }
     /// kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock (verified 400 in 26.6 & 27.3 SkyLight) [V].
     static let lockScreenSpaceLevel: Int32 = 400
 
@@ -166,7 +180,8 @@ final class LockScreenSpace {
     var delegatedWindowCount: Int { delegatedWindows.count }
 
     init() {
-        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
+        guard Self.compatibilityFailure() == nil,
+              let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
             api = nil
             return
         }

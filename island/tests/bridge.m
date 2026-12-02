@@ -1,7 +1,7 @@
 // Tests for GGIsland.dylib (Bridge/OSDBridge.m) without ControlCenter: a fake class with the name and selectors of
-// ControlCenter 26.6 SystemBannerService (ipsw class-dump --arch x86_64). fadeClassicImageOnDisplay: is left out on
-// purpose (missing selector must be skipped). Built with -DNOCLASS it has no fake class at all.
-#import <Foundation/Foundation.h>
+// ControlCenter SystemBannerService. All selectors must match before any hook is installed.
+// Built with -DNOCLASS it has no fake class at all.
+#import <AppKit/AppKit.h>
 
 typedef void (*GGIslandOSDSink)(NSString *event, NSArray *args);
 extern GGIslandOSDSink gg_island_osd_sink;
@@ -26,6 +26,7 @@ static void rec(NSArray *a) { [originals addObject:a]; }
 - (void)showImage:(long long)image onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f
    filledChiclets:(unsigned int)fc totalChiclets:(unsigned int)tc locked:(signed char)l;
 - (void)showImageAtPath:(id)path onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f withText:(id)t;
+- (void)fadeClassicImageOnDisplay:(unsigned int)d;
 - (void)showFullScreenImage:(long long)image onDisplayID:(unsigned int)d priority:(unsigned int)p msecToAnimate:(unsigned int)a;
 - (void)showDisplayBrightness:(unsigned int)b value:(double)v max:(double)m isEnabled:(signed char)e;
 - (void)showKeyboardBrightness:(double)b max:(double)m isEnabled:(signed char)e;
@@ -53,6 +54,7 @@ static void rec(NSArray *a) { [originals addObject:a]; }
 - (void)showImage:(long long)i onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f
    filledChiclets:(unsigned int)fc totalChiclets:(unsigned int)tc locked:(signed char)l { rec(@[@(i), @(d), @(p), @(f), @(fc), @(tc), @(l)]); }
 - (void)showImageAtPath:(id)path onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f withText:(id)t { rec(@[path, @(d), @(p), @(f), t]); }
+- (void)fadeClassicImageOnDisplay:(unsigned int)d { rec(@[@(d)]); }
 - (void)showFullScreenImage:(long long)i onDisplayID:(unsigned int)d priority:(unsigned int)p msecToAnimate:(unsigned int)a { rec(@[@(i), @(d), @(p), @(a)]); }
 - (void)showDisplayBrightness:(unsigned int)b value:(double)v max:(double)m isEnabled:(signed char)e { rec(@[@(b), @(v), @(m), @(e)]); }
 - (void)showKeyboardBrightness:(double)b max:(double)m isEnabled:(signed char)e { rec(@[@(b), @(m), @(e)]); }
@@ -76,12 +78,14 @@ static void rec(NSArray *a) { [originals addObject:a]; }
 
 // Fake window classes: the bridge must add overrides to SystemBannerWindow only, never patch the superclass.
 static int baseFronts, bannerFronts;
-@interface FakePanelBase : NSObject
+@interface FakePanelBase : NSPanel
 - (void)orderFrontRegardless;
 - (void)orderFront:(id)sender;
 - (void)makeKeyAndOrderFront:(id)sender;
 @end
 @implementation FakePanelBase
+// Do not initialize a real NSWindow in this hierarchy-only fixture. Keep it alive until process exit.
+- (instancetype)init { CFRetain((__bridge CFTypeRef)self); return self; }
 - (void)orderFrontRegardless { if ([self class] == [FakePanelBase class]) baseFronts++; else bannerFronts++; }
 - (void)orderFront:(id)sender { [self orderFrontRegardless]; }
 - (void)makeKeyAndOrderFront:(id)sender { [self orderFrontRegardless]; }
@@ -98,14 +102,14 @@ static BOOL forwardNothing(NSString *e, NSArray *a) { return NO; }
 @protocol FocusObserver
 - (void)activeActivityDidChangeForManager:(id)manager;
 @end
-@interface FakeActivity : NSObject
+@interface _FCActivity : NSObject
 @property NSString *activityIdentifier, *activityDisplayName, *activitySymbolImageName, *activityColorName;
 @end
-@implementation FakeActivity
+@implementation _FCActivity
 @end
 @interface FCActivityManager : NSObject
 @property(readonly) NSMutableArray *observers;
-@property(nullable) FakeActivity *activeActivity;
+@property(nullable) _FCActivity *activeActivity;
 + (instancetype)sharedActivityManager;
 - (void)addObserver:(id)o;
 @end
@@ -132,7 +136,7 @@ int main(void) {
         expect(gg_island_hook_count() == 0, @"noClassNoHooks");
 #else
         BOOL hooked = getenv("GG_ISLAND_DISABLE") == NULL;
-        expect(gg_island_hook_count() == (hooked ? 22 : 0), hooked ? @"hookCount22 (missingSelectorSkipped)" : @"killSwitch");
+        expect(gg_island_hook_count() == (hooked ? 23 : 0), hooked ? @"hookCount23 (allSelectorsVerified)" : @"killSwitch");
         id s = [_TtC16ControlCenterApp19SystemBannerService new];
         NSDictionary *info = @{@"name": @"AirPods"};
         check(@"showVolume:max:isEnabled:", @[@0.5, @1, @YES], hooked, ^{ [s showVolume:0.5 max:1 isEnabled:YES]; });
@@ -169,6 +173,7 @@ int main(void) {
               ^{ [s showImageAtPath:@"/tmp/x.pdf" onDisplayID:1 priority:2 msecUntilFade:1500 withText:@"Eject"]; });
         check(@"showFullScreenImage:onDisplayID:priority:msecToAnimate:", @[@9, @1, @2, @300], hooked,
               ^{ [s showFullScreenImage:9 onDisplayID:1 priority:2 msecToAnimate:300]; });
+        check(@"fadeClassicImageOnDisplay:", @[@1], hooked, ^{ [s fadeClassicImageOnDisplay:1]; });
 
         // Forwarding decision (M3): the island takes chiclet OSD calls; the original must then not run.
         if (hooked) {
@@ -196,7 +201,7 @@ int main(void) {
         FCActivityManager *fm = [FCActivityManager sharedActivityManager];
         expect(fm.observers.count == (hooked ? 1 : 0), hooked ? @"focusObserverRegistered" : @"killSwitchNoFocusObserver");
         if (hooked) {
-            FakeActivity *a = [FakeActivity new];
+            _FCActivity *a = [_FCActivity new];
             a.activityIdentifier = @"com.apple.focus.gaming"; a.activityDisplayName = @"Gaming";
             a.activitySymbolImageName = @"gamecontroller.fill"; a.activityColorName = @"systemGreenColor";
             [events removeAllObjects];

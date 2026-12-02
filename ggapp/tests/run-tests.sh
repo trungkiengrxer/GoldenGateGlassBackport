@@ -30,7 +30,7 @@ H=$t/Host.app/Contents/MacOS/host
 s=$(run $H); [ "$s" = active ] && ok "normal run -> active" || bad "normal" "$s"
 [ ! -f $t/home/Library/Logs/GoldenGate/guard/vn.gg.host.crashes ] && ok "normal exit leaves no crash history" || bad "guard after exit" "file remains"
 grep -q "vn.gg.host" $t/home/Library/Logs/GoldenGate/ggapp.log 2>/dev/null && ok "log written" || bad "log" "missing"
-s=$(run $H GG_FAKE_BUILD=25G71); [ "$s" = inactive:build ] && ok "other build -> no hooks" || bad "build" "$s"
+s=$(run $H GG_FAKE_BUILD=25G71); [ "$s" = active ] && ok "build string does not gate compatible features" || bad "build-independent activation" "$s"
 s=$(run $t/host); [ "$s" = inactive:nobundle ] && ok "not an .app -> no hooks" || bad "nobundle" "$s"
 s=$(run $t/Excl.app/Contents/MacOS/host); [ "$s" = inactive:excluded ] && ok "app.exclude -> no hooks" || bad "excluded" "$s"
 defaults write $prefs GGApp.disable -bool YES
@@ -148,6 +148,13 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdi
 # WindowControlHook updateBezelConfiguration: 64-bit return ABI and side effects: tests/wc_hook.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }
+zsh $here/compatibility.sh || fail=1
+clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
+    -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
+    DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }
+clang -arch x86_64 -dynamiclib -fobjc-arc -x objective-c -framework Foundation -o $t/handshake-fault.dylib $here/fail_interpose.c 2>$t/err \
+    && env HANDSHAKE_FOREGROUND=1 GG_FAIL_CLASS=CABackdropLayer GG_HOME=$t/foreground-home GG_PREFS=$t/foreground.plist \
+    DYLD_INSERT_LIBRARIES=$t/handshake-fault.dylib DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }
 rm -rf $t
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"
 exit $fail

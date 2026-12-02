@@ -27,7 +27,7 @@ let effects = [
 func machineProblem(checkExitCode: Int32) -> String? {
     switch checkExitCode {
     case 0: nil
-    case 1: "This Mac is not running macOS 26.6 (25G72)."
+    case 1: "This Mac is not running macOS 26.5 to 26.x (before 27)."
     case 2: "Golden Gate Glass requires an Intel Mac."
     case 3: "System Integrity Protection (filesystem) must be disabled."
     case 4: "AMFI must be disabled (amfi_get_out_of_my_way=1 in boot-args)."
@@ -40,6 +40,66 @@ func glassLoaded(log: String, windowServerPID: Int32) -> Bool {
     return log.split(whereSeparator: \.isNewline).contains {
         $0.hasSuffix(event) || $0.contains(event + " (")
     }
+}
+
+struct FeatureStatus: Equatable {
+    let name: String
+    let active: Bool
+    let reason: String
+    let pid: Int32
+    let reportedAt: Date
+}
+
+func parseFeatureStatuses(log: String) -> [FeatureStatus] {
+    let dates = DateFormatter()
+    dates.locale = Locale(identifier: "en_US_POSIX")
+    dates.calendar = Calendar(identifier: .gregorian)
+    dates.timeZone = TimeZone(secondsFromGMT: 0)
+    dates.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+    dates.isLenient = false
+    return log.split(whereSeparator: \.isNewline).compactMap { line in
+        guard let marker = line.range(of: "] feature "),
+              let pidStart = line[..<marker.lowerBound].range(of: " [", options: .backwards) else { return nil }
+        let dateText = String(line[..<pidStart.lowerBound])
+        let pidText = line[pidStart.upperBound..<marker.lowerBound]
+        guard let date = dates.date(from: dateText), dates.string(from: date) == dateText,
+              !pidText.isEmpty, pidText.utf8.allSatisfy({ (48...57).contains($0) }),
+              let pid = Int32(pidText), pid > 0 else { return nil }
+        let parts = line[marker.upperBound...].split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[0].contains(where: \.isWhitespace) else { return nil }
+        let active: Bool
+        let reason: String
+        if parts[1] == "on (checks passed)" {
+            active = true
+            reason = "checks passed"
+        } else if parts[1].hasPrefix("off ("), parts[1].hasSuffix(")") {
+            active = false
+            reason = String(parts[1].dropFirst(5).dropLast())
+            guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        } else {
+            return nil
+        }
+        return FeatureStatus(name: String(parts[0]), active: active, reason: reason, pid: pid, reportedAt: date)
+    }
+}
+
+func latestFeatureStatuses(_ reports: [FeatureStatus], pid: Int32? = nil) -> [FeatureStatus] {
+    if let pid, pid <= 0 { return [] }
+    var latest: [String: FeatureStatus] = [:]
+    for report in reports where pid == nil || report.pid == pid {
+        if let previous = latest[report.name], previous.reportedAt > report.reportedAt { continue }
+        latest[report.name] = report
+    }
+    return latest.values.sorted { $0.name < $1.name }
+}
+
+func latestReportingPID(_ reports: [FeatureStatus]) -> Int32? {
+    var latest: FeatureStatus?
+    for report in reports {
+        if let previous = latest, previous.reportedAt > report.reportedAt { continue }
+        latest = report
+    }
+    return latest?.pid
 }
 
 func excludedBundleIDs(guardDirs: [String], list: (String) -> [String]) -> [String] {

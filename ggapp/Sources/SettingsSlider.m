@@ -8,6 +8,7 @@
 #include <mach-o/getsect.h>
 #include <mach-o/dyld.h>
 #include <string.h>
+#import "Checks.h"
 
 void ggLog(NSString *fmt, ...);
 extern const void *swift_getWitnessTable(const void *conformance, const void *type, const void *const *instantiationArgs);
@@ -68,6 +69,17 @@ static void **viewWitnessTable(const struct mach_header_64 *mh, const char *type
 /// Patches the View witness table of <module>.<type> in the main image so body returns AnyView(27 view). Returns 1 when patched.
 /// Exported so tests/app.swift (settings mode) can try it on a type of the test app itself.
 int gg_settings_patch_row(const char *type, const char *module) {
+    // app.tsv A27 full protocol row 121: exact order before writing witness slots.
+    static const uint32_t view[] = {8, 7, 1, 1, 1, 0x13};
+    if (!ggCheckProtocol("settingsSlider", "$s7SwiftUI4ViewMp", 1, 6, view)
+        || !ggCheckRequirement("settingsSlider", "$s7SwiftUI4ViewMp", "$s7SwiftUI4ViewP4BodyAC_AaBTn", 0)
+        || !ggCheckRequirement("settingsSlider", "$s7SwiftUI4ViewMp", "$s4Body7SwiftUI4ViewPTl", 1)
+        || !ggCheckRequirement("settingsSlider", "$s7SwiftUI4ViewMp", "$s7SwiftUI4ViewP4body4BodyQzvgTq", 5)) return 0;
+    const char *requirements[] = {"$s7SwiftUI4ViewP05_makeC04view6inputsAA01_C7OutputsVAA11_GraphValueVyxG_AA01_C6InputsVtFZTq",
+        "$s7SwiftUI4ViewP05_makeC4List4view6inputsAA01_cE7OutputsVAA11_GraphValueVyxG_AA01_cE6InputsVtFZTq",
+        "$s7SwiftUI4ViewP14_viewListCount6inputsSiSgAA01_ceF6InputsV_tFZTq"};
+    for (uint32_t i = 0; i < 3; i++)
+        if (!ggCheckRequirement("settingsSlider", "$s7SwiftUI4ViewMp", requirements[i], i + 2)) return 0;
     const struct mach_header_64 *exe = NULL;   // image 0 may be an inserted library (DYLD_INSERT_LIBRARIES): look for MH_EXECUTE
     for (uint32_t i = 0; i < _dyld_image_count() && !exe; i++) {
         const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
@@ -91,6 +103,17 @@ int gg_settings_patch_row(const char *type, const char *module) {
 }
 
 void gg_settings_slider_install(void) {
+    extern void gg_settings_preview_check(void);
     if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Appearance-Settings.extension"]) return;
-    ggLog(@"Settings slider: GlassStyleRow -> slider 27 %d", gg_settings_patch_row("GlassStyleRow", "Appearance"));
+    gg_settings_preview_check();
+    // app.tsv A05/A77/A78/A80, rows 145/147/18/20/201.
+    if (!ggCheckSPI("settingsSlider", "AnyView") || !ggCheckSPI("settingsSlider", "NSViewRepresentable")
+        || !ggCheckSPI("settingsSlider", "4ViewP") || !ggCheckSPI("settingsSlider", "_internalSystemName")
+        || !ggCheckMethod("settingsSlider", "_TtC7SwiftUI17HostingScrollView", "wantsForwardedScrollEventsForAxis:", "c24@0:8q16", NO)
+        || !ggCheckMethod("settingsSlider", "_TtC7SwiftUI17HostingScrollView", "scrollWheel:", "v24@0:8@16", NO)) return;
+    void *h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_NOW);
+    if (!h || !ggCheckSymbol("settingsSlider", "_AXInterfaceSetReduceTransparencyEnabled")) return;
+    int ok = gg_settings_patch_row("GlassStyleRow", "Appearance");
+    ggLog(@"Settings slider: GlassStyleRow -> slider 27 %d", ok);
+    gg_feature_log("settingsSlider", ok, "Appearance.GlassStyleRow conformance/witness missing");
 }

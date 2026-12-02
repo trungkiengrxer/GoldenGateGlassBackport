@@ -19,6 +19,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 BOOL ggSettingDefault(NSString *key, BOOL def);
@@ -144,16 +145,47 @@ static void hBackdropSetFilters(CALayer *self, SEL _cmd, NSArray *filters) {
 /// GG_SEARCH27=1: applies to the test app (tests/app.sh searchfield).
 /// The App Store sidebar has no scroll view so the field has no pocket; 26.6 needs a pocket to pick glass, 27 does not:
 /// gg_search_glass_install (SidebarIcon.m) patches that condition in DesignLibrary.
-static int ggSearchFieldsLike27(void) {
-    if (![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.AppStore"] && !getenv("GG_SEARCH27")) return -1;
-    gg_search_glass_install();
+static BOOL searchChecks(void) {
+    // app.tsv A48, rows 207-213/389: all three rectangle-returning selectors use this ABI.
+    return ggCheckMethod("searchField", "NSSearchField", "searchTextBounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", NO)
+        && ggCheckMethod("searchField", "NSSearchField", "searchButtonBounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", NO)
+        && ggCheckMethod("searchField", "NSSearchField", "cancelButtonBounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", NO);
+}
+
+BOOL gg_search_bounds_check(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.AppStore"] && !getenv("GG_SEARCH27")) return NO;
+    if (!searchChecks()) return NO;
     const char *exe = NULL;
     for (uint32_t i = 0; i < _dyld_image_count() && !exe; i++)
         if (((const struct mach_header *)_dyld_get_image_header(i))->filetype == MH_EXECUTE) exe = _dyld_get_image_name(i);
-    if (!exe) return 0;
+    if (!exe) return NO;
     Class base = NSClassFromString(@"NSSearchField");
     SEL sels[] = {sel_registerName("searchTextBounds"), sel_registerName("searchButtonBounds"), sel_registerName("cancelButtonBounds")};
-    unsigned n = 0, changed = 0;
+    unsigned n = 0;
+    const char **names = objc_copyClassNamesForImage(exe, &n);
+    // Validate every override before changing any IMP.
+    for (unsigned i = 0; i < n; i++) {
+        Class c = objc_getClass(names[i]);
+        if (!c || c == base || ![c isSubclassOfClass:base]) continue;
+        for (int k = 0; k < 3; k++) {
+            Method m = class_getInstanceMethod(c, sels[k]);
+            if (!m || strcmp(method_getTypeEncoding(m), "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8")) {
+                free(names); gg_feature_log("searchField", NO, "search subclass rectangle ABI mismatch"); return NO;
+            }
+        }
+    }
+    free(names);
+    return YES;
+}
+
+BOOL gg_search_bounds_install(void) {
+    if (!gg_search_bounds_check()) return NO;
+    const char *exe = NULL;
+    for (uint32_t i = 0; i < _dyld_image_count() && !exe; i++)
+        if (_dyld_get_image_header(i)->filetype == MH_EXECUTE) exe = _dyld_get_image_name(i);
+    Class base = NSClassFromString(@"NSSearchField");
+    SEL sels[] = {sel_registerName("searchTextBounds"), sel_registerName("searchButtonBounds"), sel_registerName("cancelButtonBounds")};
+    unsigned n = 0;
     const char **names = objc_copyClassNamesForImage(exe, &n);
     for (unsigned i = 0; i < n; i++) {
         Class c = objc_getClass(names[i]);
@@ -164,18 +196,59 @@ static int ggSearchFieldsLike27(void) {
             for (int k = 0; k < 3; k++)
                 if (method_getName(ms[j]) == sels[k]) {
                     method_setImplementation(ms[j], method_getImplementation(class_getInstanceMethod(base, sels[k])));
-                    changed++;
                 }
         free(ms);
     }
     free(names);
-    return changed;
+    return YES;
+}
+
+static BOOL sidebarChecks(void) {
+    // app.tsv A41-A47, rows 58/60-63/65/310: complete AppKit sidebar contracts.
+    return ggCheckMethod("sidebar", "NSSplitViewItem", "wantsFloatingAppearance", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSSplitViewItem", "_hasFloatingAppearance", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSSplitViewItem", "setWantsFloatingAppearance:", "v20@0:8c16", NO)
+        && ggCheckMethod("sidebar", "NSImageCell", "_vibrancyFilterForControlView:", "@24@0:8@16", NO)
+        && ggCheckMethod("sidebar", "NSTintConfiguration", "_sidebarRowTintColorForSelectedRow:wantsSolarium:contentType:", "@32@0:8c16c20q24", NO)
+        && ggCheckMethod("sidebar", "NSTintConfiguration", "_type", "q16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSTintConfiguration", "_tintColor", "@16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSTableCellView", "_updateSourceListAttributesInRowView:", "v24@0:8@16", NO)
+        && ggCheckMethod("sidebar", "NSTableCellView", "_hasSolariumAppearance", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSTableCellView", "_textFieldForStyling", "@16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSTableCellView", "_updateFont", "v16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSWindow", "_isKeyWindowIgnoringFocus", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSColor", "_colorWithDynamicAlphaComponent:", "@24@0:8d16", NO);
+}
+
+static BOOL installSidebarGlass(void) {
+    if (!ggSettingDefault(@"GGApp.sidebarGlass", NO)) {
+        gg_feature_log("sidebarGlass", NO, "disabled in settings");
+        return NO;
+    }
+    // app.tsv A49/A60/A65, rows 312/322/330: no realized ivar offset is consumed.
+    if (!ggCheckMethod("sidebarGlass", "CABackdropLayer", "setFilters:", "v24@0:8@16", NO)
+        || !ggCheckMethod("sidebarGlass", "CAFilter", "type", "@16@0:8", NO)
+        || !ggCheckMethod("sidebarGlass", "NSGlassEffectView", "_variant", "q16@0:8", NO)) return NO;
+    Class bl = NSClassFromString(@"CABackdropLayer");
+    Method m = class_getInstanceMethod(bl, @selector(setFilters:));
+    BOOL inherited = method_getImplementation(m) == class_getMethodImplementation([CALayer class], @selector(setFilters:));
+    BOOL installed = inherited ? class_addMethod(bl, @selector(setFilters:), (IMP)hBackdropSetFilters, method_getTypeEncoding(m))
+                              : ggSwizzle(bl, @selector(setFilters:), (IMP)hBackdropSetFilters, &oBackdropSetFilters);
+    gg_feature_log("sidebarGlass", installed, "backdrop swizzle failed");
+    return installed;
 }
 
 void gg_sidebar_install(void) {
     static BOOL done;
     if (done) return;
     done = YES;
+    gg_sidebar_swiftui_install();
+    gg_sidebar_uikit_install();
+    if ([NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.AppStore"] || getenv("GG_SEARCH27")) {
+        if (searchChecks()) gg_search_glass_install();
+    }
+    BOOL d = installSidebarGlass();
+    if (!sidebarChecks()) return;
     Class item = NSClassFromString(@"NSSplitViewItem");
     IMP o;
     BOOL a = ggSwizzle(item, sel_registerName("wantsFloatingAppearance"), (IMP)retNO, &o)
@@ -184,15 +257,6 @@ void gg_sidebar_install(void) {
     BOOL b = ggSwizzle(NSClassFromString(@"NSImageCell"), sel_registerName("_vibrancyFilterForControlView:"), (IMP)hVibrancy, &oVibrancy)
           && ggSwizzle(NSClassFromString(@"NSTintConfiguration"), sel_registerName("_sidebarRowTintColorForSelectedRow:wantsSolarium:contentType:"), (IMP)hRowTint, &oRowTint);
     BOOL c = ggSwizzle(NSClassFromString(@"NSTableCellView"), sel_registerName("_updateSourceListAttributesInRowView:"), (IMP)hSourceListAttrs, &oSourceListAttrs);
-    BOOL d = NO;
-    if (ggSettingDefault(@"GGApp.sidebarGlass", NO)) {
-        Class bl = NSClassFromString(@"CABackdropLayer");
-        Method m = class_getInstanceMethod(bl, @selector(setFilters:));
-        BOOL inherited = m && method_getImplementation(m) == class_getMethodImplementation([CALayer class], @selector(setFilters:));
-        if (inherited) d = class_addMethod(bl, @selector(setFilters:), (IMP)hBackdropSetFilters, method_getTypeEncoding(m));
-        else d = ggSwizzle(bl, @selector(setFilters:), (IMP)hBackdropSetFilters, &oBackdropSetFilters);
-    }
-    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d, search field like 27 %d", a, b, c, d, ggSearchFieldsLike27());
-    gg_sidebar_swiftui_install();   // 27 style SwiftUI List(.sidebar) icons (SidebarIcon.m)
-    if (ggSettingDefault(@"GGApp.sidebarCatalyst", YES)) gg_sidebar_uikit_install();   // edge Catalyst sidebars like 27 (SidebarUIKit.m)
+    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d", a, b, c, d);
+    gg_feature_log("sidebar", a && b && c, "sidebar swizzle failed");
 }

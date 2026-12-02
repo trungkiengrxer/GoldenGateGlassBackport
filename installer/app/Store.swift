@@ -10,12 +10,16 @@ final class Store {
     static let glassLog = "/Library/Logs/WindowServer/GoldenGate/ggglass.log"
     static let bootsFile = "/Library/Logs/WindowServer/GoldenGate/boots.plist"
     static let loader = "/Library/GoldenGate/app/GGAppLoader.dylib"
-    static let logsDir = NSHomeDirectory() + "/Library/Logs/GoldenGate"
+    static let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+    static let logsDir = home + "/Library/Logs/GoldenGate"
 
     var problem: String?       // nil: machine meets the requirements
     var daemonRunning = false
     var agentRunning = false
     var glassActive = false    // the current WindowServer has loaded GGGlass
+    var glassFeatures: [FeatureStatus] = []
+    var appFeatures: [FeatureStatus] = []
+    var islandFeatures: [FeatureStatus] = []
     var sessionOn = false
     var glassOff = false
     var appOff = false
@@ -31,12 +35,19 @@ final class Store {
         daemonRunning = run("/bin/launchctl", ["print", "system/com.goldengateglass.daemon"]).status == 0
         agentRunning = run("/bin/launchctl", ["print", "gui/\(getuid())/com.goldengateglass.agent"]).status == 0
         let ws = Int32(run("/usr/bin/pgrep", ["-x", "WindowServer"]).out.split(separator: "\n").first ?? "") ?? 0
-        glassActive = ws > 0 && glassLoaded(log: tail(Self.glassLog, bytes: 256 * 1024), windowServerPID: ws)
+        let glassTail = tail(Self.glassLog, bytes: 256 * 1024)
+        glassActive = ws > 0 && glassLoaded(log: glassTail, windowServerPID: ws)
+        glassFeatures = latestFeatureStatuses(parseFeatureStatuses(log: glassTail), pid: ws)
+        let dirs = Array(Set(logDirs())).sorted()
+        let appReports = dirs.flatMap { parseFeatureStatuses(log: tail($0 + "/ggapp.log", bytes: 256 * 1024)) }
+        appFeatures = latestFeatureStatuses(appReports)
+        let islandReports = parseFeatureStatuses(log: tail(Self.logsDir + "/ggisland.log", bytes: 256 * 1024))
+        islandFeatures = latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports))
         sessionOn = run("/bin/launchctl", ["getenv", "DYLD_INSERT_LIBRARIES"]).out.contains(Self.loader)
         glassOff = FileManager.default.fileExists(atPath: Self.disableFile)
         appOff = pref("GGApp.disable") ?? false
         values = Dictionary(uniqueKeysWithValues: effects.map { ($0.key, pref("GGApp." + $0.key) ?? $0.defaultOn) })
-        excluded = excludedBundleIDs(guardDirs: guardDirs()) {
+        excluded = excludedBundleIDs(guardDirs: dirs.map { $0 + "/guard" }) {
             (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
         }
     }
@@ -94,12 +105,14 @@ final class Store {
 
     // MARK: - Helpers
 
-    private func guardDirs() -> [String] {
-        let containers = NSHomeDirectory() + "/Library/Containers"
+    private func logDirs() -> [String] {
+        let containers = Self.home + "/Library/Containers"
         let inContainers = ((try? FileManager.default.contentsOfDirectory(atPath: containers)) ?? [])
-            .map { "\(containers)/\($0)/Data/Library/Logs/GoldenGate/guard" }
-        return [Self.logsDir + "/guard"] + inContainers
+            .map { "\(containers)/\($0)/Data/Library/Logs/GoldenGate" }
+        return [Self.logsDir] + inContainers
     }
+
+    private func guardDirs() -> [String] { logDirs().map { $0 + "/guard" } }
 
     /// Key in the current user's global domain (like `defaults write -g`).
     private func pref(_ key: String) -> Bool? {

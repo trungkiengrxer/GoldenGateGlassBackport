@@ -7,6 +7,67 @@ import SwiftUI
 import notify
 import os
 
+/// One status file shared by the ObjC bridge and Swift host; diagnostics keep their existing os_log paths.
+@_cdecl("gg_island_log_feature")
+public func ggIslandLogFeature(_ name: UnsafePointer<CChar>, _ failure: UnsafePointer<CChar>?) {
+    let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+    let directory = home + "/Library/Logs/GoldenGate"
+    try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    let fd = open(directory + "/ggisland.log", O_WRONLY | O_CREAT | O_APPEND, 0o600)
+    guard fd >= 0 else { return }
+    defer { close(fd) }
+    let date = (Date() as NSDate).description
+    let reason = failure.map { String(cString: $0) } ?? "checks passed"
+    let row = "\(date) [\(getpid())] feature \(String(cString: name))=\(failure == nil ? "on" : "off") (\(reason))\n"
+    row.withCString { _ = write(fd, $0, row.utf8.count) }
+}
+
+func ggFeatureLog(_ name: String, _ failure: String?) {
+    name.withCString { key in
+        if let failure { failure.withCString { ggIslandLogFeature(key, $0) } }
+        else { ggIslandLogFeature(key, nil) }
+    }
+}
+
+typealias GGClassLookup = (String) -> AnyClass?
+typealias GGSymbolLookup = (UnsafeMutableRawPointer?, String) -> UnsafeMutableRawPointer?
+func ggLookupSymbol(_ handle: UnsafeMutableRawPointer?, _ name: String) -> UnsafeMutableRawPointer? { dlsym(handle, name) }
+
+func ggMethodFailure(_ cls: AnyClass?, _ selector: String, _ encoding: String, classMethod: Bool = false) -> String? {
+    guard let cls else { return "missing class for \(selector)" }
+    let sel = NSSelectorFromString(selector)
+    guard let method = classMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel) else {
+        return "missing selector \(NSStringFromClass(cls)).\(selector)"
+    }
+    guard let actual = method_getTypeEncoding(method), String(cString: actual) == encoding else {
+        return "wrong encoding \(NSStringFromClass(cls)).\(selector)"
+    }
+    return nil
+}
+
+func ggMethodsFailure(_ cls: AnyClass?, _ methods: [(String, String)]) -> String? {
+    for (selector, encoding) in methods {
+        if let failure = ggMethodFailure(cls, selector, encoding) { return failure }
+    }
+    return nil
+}
+
+func ggSymbolsFailure(_ handle: UnsafeMutableRawPointer?, _ names: [String], symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+    guard let handle else { return "framework unavailable" }
+    for name in names where symbols(handle, name) == nil { return "missing symbol \(name)" }
+    return nil
+}
+
+func ggStringConstantFailure(_ handle: UnsafeMutableRawPointer?, _ names: [String], symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+    guard let handle else { return "framework unavailable" }
+    for name in names {
+        guard let pointer = symbols(handle, name) else { return "missing constant \(name)" }
+        let value = pointer.assumingMemoryBound(to: CFString.self).pointee
+        guard CFGetTypeID(value) == CFStringGetTypeID(), value as String == name else { return "wrong constant \(name)" }
+    }
+    return nil
+}
+
 private typealias SinkFn = @convention(c) (NSString, NSArray) -> Void
 private typealias ForwardFn = @convention(c) (NSString, NSArray) -> ObjCBool
 private typealias SuppressFn = @convention(c) () -> ObjCBool
@@ -212,6 +273,19 @@ final class IslandHost {
     }
 
     init(screens: [NSScreen], emulate: Bool = true, treatSingleAsMain: Bool = false) {
+        // Feature decisions are independent; checking metadata must not start the corresponding service.
+        ggFeatureLog("media-status", MediaStatusMonitor.compatibilityFailure())
+        ggFeatureLog("timers", MobileTimerBridge.compatibilityFailure())
+        ggFeatureLog("now-playing", MediaRemote.compatibilityFailure())
+        ggFeatureLog("now-playing-ca", PackageGlyph.compatibilityFailure())
+        ggFeatureLog("now-playing-colormatrix", colorMatrixFailure())
+        ggFeatureLog("private-symbols", privateSymbolFailure())
+        ggFeatureLog("display-brightness", SystemControls.brightnessFailure())
+        ggFeatureLog("energy-mode", energyModeFailure())
+        ggFeatureLog("voicememos-stop", voiceMemosStopFailure())
+        ggFeatureLog("lock-screen", LockScreenSpace.compatibilityFailure())
+        ggFeatureLog("keyline-backdrop", keylineBackdropFailure())
+        ggFeatureLog("client-layer-host", LayerHostView.compatibilityFailure())
         displayController = MultiDisplayController(disabled: false, emulate: emulate)
         let descs = Self.descriptors(from: screens, treatSingleAsMain: treatSingleAsMain || screens.count == 1)
         let delta = displayController.updateDisplays(descs)
@@ -273,7 +347,7 @@ final class IslandHost {
             self.render()
         }
         timerClient = tc
-        let lo = LockScreenObserver()
+        let lo = LockScreenObserver(observeSystem: LockScreenSpace.compatibilityFailure() == nil)
         lockMode = lo.mode
         lo.onChange = { [weak self] mode, isDebug in self?.lockModeChanged(mode, isDebug: isDebug) }
         lockObserver = lo
@@ -493,6 +567,7 @@ final class IslandHost {
 
     /// Low battery banner button; the resulting NSProcessInfoPowerStateDidChange re-presents the banner.
     private func toggleLowPowerMode() {
+        guard energyModeFailure() == nil else { return }
         if !PowerSource.setLowPowerMode(!ProcessInfo.processInfo.isLowPowerModeEnabled) { log.error("IOPMSetEnergyModePreference failed") }
     }
 
@@ -1359,7 +1434,7 @@ final class IslandHost {
             case .mediaExpanded(.voiceMemos):
                 if let v = voiceMemosExpandedView, VoiceMemosMetrics.stopButtonFrame(in: v.frame.size).contains(p) {
                     guard LockScreenPolicy.allowsAction(.stopVoiceMemos, mode: lockMode) else { return }
-                    VoiceMemosStopper.stop()   // App Intent through WorkflowKit (VoiceMemosStop.swift)
+                    if voiceMemosStopFailure() == nil { VoiceMemosStopper.stop() }   // App Intent through WorkflowKit
                 } else {
                     mediaExpanded = nil
                     render()

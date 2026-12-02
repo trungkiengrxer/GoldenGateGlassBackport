@@ -42,13 +42,37 @@ func splitPair<T>(_ elements: [T], hasMinimal: (T) -> Bool) -> (T, T)? {
 /// Calls onChange on the main queue with the current activities (empty when none). Private API reached through the ObjC
 /// runtime; every selector is checked with responds(to:) first so a renamed key cannot raise inside ControlCenter.
 final class MediaStatusMonitor {
+    static func compatibilityFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+        guard dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_LAZY) != nil else {
+            return "SystemStatus unavailable"
+        }
+        guard let base = classes("STStatusDomain"), let domain = classes("STMediaStatusDomain") else {
+            return "missing class STStatusDomain or STMediaStatusDomain"
+        }
+        var parent: AnyClass? = domain
+        while let current = parent, current !== base { parent = class_getSuperclass(current) }
+        guard parent != nil else { return "STMediaStatusDomain is not STStatusDomain" }
+        // island.tsv I04 STStatusDomain, STMediaStatusDomainData and attribution/entity rows 243-267, 287.
+        for (name, methods) in [
+            ("STMediaStatusDomain", [("init", "@16@0:8"), ("data", "@16@0:8"), ("observeDataWithBlock:", "v24@0:8@?16")]),
+            ("STMediaStatusDomainData", ["cameraAttributions", "microphoneAttributions", "screenCaptureAttributions", "systemAudioRecordingAttributions"].map { ($0, "@16@0:8") }),
+            ("STMediaStatusDomainCameraCaptureAttribution", [("activityAttribution", "@16@0:8")]),
+            ("STMediaStatusDomainMicrophoneRecordingAttribution", [("activityAttribution", "@16@0:8")]),
+            ("STMediaStatusDomainScreenCaptureAttribution", [("activityAttribution", "@16@0:8")]),
+            ("STActivityAttribution", [("attributedEntity", "@16@0:8")]),
+            ("STAttributedEntity", [("bundleIdentifier", "@16@0:8"), ("bundlePath", "@16@0:8")])
+        ] {
+            if let failure = ggMethodsFailure(classes(name), methods) { return failure }
+        }
+        return nil
+    }
     var onChange: (([MediaActivity], Set<PrivacyIndicatorKind>) -> Void)?
     private let domain: NSObject
     private let log = Logger(subsystem: "com.goldengate.island", category: "media")
     private var lastSummary = ""
 
     init?() {
-        guard dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_LAZY) != nil,
+        guard Self.compatibilityFailure() == nil,
               let cls = NSClassFromString("STMediaStatusDomain") as? NSObject.Type else { return nil }
         domain = cls.init()
         let observe = NSSelectorFromString("observeDataWithBlock:")
@@ -90,7 +114,7 @@ final class MediaStatusMonitor {
     }
 
     private static func get(_ o: NSObject?, _ key: String) -> NSObject? {
-        guard let o, o.responds(to: NSSelectorFromString(key)) else { return nil }
+        guard let o, ggMethodFailure(type(of: o), key, "@16@0:8") == nil else { return nil }
         return o.value(forKey: key) as? NSObject
     }
 }

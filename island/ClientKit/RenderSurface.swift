@@ -7,6 +7,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import QuartzCore
+import os
 #if !GGAPP_NO_NSHOSTINGVIEW
 import SwiftUI
 #endif
@@ -17,6 +18,20 @@ private final class OffscreenWindow: NSWindow {
 }
 
 @MainActor final class RenderSurface {
+    private static var reportedContextFailure: String?
+
+    static func reportContextFailure(_ failure: String) {
+        guard reportedContextFailure != failure else { return }
+        reportedContextFailure = failure
+        Logger(subsystem: "com.goldengate.island", category: "client").error("client-layer-host disabled: \(failure, privacy: .public)")
+        // ClientKit also ships alone. Report to the host's status writer only when that writer is loaded.
+        typealias Log = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>?) -> Void
+        if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "gg_island_log_feature") {
+            "client-layer-host".withCString { name in
+                failure.withCString { unsafeBitCast(symbol, to: Log.self)(name, $0) }
+            }
+        }
+    }
     private static let offscreenOrigin = NSPoint(x: -20000, y: -20000)
 
     let window: NSWindow
@@ -95,19 +110,44 @@ private final class OffscreenWindow: NSWindow {
 
     /// Id of the CAContext whose `layer` is the root of the content view's layer tree; 0 until AppKit has committed.
     func contextID() -> UInt32 {
+        if let failure = Self.contextFailure(NSClassFromString("CAContext")) {
+            Self.reportContextFailure(failure)
+            return 0
+        }
         var root = contentView.layer
         while let sup = root?.superlayer { root = sup }
         guard let root,
               let cls = NSClassFromString("CAContext") as? NSObject.Type,
+              Self.contextFailure(cls) == nil,
               let all = cls.perform(NSSelectorFromString("allContexts"))?.takeUnretainedValue() as? [NSObject] else {
             return 0
         }
         for ctx in all {
+            if let failure = Self.contextFailure(type(of: ctx)) {
+                Self.reportContextFailure(failure)
+                continue
+            }
             if let layer = ctx.value(forKey: "layer") as? CALayer, layer === root {
                 return (ctx.value(forKey: "contextId") as? NSNumber)?.uint32Value ?? 0
             }
         }
         return 0
+    }
+
+    // island.tsv CAContext supplement rows 1782-1811: +allContexts and -layer @16@0:8, -contextId I16@0:8.
+    // Kept local because ClientKit also compiles independently of the Island host.
+    static func contextFailure(_ cls: AnyClass?) -> String? {
+        guard let cls else { return "missing class CAContext" }
+        for (name, types, isClass) in [("allContexts", "@16@0:8", true), ("layer", "@16@0:8", false), ("contextId", "I16@0:8", false)] {
+            let selector = NSSelectorFromString(name)
+            guard let method = isClass ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector) else {
+                return "missing selector CAContext.\(name)"
+            }
+            guard let encoding = method_getTypeEncoding(method), String(cString: encoding) == types else {
+                return "wrong encoding CAContext.\(name)"
+            }
+        }
+        return nil
     }
 
     /// Collects interactive control bounds (SwiftUI KeyViewProxy / buttons and enabled AppKit NSControls)

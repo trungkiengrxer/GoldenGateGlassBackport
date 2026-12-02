@@ -5,7 +5,7 @@
 // function, compiled from source at runtime and specialized with function constants. Every error path returns the original.
 //
 // Safety:
-// - only runs on build 25G72 (sysctl kern.osversion);
+// - each feature checks its own binary contracts before changing behavior;
 // - does nothing if <root>/disable exists or settings enabled = false;
 // - crash guard: on the 3rd consecutive load with none surviving 120 s, creates <root>/disable by itself.
 //
@@ -17,7 +17,6 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <sys/sysctl.h>
 #import <sys/stat.h>
 #import <pwd.h>
 #import <stdatomic.h>
@@ -27,12 +26,17 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <mach/mach_vm.h>
+#include "SkyLightTable.h"
+#include "ShaderABI.h"
 
 // gRoot: settings and kill-switch (read-only for WindowServer). gState: log and boots.plist. The WindowServer sandbox
 // (/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) only allows writes to /Library/Logs/WindowServer, /private/tmp
 // and caches; the constructor runs as root before the sandbox is applied, so it can create this directory.
 static NSString *gRoot, *gState, *gSource;
 static BOOL gActive, gTrace, gDebugColor, gDebugSize, gDebugEdge, gDebugScale, gNoHighlight27, gTraceDraws;
+static BOOL gConstantAccessorsOK;
+static _Atomic bool gGlassOK, gHighlightOK;
+static __thread BOOL tCheckingShaderABI;
 static float gTint = 0.5f, gPixelLength = 1.0f;
 // Global fallback slider amount (float bits), bound at buffer 28 with the appearance flag; changed at runtime via Darwin notify.
 static _Atomic uint32_t gLiveTintBits;
@@ -85,11 +89,32 @@ static void ggLog(NSString *fmt, ...) {
     if (!existed) ggShare(path);
 }
 
-static NSString *ggBuild(void) {
-    const char *fake = getenv("GG_FAKE_BUILD");
-    if (fake) return @(fake);
-    char buf[32] = {0}; size_t n = sizeof buf;
-    return sysctlbyname("kern.osversion", buf, &n, NULL, 0) == 0 ? @(buf) : @"";
+static void ggFeature(NSString *name, NSString *failure) {
+    ggLog(@"feature %@=%@ (%@)", name, failure ? @"off" : @"on", failure ?: @"checks passed");
+}
+
+static NSString *ggCheckConstantAccessors(void) {
+    // glass.tsv G38 (all ten builds), supplementing G30. Check classes before sending private selectors.
+    const struct { const char *cls, *sel, *encoding; } checks[] = {
+        {"MTLFunctionConstantValuesInternal", "newIndexedConstantArray", "@16@0:8"},
+        {"MTLFunctionConstantValuesInternal", "newNamedConstantArray", "@16@0:8"},
+        {"MTLIndexedConstantValue", "index", "Q16@0:8"},
+        {"MTLIndexedConstantValue", "dataType", "Q16@0:8"},
+        {"MTLIndexedConstantValue", "data", "^v16@0:8"},
+        {"MTLNamedConstantValue", "name", "@16@0:8"},
+        {"MTLNamedConstantValue", "dataType", "Q16@0:8"},
+        {"MTLNamedConstantValue", "data", "^v16@0:8"},
+    };
+    for (size_t i = 0; i < sizeof(checks) / sizeof(*checks); i++) {
+        Class c = objc_getClass(checks[i].cls);
+        if (!c) return [NSString stringWithFormat:@"missing class %s", checks[i].cls];
+        Method m = class_getInstanceMethod(c, sel_registerName(checks[i].sel));
+        if (!m) return [NSString stringWithFormat:@"missing selector %s %s", checks[i].cls, checks[i].sel];
+        const char *enc = method_getTypeEncoding(m);
+        if (!enc || strcmp(enc, checks[i].encoding))
+            return [NSString stringWithFormat:@"%s %s encoding %s != %s", checks[i].cls, checks[i].sel, enc ?: "null", checks[i].encoding];
+    }
+    return nil;
 }
 
 /// Crash guard: boots.plist keeps the consecutive loads that did not survive 120 s (no limit on spacing, to also catch
@@ -116,13 +141,13 @@ static BOOL ggCrashGuard(void) {
     return YES;
 }
 
-static void ggStartCompile(void);
+static void ggStartCompile(id<MTLDevice> dev);
 
 /// Our library, compiled from source (once, starting at the first request: no Metal device is created at load time,
 /// while WindowServer is still initializing and drivers are loading). Waits up to 5 s if a background compile is running.
-static id<MTLLibrary> ggOurLibrary(void) {
+static id<MTLLibrary> ggOurLibrary(id<MTLDevice> dev) {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ ggStartCompile(); });
+    dispatch_once(&once, ^{ ggStartCompile(dev); });
     if (dispatch_group_wait(gCompile, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
         ggLog(@"compile wait exceeded 5 s, using the original function");
         return nil;
@@ -142,12 +167,11 @@ static NSString *ggMetallibPath(void) {
     return lib && (!src || [lib compare:src] != NSOrderedAscending) ? path : nil;
 }
 
-static void ggStartCompile(void) {
+static void ggStartCompile(id<MTLDevice> dev) {
     dispatch_group_enter(gCompile);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
         NSError *e = nil;
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLLibrary> lib = nil;
         NSString *mpath = ggMetallibPath();
         if (mpath) {
@@ -164,9 +188,7 @@ static void ggStartCompile(void) {
             else ggLog(@"cannot compile %@: %@", gSource, e.localizedDescription ?: @"missing file");
         }
         gOurLib = lib;
-        if (lib) dispatch_group_enter(gWarmGroup);   // before releasing gCompile: any later request sees warm-up in progress
         dispatch_group_leave(gCompile);
-        if (lib) { ggWarm(); dispatch_group_leave(gWarmGroup); }
     });
 }
 
@@ -198,7 +220,7 @@ static _Atomic uint32_t gSysDarkFlag;
 /// newNamedConstantArray: index or name, dataType, data); without that API it is not recognized (Apple function kept).
 /// First byte of function constant `index` (or name `name`) of type `type` in `cv`; -1 if absent or of another type.
 static int ggConstantByte(MTLFunctionConstantValues *cv, NSUInteger index, NSString *name, MTLDataType type) {
-    if (!cv) return -1;
+    if (!cv || !gConstantAccessorsOK) return -1;
     typedef NSArray *(*NewArray)(id, SEL) __attribute__((ns_returns_retained));
     for (NSString *selName in @[@"newIndexedConstantArray", @"newNamedConstantArray"]) {
         SEL s = NSSelectorFromString(selName);
@@ -216,8 +238,12 @@ static int ggConstantByte(MTLFunctionConstantValues *cv, NSUInteger index, NSStr
     return -1;
 }
 
+static BOOL ggSupportedFixedFragment(NSString *name) {
+    // glass.tsv G26-G29: only variants whose exact layouts were reflected may change draws.
+    return [name isEqual:@"fixed_frag_lph_cph"] || [name isEqual:@"fixed_frag_lph_cpf"] || [name isEqual:@"fixed_frag_lpf_cpf"];
+}
 static BOOL ggKeyFillHighlight(NSString *name, MTLFunctionConstantValues *cv) {
-    return [name hasPrefix:@"fixed_frag_"] && ggConstantByte(cv, 28, @"fc_texture_function", MTLDataTypeUChar) == 66;
+    return ggSupportedFixedFragment(name) && ggConstantByte(cv, 28, @"fc_texture_function", MTLDataTypeUChar) == 66;
 }
 
 // MARK: - 26.6 highlight via the generic uber shader
@@ -289,7 +315,7 @@ static void ggTraceDraw(BOOL ourPSO, BOOL generic, int cfgFn) {
 
 /// Records a generic uber function Apple just created (to recognize pipelines using it); with traceDraws, labels uber functions.
 static void ggNoteGeneric(NSString *name, MTLFunctionConstantValues *cv, id fn) {
-    if (!gActive || !fn || ![name hasPrefix:@"fixed_frag_"]) return;
+    if (tCheckingShaderABI || !atomic_load(&gHighlightOK) || !fn || !ggSupportedFixedFragment(name)) return;
     BOOL generic = ggConstantByte(cv, 0, @"fc_generic", MTLDataTypeBool) == 1;
     if (gTraceDraws) ggTag(fn, generic ? name : [NSString stringWithFormat:@"%@(tf %d)", name, ggConstantByte(cv, 28, @"fc_texture_function", MTLDataTypeUChar)]);
     if (!generic) return;
@@ -305,7 +331,7 @@ static int ggCfgByte(id<MTLBuffer> buf, NSUInteger offset) {
 /// Skips the current draw if it is the 26.6 highlight via the generic uber shader (the original draw is not called).
 static BOOL ggSkipDraw(void) {
     ggTraceDraw(tOurPSOBound, tGenericBound, tCfgFn);
-    if (!tGenericBound || tCfgFn != 66) return NO;
+    if (!atomic_load(&gHighlightOK) || !tGenericBound || tCfgFn != 66) return NO;
     int n = atomic_fetch_add(&gSkipCount, 1) + 1;
     if (n <= 20) ggLog(@"skip 26.6 highlight draw (uber generic, texture function 66)%@", n == 20 ? @", no further logging" : @"");
     return YES;
@@ -357,10 +383,10 @@ static id<MTLFunction> ggSpecialize(id<MTLLibrary> lib, NSString *name) {
 /// when QuartzCore asks (opening the Dock, Control Center) it is returned from gCache, with no specialization on the draw path.
 static void ggWarm(void) {
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-    NSArray *names = [@[kNoKFHighlight] arrayByAddingObjectsFromArray:@[
+    NSArray *names = @[
         @"glass_background_sdf_lpf", @"glass_background_sdf_no_bleed_lpf", @"glass_background_sdf_lph",
         @"glass_background_sdf_no_bleed_lph", @"glass_background_lpf", @"glass_background_no_bleed_lpf",
-        @"glass_background_lph", @"glass_background_no_bleed_lph"]];
+        @"glass_background_lph", @"glass_background_no_bleed_lph"];
     __block _Atomic int made = 0;
     dispatch_apply(names.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         [gLock lock]; BOOL have = gCache[names[i]] != nil; [gLock unlock];
@@ -370,29 +396,82 @@ static void ggWarm(void) {
 }
 
 /// The built function (gCache) for `name`; while warm-up runs, waits (up to 5 s) instead of building a duplicate; otherwise builds it.
-static id<MTLFunction> ggCachedOrSpecialize(NSString *name) {
+static id<MTLFunction> ggCachedOrSpecialize(NSString *name, id<MTLDevice> dev) {
     [gLock lock]; id<MTLFunction> fn = gCache[name]; [gLock unlock];
     if (fn) return fn;
-    id<MTLLibrary> lib = ggOurLibrary();
+    id<MTLLibrary> lib = ggOurLibrary(dev);
     if (!lib) return nil;
     dispatch_group_wait(gWarmGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     [gLock lock]; fn = gCache[name]; [gLock unlock];
     return fn ?: ggSpecialize(lib, name);
 }
 
+static IMP ggOriginal(id self, SEL sel);
+static void ggInstallHighlightHooks(id<MTLDevice> dev);
+static void ggSetShaderABI(uint64_t value) {
+    // App registrations can keep old state alive across WindowServer loads.
+    static int token;
+    static dispatch_once_t once;
+    static BOOL registered;
+    dispatch_once(&once, ^{
+        const char *name = getenv("GG_ABI_NAME") ?: "com.goldengate.glass.abi";
+        registered = notify_register_check(name, &token) == NOTIFY_STATUS_OK;
+    });
+    if (registered) notify_set_state(token, value);
+}
+static BOOL ggEnableGlass(id<MTLLibrary> from) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tCheckingShaderABI = YES;
+        NSString *failure = ggCheckGlassShaders(from, ggOriginal(from, @selector(newFunctionWithName:constantValues:error:)));
+        tCheckingShaderABI = NO;
+        id<MTLLibrary> ours = failure ? nil : ggOurLibrary(from.device);
+        if (!failure && !ours) failure = @"shader compile/load failed";
+        if (!failure) for (NSString *name in @[@"glass_background_sdf_lpf", @"glass_background_sdf_no_bleed_lpf",
+            @"glass_background_sdf_lph", @"glass_background_sdf_no_bleed_lph", @"glass_background_lpf",
+            @"glass_background_no_bleed_lpf", @"glass_background_lph", @"glass_background_no_bleed_lph"])
+            if (![ours.functionNames containsObject:ggReplacementName(name)]) { failure = [@"missing replacement " stringByAppendingString:name]; break; }
+        if (!failure) {
+            atomic_store(&gGlassOK, true);
+            ggInstallLiveAppearance(from.device);
+            if (gDumpUniforms) ggInstallDump(from.device);
+            ggSetShaderABI(2);
+            dispatch_group_enter(gWarmGroup);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ggWarm(); dispatch_group_leave(gWarmGroup); });
+        }
+        if (failure) ggSetShaderABI(0);
+        ggFeature(@"glassShaders", failure);
+    });
+    return atomic_load(&gGlassOK);
+}
+static BOOL ggEnableHighlight(id<MTLLibrary> from) {
+    if (!gConstantAccessorsOK) return NO; // Failure and dependency status were emitted eagerly.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tCheckingShaderABI = YES;
+        NSString *failure = ggCheckHighlightShaders(from, ggOriginal(from, @selector(newFunctionWithName:constantValues:error:)),
+                                                   ggOriginal(from, @selector(newFunctionWithName:)));
+        tCheckingShaderABI = NO;
+        id<MTLLibrary> ours = failure ? nil : ggOurLibrary(from.device);
+        if (!failure && ![ours.functionNames containsObject:kNoKFHighlight]) failure = @"highlight shader library unavailable";
+        if (!failure) { atomic_store(&gHighlightOK, true); ggInstallHighlightHooks(from.device); }
+        ggFeature(@"highlightSuppression", failure);
+    });
+    return atomic_load(&gHighlightOK);
+}
+
 /// Replacement for `name` (nil if not replaced). `cv`: function constants passed by QuartzCore (nil if none).
 static id<MTLFunction> ggReplacement(id<MTLLibrary> from, NSString *name, MTLFunctionConstantValues *cv) {
-    if (!gActive) return nil;
+    if (!gActive || tCheckingShaderABI) return nil;
     if (gTrace) ggLog(@"requested %@", name);
-    if (gDumpUniforms && [name containsString:@"glass_"]) ggInstallDump(from.device);
-    if (ggKeyFillHighlight(name, cv)) {
-        id<MTLFunction> none = ggCachedOrSpecialize(kNoKFHighlight);
+    if (ggSupportedFixedFragment(name) && ggEnableHighlight(from) && ggKeyFillHighlight(name, cv)) {
+        id<MTLFunction> none = ggCachedOrSpecialize(kNoKFHighlight, from.device);
         if (none) ggLog(@"drop 26.6 highlight: %@ (constant 28 = 66) -> gg_no_kf_highlight", name);
         return none;
     }
     if (!ggReplacementName(name)) return nil;
-    ggInstallLiveAppearance(from.device);
-    return ggCachedOrSpecialize(name);
+    if (!ggEnableGlass(from)) return nil;
+    return ggCachedOrSpecialize(name, from.device);
 }
 
 static IMP ggOriginal(id self, SEL sel) {
@@ -455,7 +534,7 @@ static void ggNewFunctionWithDescriptorAsync(id self, SEL sel, MTLFunctionDescri
     ((void (*)(id, SEL, MTLFunctionDescriptor *, id))ggOriginal(self, sel))(self, sel, d, noted);
 }
 
-typedef struct { SEL sel; IMP imp; } GGHook;
+typedef struct { SEL sel; IMP imp; const char *encoding; } GGHook;
 
 /// Swizzles every class conforming to `proto` that has its own implementation (declared on the class itself) of the
 /// selectors in `hooks`. Returns the number of methods replaced. Subclasses that only inherit go through the superclass
@@ -464,6 +543,21 @@ static int ggSwizzleProtocol(Protocol *proto, const GGHook *hooks, size_t nhooks
     unsigned count = 0;
     Class *classes = objc_copyClassList(&count);
     int swizzled = 0;
+    // glass.tsv G33-G37, all ten builds: validate every concrete method before replacing any of them.
+    for (unsigned i = 0; i < count; i++) {
+        Class c = classes[i];
+        if (!class_conformsToProtocol(c, proto)) continue;
+        unsigned n = 0; Method *ms = class_copyMethodList(c, &n);
+        for (size_t k = 0; k < nhooks; k++) for (unsigned j = 0; j < n; j++) {
+            if (method_getName(ms[j]) != hooks[k].sel) continue;
+            const char *enc = method_getTypeEncoding(ms[j]);
+            if (!enc || strcmp(enc, hooks[k].encoding)) {
+                ggLog(@"MTLLibrary ABI mismatch: %s %s encoding %s != %s", class_getName(c), sel_getName(hooks[k].sel), enc ?: "null", hooks[k].encoding);
+                free(ms); free(classes); return 0;
+            }
+        }
+        free(ms);
+    }
     for (unsigned i = 0; i < count; i++) {
         Class c = classes[i];
         // Only classes that declare the protocol themselves (_MTLLibrary, _MTLMLLibrary, MTLToolsLibrary): no parent-child
@@ -488,15 +582,17 @@ static int ggSwizzleProtocol(Protocol *proto, const GGHook *hooks, size_t nhooks
     return swizzled;
 }
 
-static void ggSwizzleLibraries(void) {
+static int ggSwizzleLibraries(void) {
     GGHook hooks[] = {
-        { @selector(newFunctionWithName:), (IMP)ggNewFunctionWithName },
-        { @selector(newFunctionWithName:constantValues:error:), (IMP)ggNewFunctionWithNameConstants },
-        { @selector(newFunctionWithName:constantValues:completionHandler:), (IMP)ggNewFunctionWithNameConstantsAsync },
-        { @selector(newFunctionWithDescriptor:error:), (IMP)ggNewFunctionWithDescriptor },
-        { @selector(newFunctionWithDescriptor:completionHandler:), (IMP)ggNewFunctionWithDescriptorAsync },
+        { @selector(newFunctionWithName:), (IMP)ggNewFunctionWithName, "@24@0:8@16" },
+        { @selector(newFunctionWithName:constantValues:error:), (IMP)ggNewFunctionWithNameConstants, "@40@0:8@16@24^@32" },
+        { @selector(newFunctionWithName:constantValues:completionHandler:), (IMP)ggNewFunctionWithNameConstantsAsync, "v40@0:8@16@24@?32" },
+        { @selector(newFunctionWithDescriptor:error:), (IMP)ggNewFunctionWithDescriptor, "@32@0:8@16^@24" },
+        { @selector(newFunctionWithDescriptor:completionHandler:), (IMP)ggNewFunctionWithDescriptorAsync, "v32@0:8@16@?24" },
     };
-    ggLog(@"swizzled %d methods on MTLLibrary classes", ggSwizzleProtocol(@protocol(MTLLibrary), hooks, 5));
+    int n = ggSwizzleProtocol(@protocol(MTLLibrary), hooks, 5);
+    ggLog(@"swizzled %d methods on MTLLibrary classes", n);
+    return n;
 }
 
 // MARK: - dumpUniforms diagnostics
@@ -799,14 +895,6 @@ static void ggInstallLiveAppearance(id<MTLDevice> dev) {
         ggHookClass(encClass, @selector(setRenderPipelineState:), (IMP)ggSetPSO);
         ggHookClass(encClass, @selector(setFragmentBuffer:offset:atIndex:), (IMP)ggSetFragBuffer);
         ggHookClass(encClass, @selector(setFragmentBufferOffset:atIndex:), (IMP)ggSetFragBufferOffset);
-        // 26.6 highlight via the generic uber shader: track the config at fragment buffer 0 and skip draws with texture function 66.
-        ggHookClass(encClass, @selector(setFragmentBytes:length:atIndex:), (IMP)ggSetFragBytes);
-        ggHookClass(encClass, @selector(drawPrimitives:vertexStart:vertexCount:), (IMP)ggDraw3);
-        ggHookClass(encClass, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)ggDraw4);
-        ggHookClass(encClass, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), (IMP)ggDraw5);
-        ggHookClass(encClass, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)ggDrawIdx5);
-        ggHookClass(encClass, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:), (IMP)ggDrawIdx6);
-        ggHookClass(encClass, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), (IMP)ggDrawIdx8);
         if (gTraceDraws) {
             gTags = [NSMutableDictionary dictionary]; gSeqSeen = [NSMutableSet set];
             ggHookClass(encClass, @selector(endEncoding), (IMP)ggEndEncoding);
@@ -822,6 +910,24 @@ static void ggInstallLiveAppearance(id<MTLDevice> dev) {
             gCaptureOn = YES;
             ggLog(@"sdf_texture capture: enabled for this session (%@)", gCaptureDir);
         }
+    });
+}
+
+static void ggInstallHighlightHooks(id<MTLDevice> dev) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class enc = ggEncoderClass(dev);
+        ggHookClass(object_getClass(dev), @selector(newRenderPipelineStateWithDescriptor:error:), (IMP)ggNewPSO);
+        ggHookClass(enc, @selector(setRenderPipelineState:), (IMP)ggSetPSO);
+        ggHookClass(enc, @selector(setFragmentBuffer:offset:atIndex:), (IMP)ggSetFragBuffer);
+        ggHookClass(enc, @selector(setFragmentBufferOffset:atIndex:), (IMP)ggSetFragBufferOffset);
+        ggHookClass(enc, @selector(setFragmentBytes:length:atIndex:), (IMP)ggSetFragBytes);
+        ggHookClass(enc, @selector(drawPrimitives:vertexStart:vertexCount:), (IMP)ggDraw3);
+        ggHookClass(enc, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)ggDraw4);
+        ggHookClass(enc, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), (IMP)ggDraw5);
+        ggHookClass(enc, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)ggDrawIdx5);
+        ggHookClass(enc, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:), (IMP)ggDrawIdx6);
+        ggHookClass(enc, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), (IMP)ggDrawIdx8);
     });
 }
 
@@ -845,19 +951,7 @@ static void ggInstallDump(id<MTLDevice> dev) {
 // (GlassAppearanceSettingsChange). Apple code is not modified (SkyLight's __TEXT pages in WindowServer are not writable, and
 // patching bytes killed it on 2026-11-19): the stub_routine cell of msgh_id 30591 in __CGXCGXServices_subsystem
 // (__DATA_CONST) is pointed at our stub. Type 12 enters the Apple function right after the type check via a trampoline;
-// every other type goes to the original _X. Static addresses for 25G72.
-
-static const uint64_t kMigCell = 0x7ff840ae72b8, kXPost = 0x7ff80967e88a, kCGXPost = 0x7ff809474eaa,
-                      kCGXResume = 0x7ff809474f88, kConnForPort = 0x7ff80946b31c;
-static const char kXPostHead[] =   // _XPostCoordinatedDistributedNotificationFenced, 144 byte
-    "554889e54156534889f3b8d0feffff833f0079664989fe837f1801755d41837e043c7556410fb74e26c1e110b8d4feffff81f900001100"
-    "7541418b7e0ce850cadeff418b561c418b7630f2410f104634488d4b244889c7e8c465dfff894320488b0d40659d36488b0948894b1885"
-    "c0751ac743042c000000eb11894320488b0522659d36488b00488943185b415e5dc3";
-static const char kCGXHead[] =     // __CGXPost... from the start through `cmpl $0xa, %esi; ja` (222 bytes)
-    "554889e54157415641554154534881ec88000000f20f118558ffffff488b057be8bd36488b00488945d0bbeb0300004885ff0f84a5030000"
-    "4989cd4189d48d46fb83f8030f8786000000f68788000000020f84860300004889bd70ffffff4889b568ffffff4531f64531ff31db4d85ff"
-    "744a4d8b3f4d85ff0f84ab02000041f687f002000010750a41f6878b0000001074db4c89ffe806ffffff84c074cf4889df4c89fee8faced8"
-    "ff4889c34c89f74c89fee8ecced8ff4989c6ebb1488b056bc4783a488b40204c8bb8b0000000eba2bbe903000083fe0a0f87ff020000";
+// every other type goes to the original _X. SkyLightTable.h resolves each address within its own segment.
 
 __attribute__((visibility("default"))) int gg_mig_type12_calls;   // number of type 12 messages handled by the stub (read by tests)
 uintptr_t gg_cgx_resume;   // 0x7ff809474f88 + slide, the trampoline jumps here
@@ -911,39 +1005,41 @@ static BOOL ggHexMatch(const uint8_t *p, const char *hex) {
     return YES;
 }
 
-/// Slide of the SkyLight image, found via one of its exported symbols. Not by path name: the WindowServer executable lives
-/// in .../SkyLight.framework/Versions/A/Resources/, so it matches first and gives the wrong slide (WindowServer died 2026-11-19).
-static BOOL ggSkyLightSlide(intptr_t *slide) {
-    void *sym = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
-    Dl_info di;
-    if (!sym || !dladdr(sym, &di) || !di.dli_fbase) return NO;
-    *slide = (intptr_t)di.dli_fbase - (intptr_t)0x7ff8091fd000;   // static __TEXT of SkyLight 25G72
-    return YES;
-}
-
 /// GG_MIG_EXPECT_CGX (hex) overrides the expected bytes, GG_PATCH_NOPROTECT skips the protection change: tests only.
 static BOOL ggInstallMigRedirect(void) {
-    intptr_t slide = 0;
-    if (!ggSkyLightSlide(&slide)) { ggLog(@"MIG not redirected: SkyLight not found"); return NO; }
-    uintptr_t *cell = (uintptr_t *)(kMigCell + slide);
-    uintptr_t xpost = kXPost + slide;
+    void *anchor = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    if (!anchor) { ggFeature(@"coordinatedGlass", @"missing symbol SLSMainConnectionID"); return NO; }
+    Dl_info di = {0};
+    const GGSkyLightProfile *p = NULL;
+    const uint8_t *text = NULL, *dc = NULL; size_t ts = 0, ds = 0;
+    if (!dladdr(anchor, &di) || !ggSkyLightSegments(di.dli_fbase, &p, &text, &ts, &dc, &ds)) {
+        ggFeature(@"coordinatedGlass", @"unknown SkyLight UUID or segment layout"); return NO;
+    }
+    if (!ggSkyLightGuards(text, ts, p) || !ggSkyLightMigDescriptor(dc, ds, p)) {
+        ggLog(@"MIG not redirected: bytes differ"); ggFeature(@"coordinatedGlass", @"SkyLight guard or MIG descriptor mismatch"); return NO;
+    }
+    uintptr_t *cell = (uintptr_t *)(dc + p->cell);
+    uintptr_t xpost = (uintptr_t)text + p->xpost;
     const char *ex = getenv("GG_MIG_EXPECT_CGX");
-    if (*cell != xpost || !ggHexMatch((const uint8_t *)xpost, kXPostHead) ||
-        !ggHexMatch((const uint8_t *)(kCGXPost + slide), ex ? ex : kCGXHead)) {
+    if (*cell != xpost || (ex && !ggHexMatch(text + p->cgx, ex))) {
         ggLog(@"MIG not redirected: bytes differ (cell %#lx)", (unsigned long)*cell);
+        ggFeature(@"coordinatedGlass", @"MIG cell or byte override mismatch");
         return NO;
     }
     gOrigXPost = (void *)xpost;
-    gConnForPort = (void *)(kConnForPort + slide);
-    gg_cgx_resume = kCGXResume + slide;
+    gConnForPort = (void *)(text + p->connection);
+    gg_cgx_resume = (uintptr_t)text + p->resume;
     mach_vm_address_t page = (mach_vm_address_t)cell & ~(mach_vm_address_t)(vm_page_size - 1);
     kern_return_t kr = getenv("GG_PATCH_NOPROTECT") ? KERN_SUCCESS
                      : mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
     uintptr_t stub = (uintptr_t)ggXPost;
     if (kr == KERN_SUCCESS) kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)cell, (vm_offset_t)&stub, sizeof stub);
     mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
-    if (kr != KERN_SUCCESS || *cell != stub) { ggLog(@"MIG not redirected: write failed %d", kr); return NO; }
+    if (kr != KERN_SUCCESS || *cell != stub) {
+        ggLog(@"MIG not redirected: write failed %d", kr); ggFeature(@"coordinatedGlass", @"MIG write failed"); return NO;
+    }
     ggLog(@"redirected MIG 30591 (PostCoordinatedDistributedNotificationFenced): type 12 passes as in 27");
+    ggFeature(@"coordinatedGlass", nil);
     return YES;
 }
 
@@ -961,9 +1057,8 @@ __attribute__((constructor)) static void ggInit(void) {
         gOrigLock = [NSLock new];
         gCompile = dispatch_group_create();
         gWarmGroup = dispatch_group_create();
+        ggSetShaderABI(0);
 
-        NSString *build = ggBuild();
-        if (![build isEqualToString:@"25G72"]) { ggLog(@"build %@ is not 25G72, doing nothing", build); return; }
         if ([[NSFileManager defaultManager] fileExistsAtPath:[gRoot stringByAppendingPathComponent:@"disable"]]) {
             ggLog(@"loaded, disabled (kill-switch)"); return;
         }
@@ -984,6 +1079,10 @@ __attribute__((constructor)) static void ggInit(void) {
         atomic_store(&gSysDarkFlag, ggSystemDark() ? 1u : 0u);
         ggLog(@"initial appearance: %@", atomic_load(&gSysDarkFlag) ? @"dark" : @"light");
         if ([s[@"coordinatedGlass"] boolValue]) ggInstallMigRedirect();
+        else ggFeature(@"coordinatedGlass", @"disabled in settings");
+        NSString *accessorFailure = ggCheckConstantAccessors();
+        gConstantAccessorsOK = accessorFailure == nil;
+        ggFeature(@"constantAccessors", accessorFailure);
         ggSetLiveTint(gTint);
         // ggtint (the writer, like 27's setSystemLegibility) posts a notify after writing settings.plist: reread tintAmount.
         static int tintToken;
@@ -995,13 +1094,11 @@ __attribute__((constructor)) static void ggInit(void) {
             ggSetLiveTint(fminf(fmaxf(n.floatValue, 0), 1));
             ggLog(@"runtime tint %.2f", ggLiveTint());
         });
-        ggSwizzleLibraries();
-        gActive = YES;
-        // Handshake with ggapp: this shader understands the app's recipe codes (|preserve_hue| >= 2048). ggapp only writes
-        // 27 values into the filter when state = 2. The token is kept for the lifetime of the process.
-        static int abiToken;
-        const char *abiName = getenv("GG_ABI_NAME") ?: "com.goldengate.glass.abi";
-        if (notify_register_check(abiName, &abiToken) == NOTIFY_STATUS_OK) notify_set_state(abiToken, 2);
+        gActive = ggSwizzleLibraries() > 0;
+        if (!gActive) {
+            ggFeature(@"glassShaders", @"MTLLibrary swizzle failed");
+            ggFeature(@"highlightSuppression", @"MTLLibrary swizzle failed");
+        } else if (!gConstantAccessorsOK) ggFeature(@"highlightSuppression", @"constantAccessors off");
         ggLog(@"enabled (tint %.2f, pixelLength %.2f, shader %@, app ABI 2)", gTint, gPixelLength, gSource);
     }
 }

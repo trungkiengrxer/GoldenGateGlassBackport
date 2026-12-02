@@ -1,5 +1,5 @@
 // GGApp loader: runs in the dylib constructor (loaded via DYLD_INSERT_LIBRARIES into GUI apps).
-// Enabled only when: build 25G72 x86_64; the process is an .app bundle (or a UI .appex, GGApp.appex) with a bundle ID;
+// Enabled only when: x86_64; the process is an .app bundle (or a UI .appex, GGApp.appex) with a bundle ID;
 // global defaults have no GGApp.disable = YES; the bundle ID is not in the default list or GGApp.exclude; the crash guard
 // has not excluded it. Then calls each part per global defaults key (default YES): GGApp.flex, GGApp.trafficLights,
 // GGApp.pocket, GGApp.toolbarPress, GGApp.sidebar, GGApp.windowCorners, GGApp.menuGlass (GGApp.sidebarGlass default NO).
@@ -8,7 +8,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
-#include <sys/sysctl.h>
+#import "Checks.h"
 #include <sys/mman.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
@@ -28,16 +28,83 @@ void ggLog(NSString *fmt, ...) {
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"%@ %@[%d] %@\n", [NSDate date], gBid ?: @"?", getpid(), msg];
     NSString *path = [gLogDir stringByAppendingPathComponent:@"ggapp.log"];
-    @synchronized ([NSFileManager class]) {
-        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!h) { [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil]; h = [NSFileHandle fileHandleForWritingAtPath:path]; }
-        [h seekToEndOfFile];
-        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [h closeFile];
-    }
+    // Independent processes also append feature lines to this file. Never seek on a separate descriptor.
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
 }
 
 void gg_log_c(const char *s) { ggLog(@"%@", @(s)); }   // %s uses the system encoding and breaks non-ASCII text
+
+void gg_feature_log(const char *feature, BOOL on, const char *reason) {
+    if (!gLogDir) return;
+    NSString *line = [NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(),
+                      feature, on ? "on" : "off", on ? "checks passed" : reason];
+    NSString *path = [gLogDir stringByAppendingPathComponent:@"ggapp.log"];
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
+}
+
+static BOOL checkFailed(const char *feature, NSString *reason) {
+    gg_feature_log(feature, NO, reason.UTF8String);
+    return NO;
+}
+
+BOOL ggCheckMethod(const char *feature, const char *cls, const char *selector, const char *encoding, BOOL classMethod) {
+    Class c = NSClassFromString(@(cls));
+    Method m = c ? (classMethod ? class_getClassMethod(c, sel_registerName(selector))
+                               : class_getInstanceMethod(c, sel_registerName(selector))) : NULL;
+    const char *actual = m ? method_getTypeEncoding(m) : NULL;
+    if (actual && strcmp(actual, encoding) == 0) return YES;
+    return checkFailed(feature, [NSString stringWithFormat:@"%s %s expected %s, got %s", cls, selector, encoding, actual ?: "missing"]);
+}
+
+BOOL ggCheckIvar(const char *feature, const char *cls, const char *name, const char *encoding) {
+    Class c = NSClassFromString(@(cls));
+    Ivar iv = c ? class_getInstanceVariable(c, name) : NULL;
+    const char *actual = iv ? ivar_getTypeEncoding(iv) : NULL;
+    ptrdiff_t offset = iv ? ivar_getOffset(iv) : -1;
+    // Swift-realized ivars may move. Consumers use the runtime offset, never a pre-realization cell.
+    if (actual && strcmp(actual, encoding) == 0 && offset >= (ptrdiff_t)sizeof(void *)
+        && offset % sizeof(void *) == 0 && (size_t)offset + sizeof(void *) <= class_getInstanceSize(c)) return YES;
+    return checkFailed(feature, [NSString stringWithFormat:@"%s.%s ivar type/bounds mismatch", cls, name]);
+}
+
+BOOL ggCheckSymbol(const char *feature, const char *symbol) {
+    return dlsym(RTLD_DEFAULT, symbol) != NULL || checkFailed(feature, [@"missing symbol " stringByAppendingString:@(symbol)]);
+}
+
+// Build inventory is complete (app.tsv A05.all453LinkedImports.exportSet). Only consuming types are checked here.
+extern const char *const gg_spi_syms[];
+BOOL ggCheckSPI(const char *feature, const char *typeName) {
+    for (size_t i = 0; gg_spi_syms[i]; i++)
+        if (strstr(gg_spi_syms[i], typeName) && !ggCheckSymbol(feature, gg_spi_syms[i])) return NO;
+    return YES;
+}
+
+typedef struct { const void *metadata; uintptr_t state; } GGMetaResponse;
+BOOL ggCheckVWT(const char *feature, const char *accessor, size_t size, size_t stride) {
+    GGMetaResponse (*f)(uintptr_t) = dlsym(RTLD_DEFAULT, accessor);
+    const void *meta = f ? f(0).metadata : NULL;
+    const uint8_t *vwt = meta ? ((const uint8_t *const *)meta)[-1] : NULL;
+    if (vwt && *(const size_t *)(vwt + 0x40) == size && *(const size_t *)(vwt + 0x48) == stride) return YES;
+    return checkFailed(feature, [NSString stringWithFormat:@"%s VWT expected %zu/%zu", accessor, size, stride]);
+}
+
+BOOL ggCheckProtocol(const char *feature, const char *symbol, uint32_t signatures, uint32_t requirements, const uint32_t *flags) {
+    const uint8_t *p = dlsym(RTLD_DEFAULT, symbol);
+    if (!p || *(const uint32_t *)(p + 12) != signatures || *(const uint32_t *)(p + 16) != requirements)
+        return checkFailed(feature, [NSString stringWithFormat:@"%s protocol requirement count", symbol]);
+    for (uint32_t i = 0; i < requirements; i++)
+        if (*(const uint32_t *)(p + 24 + signatures * 12 + i * 8) != flags[i])
+            return checkFailed(feature, [NSString stringWithFormat:@"%s protocol requirement %u flags/order", symbol, i]);
+    return YES;
+}
+
+BOOL ggCheckRequirement(const char *feature, const char *protocol, const char *requirement, uint32_t index) {
+    const uint8_t *p = dlsym(RTLD_DEFAULT, protocol), *r = dlsym(RTLD_DEFAULT, requirement);
+    if (p && r && r == p + 24 + *(const uint32_t *)(p + 12) * 12 + index * 8) return YES;
+    return checkFailed(feature, [NSString stringWithFormat:@"%s requirement order", requirement]);
+}
 
 BOOL ggSettingDefault(NSString *key, BOOL def) {
     id v = gSettings[key];
@@ -114,13 +181,6 @@ int gg_patch_got(const char *imageSuffix, void *target, void *replacement) {
     return n;
 }
 
-static NSString *buildVersion(void) {
-    const char *fake = getenv("GG_FAKE_BUILD");
-    if (fake) return @(fake);
-    char b[32] = {0}; size_t len = sizeof b;
-    return sysctlbyname("kern.osversion", b, &len, NULL, 0) == 0 ? @(b) : @"";
-}
-
 static NSString *guardPath(NSString *ext) {
     return [[gLogDir stringByAppendingPathComponent:@"guard"] stringByAppendingPathComponent:[gBid stringByAppendingPathExtension:ext]];
 }
@@ -174,44 +234,42 @@ static BOOL crashGuardTrips(void) {
     return NO;
 }
 
-static void callInstall(const char *name) {
+static void callInstall(const char *feature, const char *name, BOOL enabled) {
+    if (!enabled) { gg_feature_log(feature, NO, "disabled in settings"); return; }
     void (*f)(void) = dlsym(RTLD_SELF, name);
-    if (f) f(); else ggLog(@"missing %s, skipping", name);
-}
-
-/// SwiftUI/SwiftUICore symbols the dylib uses (generated by build.sh from nm -u, NULL terminated). Weak linked, so a
-/// missing symbol does not make dyld stop the app; checked here before running the Swift parts that use SPI.
-extern const char *const gg_spi_syms[];
-
-static BOOL spiComplete(void) {
-    for (int i = 0; gg_spi_syms[i]; i++)
-        if (!dlsym(RTLD_DEFAULT, gg_spi_syms[i])) { ggLog(@"missing SPI symbol %s: flex and traffic lights disabled", gg_spi_syms[i]); return NO; }
-    return YES;
+    if (f) f(); else checkFailed(feature, [NSString stringWithFormat:@"missing installer %s", name]);
 }
 
 /// Installs the parts per settings. Safe to call again (each part skips itself if already installed).
 void gg_install_all(void) {
-    static int spi = -1;
-    if (spi < 0) spi = spiComplete();
-    if (spi && ggSetting(@"GGApp.flex")) callInstall("gg_flex_install");
-    if (spi && ggSetting(@"GGApp.trafficLights")) callInstall("gg_wc_install");
-    if (ggSetting(@"GGApp.pocket")) callInstall("gg_pocket_install");
-    if (ggSetting(@"GGApp.toolbarPress")) callInstall("gg_toolbar_press_install");   // no SwiftUI SPI
-    if (ggSetting(@"GGApp.sidebar")) callInstall("gg_sidebar_install");              // sidebar 27 (GGApp.sidebarGlass off by default)
-    if (ggSetting(@"GGApp.windowCorners")) callInstall("gg_corners_install");        // 27 window corner radius
-    if (ggSetting(@"GGApp.menuGlass")) callInstall("gg_menu_glass_install");         // 27 interactive menu glass (MenuGlass.swift)
-    if (ggSetting(@"GGApp.appex")) callInstall("gg_appex_env_install");             // inject the loader into extensions the host app launches
-    if (ggSetting(@"GGApp.settingsSlider")) callInstall("gg_settings_slider_install"); // 27 Liquid Glass slider in the Appearance pane
-    if (ggSetting(@"GGApp.voiceMemosWaveform")) callInstall("gg_voicememos_install"); // Voice Memos waveform for GGIsland (Voice Memos only)
+    callInstall("flex", "gg_flex_install", ggSetting(@"GGApp.flex"));
+    if (!ggSetting(@"GGApp.flex")) gg_feature_log("flexGlassButton", NO, "flex disabled in settings");
+    callInstall("trafficLights", "gg_wc_install", ggSetting(@"GGApp.trafficLights"));
+    callInstall("pocket", "gg_pocket_install", ggSetting(@"GGApp.pocket"));
+    callInstall("toolbarPress", "gg_toolbar_press_install", ggSetting(@"GGApp.toolbarPress"));
+    // Sidebar subfeatures check independently, even when the AppKit sidebar contract fails.
+    callInstall("sidebar", "gg_sidebar_install", ggSetting(@"GGApp.sidebar"));
+    callInstall("windowCorners", "gg_corners_install", ggSetting(@"GGApp.windowCorners"));
+    callInstall("menuGlass", "gg_menu_glass_install", ggSetting(@"GGApp.menuGlass"));
+    callInstall("appex", "gg_appex_env_install", ggSetting(@"GGApp.appex"));
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Appearance-Settings.extension"])
+        callInstall("settingsSlider", "gg_settings_slider_install", ggSetting(@"GGApp.settingsSlider"));
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.VoiceMemos"])
+        callInstall("voiceMemosWaveform", "gg_voicememos_install", ggSetting(@"GGApp.voiceMemosWaveform"));
     if (ggSetting(@"GGApp.legibility")) {   // 27 slider path (GGLegibility.dylib in the same directory)
         Dl_info me;
         if (dladdr((const void *)gg_install_all, &me) && me.dli_fname) {
             NSString *p = [[@(me.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"GGLegibility.dylib"];
             void *h = dlopen(p.fileSystemRepresentation, RTLD_NOW);
             void (*f)(void) = h ? dlsym(h, "gg_legibility_install") : NULL;
-            if (f) f(); else ggLog(@"cannot load %@: %s", p, dlerror() ?: "missing gg_legibility_install");
+            if (f) f(); else {
+                const char *error = dlerror() ?: "missing gg_legibility_install";
+                ggLog(@"cannot load %@: %s", p, error);
+                gg_feature_log("legibility", NO, error);
+                gg_feature_log("appRecipes", NO, "legibility library unavailable");
+            }
         }
-    }
+    } else { gg_feature_log("legibility", NO, "disabled in settings"); gg_feature_log("appRecipes", NO, "legibility disabled in settings"); }
 }
 
 static NSArray *kDefaultExclude(void) {
@@ -226,7 +284,6 @@ __attribute__((constructor)) static void ggAppInit(void) {
 #if !defined(__x86_64__)
         gState = "inactive:arch"; return;
 #endif
-        if (![buildVersion() isEqualToString:@"25G72"]) { gState = "inactive:build"; return; }
         NSBundle *mb = [NSBundle mainBundle];
         gBid = mb.bundleIdentifier;
         // .appex: UI panes only (the stage 1 loader already filtered by extension point); GGApp.appex turns it off separately.

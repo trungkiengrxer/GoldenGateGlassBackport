@@ -153,5 +153,12 @@ private var menuGlassInstalled = false
 @_cdecl("gg_menu_glass_install") public func ggMenuGlassInstall() {
     guard !menuGlassInstalled else { return }
     menuGlassInstalled = true
+    // app.tsv A56/A57, rows 59/314.
+    guard ggCheckMethod("menuGlass", "NSMenuTrackingSession", "handleEvent:", "c24@0:8@16", false),
+          ggCheckMethod("menuGlass", "NSGlassEffectView", "cornerRadius", "d16@0:8", false) else { return }
+    guard NSClassFromString("NSPopupMenuWindow") != nil else {
+        ggFeatureLog("menuGlass", false, "missing class NSPopupMenuWindow"); return
+    }
     GGMenuGlassDriver.shared.install()
+    ggFeatureLog("menuGlass", true, "checks passed")
 }

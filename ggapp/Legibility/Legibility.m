@@ -11,8 +11,29 @@
 #import <notify.h>
 #import <dlfcn.h>
 #import <math.h>
+#include <fcntl.h>
+#include <unistd.h>
 #import "Legibility.h"
 #import "Recipe27.h"
+
+void gg_legibility_feature(const char *name, BOOL on, const char *reason) {
+    const char *home = getenv("GG_HOME");
+    NSString *dir = [(home ? @(home) : NSHomeDirectory()) stringByAppendingPathComponent:@"Library/Logs/GoldenGate"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *line = [NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(), name,
+                      on ? "on" : "off", on ? "checks passed" : reason];
+    int fd = open([dir stringByAppendingPathComponent:@"ggapp.log"].fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
+}
+
+BOOL gg_legibility_method(const char *feature, const char *cls, const char *sel, const char *encoding, BOOL meta) {
+    Class c = NSClassFromString(@(cls));
+    Method m = c ? (meta ? class_getClassMethod(c, sel_registerName(sel)) : class_getInstanceMethod(c, sel_registerName(sel))) : NULL;
+    const char *actual = m ? method_getTypeEncoding(m) : NULL;
+    if (actual && strcmp(actual, encoding) == 0) return YES;
+    NSString *reason = [NSString stringWithFormat:@"%s %s expected %s, got %s", cls, sel, encoding, actual ?: "missing"];
+    gg_legibility_feature(feature, NO, reason.UTF8String); return NO;
+}
 
 int32_t gg_tint_encode(float a, int32_t flag) {
     float c = fminf(fmaxf(isnan(a) ? 0.5f : a, 0), 1);
@@ -301,14 +322,26 @@ void gg_legibility_recommit(void) {
 // on SLSCoordinatedLocalNotificationCenter.
 
 typedef void (*GGNotifyProc)(uint32_t type, void *data, uint32_t len, void *ctx);
-extern int32_t SLSRegisterNotifyProc(GGNotifyProc proc, uint32_t type, void *ctx);
-extern NSNotificationCenter *SLSCoordinatedLocalNotificationCenter(void);
-extern mach_port_t SLSCopyCoordinatedDistributedNotificationFencePort(void);
-extern int32_t SLSMainConnectionID(void);
+static int32_t (*SLSRegisterNotifyProc)(GGNotifyProc proc, uint32_t type, void *ctx);
+static NSNotificationCenter *(*SLSCoordinatedLocalNotificationCenter)(void);
+static mach_port_t (*SLSCopyCoordinatedDistributedNotificationFencePort)(void);
+static int32_t (*SLSMainConnectionID)(void);
 // Returns no error code (26.6 0x7ff80955c0d5 ends with coorddistnote_epilogue): on rejection it calls completion inside the
 // call; on success it calls it when WindowServer reports done (CGSNotificationType 0x529).
-extern void SLSPostCoordinatedDistributedNotificationFenced(int32_t cid, uint32_t type, mach_port_t fence,
-                                                            void (^completion)(void), double timeout);
+static void (*SLSPostCoordinatedDistributedNotificationFenced)(int32_t cid, uint32_t type, mach_port_t fence,
+                                                              void (^completion)(void), double timeout);
+
+static BOOL ggResolveSkyLight(void) {
+    // app.tsv A68 rows 79-83/409: C contracts checked offline on all 10 builds.
+    dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    SLSRegisterNotifyProc = dlsym(RTLD_DEFAULT, "SLSRegisterNotifyProc");
+    SLSCoordinatedLocalNotificationCenter = dlsym(RTLD_DEFAULT, "SLSCoordinatedLocalNotificationCenter");
+    SLSCopyCoordinatedDistributedNotificationFencePort = dlsym(RTLD_DEFAULT, "SLSCopyCoordinatedDistributedNotificationFencePort");
+    SLSMainConnectionID = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    SLSPostCoordinatedDistributedNotificationFenced = dlsym(RTLD_DEFAULT, "SLSPostCoordinatedDistributedNotificationFenced");
+    return SLSRegisterNotifyProc && SLSCoordinatedLocalNotificationCenter && SLSCopyCoordinatedDistributedNotificationFencePort
+        && SLSMainConnectionID && SLSPostCoordinatedDistributedNotificationFenced;
+}
 
 static NSString *const kCoordName = @"kSLSCoordinatedGlassAppearanceSettingsChangeNotificationName";
 static const uint32_t kGlassAppearanceType = 12, kCoordNotifyType = 0x528;
@@ -317,6 +350,7 @@ static void ggCoordProc(uint32_t type, void *data, uint32_t len, void *ctx) {
     if (!data || len < 4) return;
     uint32_t kind; memcpy(&kind, data, 4);
     if (kind != kGlassAppearanceType) return;
+    if (!ggResolveSkyLight()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         [SLSCoordinatedLocalNotificationCenter() postNotificationName:kCoordName object:nil];
     });
@@ -327,6 +361,7 @@ void gg_legibility_test_receive(const void *data, uint32_t len) { ggCoordProc(kC
 /// Like AppKit 27 block 0x18b4c4ee8: re-read, on change post the 27 notification and recommit; entangle: tie the commit to
 /// the coordinated notification fence (only when AppKit is present).
 static void ggApply(BOOL entangle) {
+    if (!ggResolveSkyLight()) return;
     if (gg_legibility_needs_update()) {
         [[NSNotificationCenter defaultCenter] postNotificationName:@"NSGlassEffectDiffusionDidChangeNotification" object:nil];
         gg_legibility_recommit();
@@ -360,6 +395,7 @@ static void ggWriteTint(float a, bool reset) {
 /// Posts a type 12 coordinated notification with a fence (AppKit 27 0x18b4c4f80).
 static int ggPostCoordinated(void (^completion)(int err)) {
     if (getenv("GG_TINT_NOPOST")) { if (completion) completion(0); return 0; }
+    if (!ggResolveSkyLight()) { if (completion) completion(-1); return -1; }
     id fence = [NSClassFromString(@"CAFenceHandle") performSelector:@selector(newFenceFromDefaultServer)];
     mach_port_t port = fence ? ((mach_port_t (*)(id, SEL))objc_msgSend)(fence, NSSelectorFromString(@"copyPort")) : MACH_PORT_NULL;
     // The block running on this same thread before the function returns = WindowServer rejected it (e.g. type 12 while unpatched).
@@ -397,6 +433,24 @@ const char *gg_legibility_state(void) { return gLegState; }
 void gg_legibility_install(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *feature = dlsym(RTLD_DEFAULT, "gg_log_c") ? "legibility" : "systemUI";
+        // app.tsv A60/A64/A65/A69/A70, rows 72-76/318/322.
+        if (!ggResolveSkyLight()) {
+            gLegState = "inactive:contracts";
+            gg_legibility_feature(feature, NO, "missing SkyLight symbol");
+            gg_legibility_feature("appRecipes", NO, "legibility checks failed"); return;
+        }
+        if (!gg_legibility_method(feature, "CALayer", "setFilters:", "v24@0:8@16", NO)
+            || !gg_legibility_method(feature, "CAFilter", "filterWithType:", "@24@0:8@16", YES)
+            || !gg_legibility_method(feature, "CAFilter", "type", "@16@0:8", NO)
+            || !gg_legibility_method(feature, "CAFilter", "name", "@16@0:8", NO)
+            || !gg_legibility_method(feature, "CAContext", "allContexts", "@16@0:8", YES)
+            || !gg_legibility_method(feature, "CAFenceHandle", "newFenceFromDefaultServer", "@16@0:8", YES)
+            || !gg_legibility_method(feature, "CAFenceHandle", "copyPort", "I16@0:8", NO)
+            || !gg_legibility_method(feature, "CAFenceHandle", "invalidate", "v16@0:8", NO)
+            || (NSClassFromString(@"NSApplication") && !gg_legibility_method(feature, "NSCGSWindow", "entangleUpdateOnFenceRight:", "v20@0:8{_mach_right_send=I}16", YES))) {
+            gLegState = "inactive:contracts"; gg_legibility_feature("appRecipes", NO, "legibility checks failed"); return;
+        }
         gLegState = "installed";
         gg_legibility_current();
         Method m = class_getInstanceMethod([CALayer class], @selector(setFilters:));
@@ -413,6 +467,7 @@ void gg_legibility_install(void) {
         for (NSString *name in @[@"NSApplicationDidBecomeActiveNotification", @"NSWindowDidChangeOcclusionStateNotification"])
             [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil queue:nil
                                                           usingBlock:^(NSNotification *n) { ggApply(NO); }];
+        gg_legibility_feature(feature, YES, "checks passed");
     });
 }
 
@@ -437,6 +492,10 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         // ControlCenter also runs the macOS 27 Dynamic Island (GGIsland.dylib, island/); GGIsland has its own kill switch.
         BOOL loadIsland = strstr(exe, "/ControlCenter.app/Contents/MacOS/") && (island ? [island boolValue] : YES) && !disabled;
         gLegState = on ? "installed" : "systemui:off";
+        if (!on && !disabled) {
+            gg_legibility_feature("systemUI", NO, "disabled in settings");
+            gg_legibility_feature("appRecipes", NO, "systemUI disabled in settings");
+        }
         if (on || loadIsland) {
             // Crash guard (system processes do not go through GGApp): counts launches that did not live past 60 s; at 3
             // it stops installing. Same guard directory as GGApp, cleared by `ggapp on`.

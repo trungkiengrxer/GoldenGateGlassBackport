@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "Checks.h"
 
 BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig);
 void ggLog(NSString *fmt, ...);
@@ -130,8 +131,20 @@ void gg_voicememos_install(void) {
     static BOOL done;
     if (done || ![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.VoiceMemos"]) return;
     done = YES;
+    // app.tsv A82-A92, rows 84-94: exact recorder, processor and range ABI.
+    if (!ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "activityWaveformProcessor", "@16@0:8", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "setActivityWaveformProcessor:", "v24@0:8@16", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "monitorRecordingTime:duration:", "c32@0:8o^d16o^d24", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "stopRecording", "c16@0:8", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "prepareToProcessWithFormat:audioTime:punchInTime:", "v40@0:8@16@24d32", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "availableRangeEnd", "d16@0:8", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "recordingStartTime", "d16@0:8", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "punchInTime", "d16@0:8", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformDataProvider", "initWithWaveformProcessor:", "@24@0:8@16", NO)
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformDataProvider", "amplitudeForSliceWithTimeRange:fullTimeRangeSampled:", "d40@0:8{?=dd}16*32", NO)) return;
     BOOL a = ggSwizzle(NSClassFromString(@"VMAudioRecorderImp"), sel_registerName("activityWaveformProcessor"), (IMP)hProcessor, &oProcessor);
     BOOL b = ggSwizzle(NSClassFromString(@"RCActivityWaveformProcessor"), sel_registerName("prepareToProcessWithFormat:audioTime:punchInTime:"),
                        (IMP)hPrepare, &oPrepare);
     ggLog(@"voice memos activity: processor %d prepare %d", a, b);
+    gg_feature_log("voiceMemosWaveform", a && b, "Voice Memos swizzle failed");
 }

@@ -2,7 +2,7 @@
 # and publishes the package as a GitHub Release when a tag v* is pushed.
 #
 # Most of the test suite (ggapp/tests/run-tests.sh, abi.sh, app.sh, ggglass/tests/run-tests.sh, glass-harness) needs
-# macOS 26.6 build 25G72, a GPU or a logged-in GUI session, so it only runs on a real target machine.
+# macOS 26.5 to 26.x, a GPU or a logged-in GUI session, so it only runs on a real target machine.
 name: build
 
 on:
@@ -35,6 +35,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export GG_VERSION="${GITHUB_REF_NAME#v}"; fi
           ggapp/build.sh
           ggglass/build.sh
+          island/build.sh
           installer/build.sh
 
       - name: Tests (host independent)
@@ -42,6 +43,9 @@ jobs:
           installer/tests/run.sh
           ggapp/tests/cli.sh
           ggglass/tests/cli.sh
+          ggglass/tests/offline.sh
+          ggapp/tests/offline.sh
+          python3 island/tests/multi-build-offline-test.py
 
       - uses: actions/upload-artifact@v4
         with:

@@ -270,5 +270,15 @@ private var toolbarPressInstalled = false
 @_cdecl("gg_toolbar_press_install") public func ggToolbarPressInstall() {
     guard !toolbarPressInstalled else { return }
     toolbarPressInstalled = true
+    // app.tsv A58/A59/A64, rows 316/399/77/78/332.
+    guard ggCheckMethod("toolbarPress", "NSToolbarPlatterView", "containedItems", "@16@0:8", false),
+          ggCheckMethod("toolbarPress", "NSToolbarItem", "_itemViewer", "@16@0:8", false),
+          ggCheckMethod("toolbarPress", "CAPresentationModifier", "initWithKeyPath:initialValue:additive:", "@36@0:8@16@24c32", false),
+          ggCheckMethod("toolbarPress", "CAPresentationModifier", "setValue:", "v24@0:8@16", false),
+          ggCheckMethod("toolbarPress", "CALayer", "addPresentationModifier:", "v24@0:8@16", false) else { return }
+    guard NSClassFromString("CASDFElementLayer") != nil else {
+        ggFeatureLog("toolbarPress", false, "missing class CASDFElementLayer"); return
+    }
     GGToolbarPressDriver.shared.install()
+    ggFeatureLog("toolbarPress", true, "checks passed")
 }

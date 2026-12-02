@@ -7,6 +7,7 @@
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
+#include "../Sources/GGGlass/SkyLightTable.h"
 
 static id<MTLRenderPipelineState> gLastPipeline;
 
@@ -87,11 +88,20 @@ static void encodeUniforms(id<MTLDevice> dev, id<MTLRenderPipelineState> pso) {
 
 int main(void) {
     @autoreleasepool {
+        if (getenv("GG_HOST_NO_REQUEST")) { puts("load-only=ok"); return 0; }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         NSURL *url = [NSURL fileURLWithPath:@"/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib"];
         NSError *e = nil;
         id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&e];
         if (!lib) { printf("lib=fail\n"); return 1; }
+        void (*installFault)(id) = dlsym(RTLD_DEFAULT, "gg_install_reflection_fault");
+        if (installFault) installFault(dev);
+        if (getenv("GG_HOST_FIXED_FIRST")) {
+            MTLFunctionConstantValues *values = [MTLFunctionConstantValues new]; BOOL generic = YES;
+            [values setConstantValue:&generic type:MTLDataTypeBool atIndex:0];
+            id<MTLFunction> fixed = [lib newFunctionWithName:@"fixed_frag_lph_cph" constantValues:values error:nil];
+            printf("fixedfirst=%s\n", fixed.name.UTF8String);
+        }
         // GG_HOST_WARM: like right after WindowServer starts. The first request (glass_background_lph) starts loading the
         // library and the warm-up; wait for the log in GG_STATE to report "warm-up done" (up to 60 s), then time requests for
         // the 7 remaining glass functions as when opening the Dock/Control Center. Prints warm=<slowest ms> and the names received.
@@ -150,6 +160,8 @@ int main(void) {
         [kcv setConstantValue:&kfFn type:MTLDataTypeUChar atIndex:28];
         id<MTLFunction> kf = [lib newFunctionWithName:@"fixed_frag_lph_cph" constantValues:kcv error:&e];
         printf("kf=%s pipeline=%s\n", kf.name.UTF8String, pipelineOK(dev, lib, kf, @"fixed_vert_lph_spc").UTF8String);
+        id<MTLFunction> unknownFixed = [lib newFunctionWithName:@"fixed_frag_unverified" constantValues:kcv error:nil];
+        printf("unknownfixed=%s\n", (unknownFixed.name ?: @"nil").UTF8String);
         MTLFunctionConstantValues *ncv = [MTLFunctionConstantValues new];
         [ncv setConstantValue:&kfFn type:MTLDataTypeUChar withName:@"fc_texture_function"];
         printf("kfname=%s\n", [lib newFunctionWithName:@"fixed_frag_lph_cph" constantValues:ncv error:&e].name.UTF8String);
@@ -215,8 +227,11 @@ int main(void) {
         Dl_info sky = {0};
         if (getenv("GG_HOST_DUMP_MIG") && dladdr(dlsym(RTLD_DEFAULT, "SLSMainConnectionID"), &sky) && sky.dli_fbase) {
             {
+                const GGSkyLightProfile *profile = NULL;
+                const uint8_t *text, *dc; size_t ts, ds;
+                if (!ggSkyLightSegments(sky.dli_fbase, &profile, &text, &ts, &dc, &ds)) { puts("migcell=unknown"); return 1; }
                 void (**cell)(mach_msg_header_t *, mach_msg_header_t *) =
-                    (void *)(0x7ff840ae72b8ULL + ((intptr_t)sky.dli_fbase - (intptr_t)0x7ff8091fd000));
+                    (void *)(dc + profile->cell);
                 Dl_info di = {0};
                 dladdr((const void *)*cell, &di);
                 printf("migcell=%s\n", di.dli_fname && strstr(di.dli_fname, "GGGlass") ? "GGGlass" : "SkyLight");
@@ -234,6 +249,8 @@ int main(void) {
                 printf("mig3=%d mig12=%d migbad=%d mig12calls=%d\n", rc[0], rc[1], rc[2], calls ? *calls : -1);
             }
         }
+        int (*unchanged)(void) = dlsym(RTLD_DEFAULT,"gg_test_mig_cell_unchanged");
+        if (unchanged) printf("fault-mig-cell=%s\n",unchanged() == 1 ? "unchanged" : "changed");
         // Keep the process alive (like a long-running WindowServer) to test the dylib's appearance tracking.
         if (getenv("HOST_WAIT")) sleep((unsigned)atoi(getenv("HOST_WAIT")));
     }

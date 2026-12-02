@@ -9,11 +9,11 @@ struct ContentView: View {
         Form {
             Section("Status") {
                 StatusRow(ok: store.problem == nil, title: "This Mac",
-                          detail: store.problem ?? "macOS 26.6 (25G72), Intel, SIP and AMFI off")
+                          detail: store.problem ?? "macOS 26.5 to 26.x, Intel, SIP and AMFI off")
                 StatusRow(ok: store.daemonRunning && store.agentRunning, title: "Background helpers",
                           detail: store.daemonRunning && store.agentRunning ? "Running" : "Not running. Reinstall or restart your Mac.")
                 StatusRow(ok: store.glassActive, title: "WindowServer",
-                          detail: store.glassActive ? "Glass shaders loaded" : "Glass shaders not loaded. Restart your Mac.")
+                          detail: store.glassActive ? "GGGlass loaded" : "GGGlass not loaded. Restart your Mac.")
                 StatusRow(ok: store.sessionOn, title: "This session",
                           detail: store.sessionOn ? "App effects on" : "App effects off. Log out and back in.")
                 HStack {
@@ -27,6 +27,21 @@ struct ContentView: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
+            }
+            Section {
+                if store.glassFeatures.isEmpty && store.appFeatures.isEmpty && store.islandFeatures.isEmpty {
+                    Text("No feature status logged yet.").foregroundStyle(.secondary)
+                }
+                ForEach([("GGGlass", store.glassFeatures), ("GGApp", store.appFeatures), ("GGIsland", store.islandFeatures)], id: \.0) { group in
+                    ForEach(group.1, id: \.name) { feature in
+                        StatusRow(ok: feature.active, title: "\(group.0): \(feature.name)",
+                                  detail: "Last reported \(feature.active ? "on" : "off") (\(feature.reportedAt.formatted())): \(feature.reason)")
+                    }
+                }
+            } header: {
+                Text("Features")
+            } footer: {
+                Text("Reports describe the last feature check, not whether an app is still running.").foregroundStyle(.secondary)
             }
             Section {
                 ForEach(effects, id: \.key) { effect in

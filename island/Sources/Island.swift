@@ -2,6 +2,16 @@
 // CAShapeLayers and drives it from a display link that is paused whenever nothing moves.
 import AppKit
 import QuartzCore
+import ObjectiveC
+
+func keylineBackdropFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+    // island.tsv I14 CABackdropLayer named methods rows 19-24 and inherited CALayer init row 339.
+    ggMethodsFailure(classes("CABackdropLayer"), [
+        ("init", "@16@0:8"), ("windowServerAware", "c16@0:8"), ("setWindowServerAware:", "v20@0:8c16"),
+        ("groupName", "@16@0:8"), ("setGroupName:", "v24@0:8@16"),
+        ("groupNamespace", "@16@0:8"), ("setGroupNamespace:", "v24@0:8@16")
+    ])
+}
 
 /// centerHUD.transitions.contentBlurRadius.
 private let contentBlurRadius = 16.666
@@ -432,7 +442,8 @@ final class IslandPanel: NSPanel {
     /// windowServerAware alone nothing is captured: the copy only showed while the window committed every frame and
     /// read black in ControlCenter once it stopped (ring #262626 over the menu bar after each show).
     let keyLineBackdrop: CALayer? = {
-        guard let b = (NSClassFromString("CABackdropLayer") as? CALayer.Type)?.init() else { return nil }
+        guard keylineBackdropFailure() == nil,
+              let b = (NSClassFromString("CABackdropLayer") as? CALayer.Type)?.init() else { return nil }
         b.setValue(true, forKey: "windowServerAware")
         b.setValue("NSCGSWindowBehindWindowCaptureBackdropGroup", forKey: "groupName")
         b.setValue("hostingNamespacedContext", forKey: "groupNamespace")

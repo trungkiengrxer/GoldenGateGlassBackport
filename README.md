@@ -1,20 +1,22 @@
 # GoldenGateGlassBackport
 
-Backports the Liquid Glass of macOS 27 (Golden Gate) to macOS 26.6 Tahoe (build 25G72) on Intel x86_64 Macs.
+Backports the Liquid Glass of macOS 27 (Golden Gate) to macOS Tahoe 26.5 and later 26.x releases (before 27) on Intel x86_64 Macs.
 
 ## Read this first
 
 - **Risky by design.** This project runs unsigned code inside WindowServer and inside your apps, on a system with SIP and AMFI off. A bug can crash WindowServer, log you out, or leave you unable to log in. Use it on a machine you can recover, keep a backup, and do not use it on a machine you depend on.
-- **One exact system only:** macOS 26.6 build **25G72**, Intel Mac (x86_64), System Integrity Protection with **Filesystem Protections disabled**, AMFI disabled (`amfi_get_out_of_my_way=1` in `boot-args`). The patches depend on private symbols and memory layouts of that build; the installer and the app check every condition and refuse to run otherwise. Apple Silicon and other macOS builds are not supported.
+- **Supported systems:** macOS **26.5 to 26.x (before 27)**, Intel Mac (x86_64), System Integrity Protection with **Filesystem Protections disabled**, AMFI disabled (`amfi_get_out_of_my_way=1` in `boot-args`). The installer and management app check these requirements. Each component checks the private contracts used by each feature; a failed check disables that feature and logs the reason. Apple Silicon and macOS 27 are not supported.
 - **Unsigned package.** `GoldenGateGlass.pkg` is not signed or notarized, so macOS blocks it on first open (see [Install](#install)).
 - **Emergency off switch:** create `/Users/Shared/GoldenGate/disable` and restart; WindowServer then starts without GGGlass. If you cannot log in, create that file from Recovery (on the Data volume) or over SSH. GGGlass also creates it by itself when WindowServer crashes repeatedly right after loading it, and ggapp stops loading into any app that keeps crashing.
 - **Not from Apple.** This is an independent project, not affiliated with, endorsed by, or supported by Apple Inc.
 
 ## Features
 
+Compatibility was checked statically against extracted Apple binaries from 26.5 (25F71), 26.5.1 (25F80), 26.5.2 (25F84), 26.6 (25G72), 26.6.1 (25G76), 26.6.2 (25G83), 26.7 (25G229), 26.7.1 (25G241), 26.7.2 (25G332), and 26.7.3 (25G342). Only 26.6 (25G72) has a local runtime test machine; the other builds are verified statically only. Later 26.x updates can enable features whose checks still pass. The optional `ToolbarControlGroupStyle` export is absent on 26.5.x; the existing toolbar-style fallback remains available.
+
 ### Glass rendering in WindowServer (GGGlass)
 
-Every glass surface on screen is drawn with the macOS 27 glass algorithm: GGGlass replaces the QuartzCore 26.6 glass shaders inside WindowServer with a port of the 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
+When its shader contracts match, GGGlass replaces the QuartzCore 26.x glass shaders inside WindowServer with a port of the macOS 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). Shader reflection is checked lazily before replacement. SkyLight patch sites use a 5-row table keyed by SkyLight LC_UUID, segment-relative offsets, and rel32-masked guards; an unknown UUID disables the dependent feature. The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
 
 ### In-app behavior (ggapp)
 
@@ -34,7 +36,7 @@ ggapp is loaded into GUI apps and brings over the macOS 27 behavior that lives i
 
 ### Management app (Golden Gate Glass)
 
-A small app in Applications shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. It has a switch for each effect, lists apps excluded after crashes (with "Allow Again"), opens the logs, turns everything off or on, and uninstalls.
+A small app in Applications shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its Features section shows each feature's last reported on/off status and reason, including reports from sandboxed apps and standalone system UI hosts. These reports describe the last check, not whether a host is still running. It has a switch for each effect, lists apps excluded after crashes (with "Allow Again"), opens the logs, turns everything off or on, and uninstalls.
 
 ## Install
 
@@ -68,7 +70,7 @@ The package installs everything outside the system volume (`/Library/GoldenGate`
 Requires Xcode 26 (swiftc, clang, actool and the Metal compiler; on Xcode 26 install the Metal toolchain with `xcodebuild -downloadComponent MetalToolchain`).
 
 ```bash
-ggapp/build.sh && ggglass/build.sh && installer/build.sh
+ggapp/build.sh && ggglass/build.sh && island/build.sh && installer/build.sh
 ```
 
 The package is written to `installer/build/GoldenGateGlass.pkg`.
@@ -89,7 +91,11 @@ ggglass/tests/run-tests.sh
 ggapp/tests/run-tests.sh
 ```
 
-The installer tests use a fake `launchctl` and temporary folders; they do not touch the running system. Most other tests need macOS 26.6 25G72; `ggapp/tests/app.sh` opens windows and `glass-harness/` needs a GPU (see [glass-harness/README.md](glass-harness/README.md)).
+```bash
+island/tests/run-tests.sh
+```
+
+The installer tests use a fake `launchctl` and temporary folders; they do not touch the running system. They also check eligibility from retained offline SystemVersion plists when available. Component offline checks are `ggglass/tests/offline.sh`, `ggapp/tests/offline.sh`, and `python3 island/tests/multi-build-offline-test.py`; they print SKIP and exit successfully when `apple-bin/` is absent, including in CI. Runtime suites are verified on the local macOS 26.6 25G72 machine; `ggapp/tests/app.sh` opens windows and `glass-harness/` needs a GPU (see [glass-harness/README.md](glass-harness/README.md)).
 
 ## Layout
 
@@ -97,6 +103,7 @@ The installer tests use a fake `launchctl` and temporary folders; they do not to
 |---|---|
 | `ggapp/` | In-app effects: `GGAppLoader.dylib` (the file `DYLD_INSERT_LIBRARIES` points to), `GGApp.dylib`, `GGLegibility.dylib`, the `ggapp` dev tool, tests |
 | `ggglass/` | `GGGlass.dylib` for WindowServer, the `ggglass` dev tool, tests |
+| `island/` | `GGIsland.dylib` for Control Center, the Island Activity API, tests |
 | `installer/` | `ggd` helper (LaunchDaemon and LaunchAgent), the Golden Gate Glass app, package scripts, uninstaller, tests |
 | `glass-harness/` | The macOS 27 glass shader port (`shaders/glass26_replica.metal`) and offline tools to render and compare glass states |
 | `abi/` | Glass ABI description of build 25G72 used by the harness |

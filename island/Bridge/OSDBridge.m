@@ -2,10 +2,54 @@
 // (_TtC16ControlCenterApp19SystemBannerService, selectors from `ipsw class-dump --arch x86_64`), reports each call to
 // gg_island_osd_sink (default: os_log, subsystem com.goldengate.island, category osd) and forwards it unchanged.
 // Inactive when the class is missing, when `defaults write com.goldengate.island disable -bool YES` is set, or with
-// GG_ISLAND_DISABLE in the environment (tests). A selector missing on another build is skipped and logged.
+// GG_ISLAND_DISABLE in the environment (tests). One missing/mismatched OSD selector disables that hook feature.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+
+extern void gg_island_log_feature(const char *, const char *) __attribute__((weak_import));
+static void feature(NSString *name, NSString *failure) {
+    if (gg_island_log_feature) gg_island_log_feature(name.UTF8String, failure.UTF8String);
+}
+
+static NSString *methodFailure(Class c, SEL selector, const char *encoding, BOOL classMethod) {
+    if (!c) return @"missing class";
+    Method m = classMethod ? class_getClassMethod(c, selector) : class_getInstanceMethod(c, selector);
+    if (!m) return [NSString stringWithFormat:@"missing selector %s.%s", class_getName(c), sel_getName(selector)];
+    if (strcmp(method_getTypeEncoding(m), encoding))
+        return [NSString stringWithFormat:@"wrong encoding %s.%s", class_getName(c), sel_getName(selector)];
+    return nil;
+}
+
+static NSString *osdFailure(Class c) {
+    if (!c) return @"missing class SystemBannerService";
+    // docs/multi-build/island.tsv 25G72 ControlCenter SystemBannerService rows 30-52, all ten builds.
+    const char *selectors[] = {
+        "showImage:onDisplayID:priority:msecUntilFade:", "showImage:onDisplayID:priority:msecUntilFade:withText:",
+        "showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:",
+        "showImageAtPath:onDisplayID:priority:msecUntilFade:withText:", "fadeClassicImageOnDisplay:",
+        "showFullScreenImage:onDisplayID:priority:msecToAnimate:", "showDisplayBrightness:value:max:isEnabled:",
+        "showKeyboardBrightness:max:isEnabled:", "showVolume:max:isEnabled:", "showMute:max:isEnabled:",
+        "showSmartRoutingConnected:", "showSmartRoutingConnectedWithUserInfo:", "showSmartRoutingConnected:batteryLevel:",
+        "showSmartRoutingReverseRoute:text:completion:", "showSmartRoutingReverseRouteWithUserInfo:text:completion:",
+        "showSmartRoutingLowBattery:productID:forCase:imageBundleIdentifier:imageName:batteryLevel:",
+        "removeSmartRoutingForEvent:", "showListeningModeChange:address:", "showAccessoryWithType:text:batteryLevel:",
+        "showAccessory:text:", "showAccessory:text:batteryLevel:", "showFocusMode:isOn:", "showLowBattery:"
+    };
+    const char *types[] = {
+        "v36@0:8q16I24I28I32", "v44@0:8q16I24I28I32@36", "v48@0:8q16I24I28I32I36I40c44",
+        "v44@0:8@16I24I28I32@36", "v20@0:8I16", "v36@0:8q16I24I28I32", "v40@0:8I16d20d28c36",
+        "v36@0:8d16d24c32", "v36@0:8d16d24c32", "v36@0:8d16d24c32", "v24@0:8@16", "v24@0:8@16",
+        "v32@0:8@16d24", "v40@0:8@16@24@?32", "v40@0:8@16@24@?32", "v56@0:8@16I24c28@32@40d48",
+        "v24@0:8q16", "v32@0:8q16@24", "v40@0:8q16@24d32", "v32@0:8@16@24", "v40@0:8@16@24d32",
+        "v28@0:8@16c24", "v24@0:8d16"
+    };
+    for (unsigned i = 0; i < sizeof(selectors) / sizeof(*selectors); i++) {
+        NSString *failure = methodFailure(c, sel_registerName(selectors[i]), types[i], NO);
+        if (failure) return failure;
+    }
+    return nil;
+}
 
 typedef void (*GGIslandOSDSink)(NSString *event, NSArray *args);
 
@@ -101,7 +145,16 @@ static id orNull(id o) { return o ?: [NSNull null]; }
 
 static void gg_island_observe_focus(void) {
     Class m = objc_getClass("FCActivityManager");
-    if (![m respondsToSelector:@selector(sharedActivityManager)]) { os_log(gg_log(), "FCActivityManager missing, Focus not observed"); return; }
+    // island.tsv I03.+sharedActivityManager.encoding / -addObserver:.encoding / -activeActivity.encoding,
+    // and I03._FCActivity.*.encoding, rows 64-70 (25G72, repeated on every build).
+    NSString *failure = methodFailure(m, @selector(sharedActivityManager), "@16@0:8", YES)
+        ?: methodFailure(m, @selector(addObserver:), "v24@0:8@16", NO)
+        ?: methodFailure(m, @selector(activeActivity), "@16@0:8", NO);
+    Class activity = objc_getClass("_FCActivity");
+    for (NSString *key in @[@"activityIdentifier", @"activityDisplayName", @"activitySymbolImageName", @"activityColorName"])
+        if (!failure) failure = methodFailure(activity, NSSelectorFromString(key), "@16@0:8", NO);
+    feature(@"focus", failure);
+    if (failure) { os_log(gg_log(), "FCActivityManager missing, Focus not observed"); return; }
     static GGIslandFocusObserver *observer;
     observer = [GGIslandFocusObserver new];
     [[m performSelector:@selector(sharedActivityManager)] performSelector:@selector(addObserver:) withObject:observer];
@@ -123,8 +176,15 @@ static BOOL gg_suppressed(void) {
 
 static void gg_island_hook_banner_window(void) {
     Class w = objc_getClass("_TtC16ControlCenterApp18SystemBannerWindow");
-    if (!w) { os_log(gg_log(), "SystemBannerWindow missing, Focus banner not suppressed"); return; }
     SEL a = @selector(orderFront:), b = @selector(orderFrontRegardless), k = @selector(makeKeyAndOrderFront:);
+    // island.tsv I02.SystemBannerWindow.class-hierarchy (354), NSWindow ordering methods (54-56).
+    Class panel = objc_getClass("NSPanel"), parent = w;
+    while (parent && parent != panel) parent = class_getSuperclass(parent);
+    NSString *failure = !w ? @"missing class SystemBannerWindow" : !panel || !parent ? @"SystemBannerWindow is not NSPanel" : nil;
+    failure = failure ?: methodFailure(w, a, "v24@0:8@16", NO)
+        ?: methodFailure(w, b, "v16@0:8", NO) ?: methodFailure(w, k, "v24@0:8@16", NO);
+    feature(@"banner-window", failure);
+    if (failure) { os_log(gg_log(), "SystemBannerWindow missing, Focus banner not suppressed"); return; }
     o_bannerFront = (void *)override(w, a, ^(id me, id sender) { if (!gg_suppressed()) o_bannerFront(me, a, sender); });
     o_bannerFrontRegardless = (void *)override(w, b, ^(id me) { if (!gg_suppressed()) o_bannerFrontRegardless(me, b); });
     o_bannerMakeKeyFront = (void *)override(w, k, ^(id me, id sender) { if (!gg_suppressed()) o_bannerMakeKeyFront(me, k, sender); });
@@ -132,11 +192,15 @@ static void gg_island_hook_banner_window(void) {
 
 __attribute__((constructor)) static void gg_island_install(void) {
     Class c = objc_getClass("_TtC16ControlCenterApp19SystemBannerService");
-    if (!c) return;
+    if (!c && !objc_getClass("_TtC16ControlCenterApp18SystemBannerWindow") &&
+        ![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.controlcenter"]) return;
     if (getenv("GG_ISLAND_DISABLE") || CFPreferencesGetAppBooleanValue(CFSTR("disable"), CFSTR("com.goldengate.island"), NULL)) {
         os_log(gg_log(), "disabled by kill switch");
         return;
     }
+    NSString *failure = osdFailure(c);
+    feature(@"osd-hooks", failure);
+    if (!failure) {
     SEL s;
     s = @selector(showImage:onDisplayID:priority:msecUntilFade:);
     o_image = (void *)swap(c, s, ^(id me, long long i, unsigned d, unsigned p, unsigned f) {
@@ -201,6 +265,7 @@ __attribute__((constructor)) static void gg_island_install(void) {
     SEL sLowBat = @selector(showLowBattery:);
     o_lowBattery = (void *)swap(c, sLowBat, ^(id me, double b) { emit(sLowBat, @[@(b)]); o_lowBattery(me, sLowBat, b); });
     os_log(gg_log(), "hooks installed: %d", hooks);
+    }
     gg_island_hook_banner_window();
     dispatch_async(dispatch_get_main_queue(), ^{   // after ControlCenter finishes launching
         gg_island_observe_focus();

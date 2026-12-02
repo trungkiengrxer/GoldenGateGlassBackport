@@ -1,6 +1,6 @@
 # GGGlass
 
-A userspace dylib loaded into WindowServer that replaces QuartzCore 26.6's (25G72) glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`.
+A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. Ten builds are verified statically; runtime tests use macOS 26.6 (25G72).
 
 Install it with the package in `installer/` (see the root README). This directory only builds and tests the dylib and its control tool.
 
@@ -14,20 +14,22 @@ Install it with the package in `installer/` (see the root README). This director
 | `tools/ggtint/ggtint.m` | Writer side of the transparency slider (like 27's `setSystemLegibility`) |
 | `tests/run-tests.sh` | Tests the dylib with the `tests/host.m` process, which does exactly what QuartzCore does |
 | `tests/cli.sh` | Tests the `ggglass` tool |
+| `tests/features.sh` | No-window feature isolation, lazy activation and forced-failure tests |
+| `tests/offline.sh` | Checks retained SkyLight/Metal images, shader AIR layouts and native recipe coefficients on all ten builds; prints SKIP and exits successfully when `apple-bin/` is absent |
 | `tests/carender.swift` | Exercises the QuartzCore path with `CARenderer`. Result: the glass filter does not run, but the trace shows QuartzCore requesting the `_lph` variants on this Intel GPU |
 
 ## Replaced functions
 
 `glass_background_{sdf_,}{,no_bleed_}{lpf,lph}`: 8 functions, covering the precomputed SDF variant and the variant reading the SDF from a texture. Same list as `glass-harness/shaders/gg27-entries.txt`. QuartzCore uses both variants for the same glass (the texture one while the shape changes and for large glass), so both must be replaced, otherwise the glass flickers.
 
-- The shader recognizes the 14 face recipes of 26.6 (`kSigs26`) and draws the matching Golden Gate recipe: regular active/inactive, clear, Dock (27 `DockRecipe`), inactive menu. Plus two `SidebarRecipe` 27 face signatures sent by ggapp (`GGApp.sidebarGlass`) for sidebar glass -> 27 sidebar.
+- The shader recognizes the 14 verified 26.x face recipes (`kSigs26`) and draws the matching Golden Gate recipe: regular active/inactive, clear, Dock (27 `DockRecipe`), inactive menu. Plus two `SidebarRecipe` 27 face signatures sent by ggapp (`GGApp.sidebarGlass`) for sidebar glass -> 27 sidebar.
 - Glass carrying an **app recipe code** (`|inputClampPreserveHue| >= 2048`, ggapp `Legibility/Recipe.m`): the app has already written the real 27 values into the shared keys; the shader does not guess the kind, takes the shared group from the uniforms and only computes the 27-only group (ring, darkSpecular, blur fill, max luma, highlight) from the code (recipe 0..6: regular, clear, sidebar, menu, Dock, Control Center, popover with arrow; inactive; light/dark; slider). GGGlass sets notify state `com.goldengate.glass.abi` = 2 when enabled so ggapp knows the shader understands the codes; otherwise ggapp writes nothing new.
 - Adaptive glass (#5, #6, #7 and any face that does not match: buttons, playback bars): full 27 regular.
 - Mac Control Center (#14): 27 `ControlCenterRecipe` (kVariant 5). Clear base (#13): 27 clear.
 - Show/hide animations (face interpolated from identity to a recipe): 27 glass of the target recipe, following progress.
-- Pad/phone Control Center (#15, #16, not on Mac): **kept as 26.6** via a bit-exact copy.
+- Pad/phone Control Center (#15, #16, not on Mac): **kept as 26.x** via a bit-exact copy.
 - The texture variant finds the glass short side by searching the SDF minimum along an inward ray (`sdf_texture` is an atlas, the texture center may not belong to the glass); harness test: for the same glass, the texture variant differs from the SDF variant by at most 2/255.
-- The 26.6 highlight layer (`CASDFKeyFillHighlightEffect`, white alpha 1 when the window is key, drawn over the glass edge): the `fixed_frag_*` uber shader with constant 28 = 66 is replaced by `gg_no_kf_highlight` (draws nothing), and the same draw through the generic uber shader is skipped. The 27 highlight is drawn in the glass shader.
+- The 26.x highlight layer (`CASDFKeyFillHighlightEffect`, white alpha 1 when the window is key, drawn over the glass edge): after its own reflection and accessor checks, the `fixed_frag_*` uber shader with constant 28 = 66 is replaced by `gg_no_kf_highlight` (draws nothing), and the same draw through the generic uber shader is skipped. The 27 highlight is drawn in the glass shader.
 
 ## Usage
 
@@ -63,7 +65,9 @@ Settings live in `/Users/Shared/GoldenGate/settings.plist`:
 
 ## Safety
 
-- Only runs on build 25G72.
+- No OS build allowlist. Coordinated notification forwarding uses a 5-row table keyed by SkyLight LC_UUID, segment-relative offsets, rel32-masked guards and MIG descriptor checks. Unknown UUIDs or changed guards disable only forwarding. WindowServer never scans an unknown image for matching bytes.
+- Shader replacement requires exact lazy Metal reflection before the first replacement. Constant-accessor checks, glass replacement and highlight suppression report independent results; a failed check keeps Apple's affected functions. No Metal device is created at load time.
+- Feature status lines in the existing log use `<date> [<pid>] feature <name>=on|off (<reason>)`. Names are `coordinatedGlass`, `constantAccessors`, `glassShaders`, `highlightSuppression`; on reason is `checks passed`. Evaluated settings-disabled forwarding logs `off (disabled in settings)`; global kill-switch/preactivation exits omit feature lines. Shader status is reported only after its first lazy check or an eager prerequisite failure.
 - Does nothing if `/Users/Shared/GoldenGate/disable` exists (kill-switch, `ggglass off`).
 - Crash guard: on the 3rd consecutive load with none surviving 120 seconds it creates the `disable` file by itself, even when the loads are far apart (panic then reboot). Logging out 3 times quickly in a row also disables it: run `ggglass on` to re-enable.
 - If `boots.plist` cannot be written (wrong directory permissions) it does not enable, since the crash guard could not protect.

@@ -267,9 +267,19 @@ final class GGWCHost: NSHostingView<GGWindowControl> {
 }
 
 @_silgen_name("gg_wc_hook") func ggWCHook() -> Bool
+@_silgen_name("gg_wc_spi_check") func ggWCSpiCheck() -> Bool
 private var wcInstalled = false
 @_cdecl("gg_wc_install") public func ggWCInstall() {
     guard !wcInstalled else { return }
     wcInstalled = true
-    ggLog("traffic lights: \(ggWCHook() ? "hooked" : "could not hook (missing class/selector)")")
+    guard ggWCSpiCheck() else { return }
+    // app.tsv A95: all six glyph renditions are required by the existing control states.
+    for name in ["Close", "CloseUnsaved", "Minimize", "Zoom", "FullScreenEnter", "FullScreenExit"] {
+        guard glyphImage("WindowControls/" + name) != nil else {
+            ggFeatureLog("trafficLights", false, "missing WindowControls glyph"); return
+        }
+    }
+    let hooked = ggWCHook()
+    ggLog("traffic lights: \(hooked ? "hooked" : "could not hook (missing class/selector)")")
+    if hooked { ggFeatureLog("trafficLights", true, "checks passed") }
 }

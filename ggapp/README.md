@@ -1,6 +1,6 @@
 # GGApp
 
-A dylib loaded into GUI apps on macOS 26.6 (25G72, x86_64) that brings macOS 27 in-app Liquid Glass behavior, rebuilt the way macOS 27 does it:
+A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that brings macOS 27 in-app Liquid Glass behavior, rebuilt the way macOS 27 does it. Each feature checks the contracts it uses before activation. Ten builds have static evidence; runtime tests run on macOS 26.6 (25G72).
 
 | Effect | How |
 |---|---|
@@ -26,7 +26,7 @@ A dylib loaded into GUI apps on macOS 26.6 (25G72, x86_64) that brings macOS 27 
 | `Sources/Pocket.m` | scroll pocket |
 | `Sources/ToolbarPress.swift` | AppKit toolbar press |
 | `Sources/Sidebar.m` | 27 sidebar: not floating, icon/text colors per 27 `NSTintConfiguration`, semibold selected row text, `SidebarRecipe` glass parameters (separate key), App Store style glass search field |
-| `Sources/SidebarIcon.swift`, `Sources/SidebarIcon.m` | SwiftUI `List(.sidebar)` icons per 27 `SidebarRow_Mac.calistogaIconStyle`: a `ColorProvider` (SPI) picks the color from the environment, injected into the Solarium closure of 25G72 `SidebarRow_Mac` |
+| `Sources/SidebarIcon.swift`, `Sources/SidebarIcon.m` | SwiftUI sidebar icons: a `ColorProvider` picks the environment color. The guarded closure is resolved from `SensoryFeedback.release + 0x620` within loaded SwiftUI TEXT; the App Store search patch uses DesignLibrary's own TEXT + `0x84678` with an exact 19-byte guard |
 | `Sources/SidebarUIKit.m` | Catalyst app sidebars like 27: non-floating tab sidebar (abutted background), 27 metrics (radius, platter insets 0, glass background kept), no extra 8 pt top inset, abutted background for split view sidebar columns |
 | `Sources/SettingsSlider.swift`, `Sources/SettingsSlider.m` | the 27 Liquid Glass slider in the System Settings Appearance pane: `GlassStyleRow` (26.6 pane) returns a rebuilt 27 `GlassStylePicker(.settings)`; drag = preview, release = commit through GGLegibility |
 | `Sources/SettingsPreview.swift` | the slider preview like 27 `GlassStylePreviewView`: an Apple Park article scrolling under a glass toolbar, a scroll demo, the "Moof!" easter egg (Oak Ridge) and the Clarus image. Uses `Resources/SettingsPreview/` if present (see below) |
@@ -37,9 +37,9 @@ A dylib loaded into GUI apps on macOS 26.6 (25G72, x86_64) that brings macOS 27 
 | `Legibility/Legibility.m` | `GGLegibility.dylib`: the 27 glass transparency path (receives the type 12 coordinated notification, tracks `NSGlassTintAmount`, injects the code into `glassBackground` filters and recommits, `GGGlassSetSystemLegibility` API). Foundation/QuartzCore/SkyLight only; the stage 1 loader loads it directly (without GGApp) into Dock, Control Center, Notification Center, SystemUIServer and Spotlight |
 | `Legibility/Recipe27.c`, `Legibility/Recipe.m` | (in `GGLegibility.dylib`) in-app glass 27 recipes at the CA level plus recipe codes; recipe picked from the view (`_variant` 16-18 sidebar, 20 popover in `NSPopoverFrame`), the 26.6 face and `_hasActiveAppearance`; written in `setFilters:`, rewritten when bounds, window or slider change |
 | `SPI/appendix.swiftinterface` | hand-declared SwiftUICore 26.6 SPI, appended to the SDK interface at build time |
-| `build.sh` | builds the three dylibs; SwiftUI is weak linked, the SPI symbol list is generated at build time and checked with `dlsym` at load |
+| `build.sh` | builds the three dylibs; SwiftUI and GGLegibility's SkyLight imports are weak linked, all 453 SwiftUI-related imports are captured, and consumers check their own symbols/layouts/protocols before use |
 | `ggapp` | control tool |
-| `tests/` | `abi.sh` (SPI symbols and type sizes), `run-tests.sh` (loader, stage 1 loader, spring, glow, GGLegibility, recipes), `cli.sh` (control tool), `app.sh <mode>` (test app that captures its own windows to PNG in `build/shots`) |
+| `tests/` | `abi.sh` (all imports on host and retained builds, type sizes), `offline.sh` (retained-image contracts; safe SKIP without apple-bin), `run-tests.sh` (loader, hooks, failures, logs, late shader handshake, spring, glow, recipes), `cli.sh` (control tool), `app.sh <mode>` (explicit GUI capture tests) |
 
 ## Build and test
 
@@ -110,9 +110,11 @@ Set a key with `ggapp set <key> on|off` (for the keys the tool lists) or `defaul
 
 Log: `~/Library/Logs/GoldenGate/ggapp.log`; sandboxed apps write to `~/Library/Containers/<bundle>/Data/Library/Logs/GoldenGate/`. Crash guard: after 3 consecutive crashes with no run surviving 60 s, `guard/<bundleID>.excluded` is created next to the log (`ggapp on` clears it).
 
+Standalone GGLegibility uses the same `ggapp.log`. Feature status lines are `<date> [<pid>] feature <name>=on|off (<reason>)`; success says `checks passed`. Host-specific features report only in their host. Disabled evaluated features report why they are off. Recipes wait for GGGlass shader ABI 2 and can activate after lazy shader validation completes. Other builds have static verification only; rendered behavior still requires live verification on those systems.
+
 ## Known limitations
 
-- Build 25G72 only; on any other build it does nothing.
+- A failed contract disables its feature and any required dependents. Unknown build strings and image UUIDs alone do not disable APP. The optional toolbar style is unavailable on 26.5.x and uses its existing fallback.
 - Disabled `.glass` buttons still bounce when pressed (the `_Glass.regular` patch does not know the button state).
 - Traffic lights: the highlight is built from `glassHighlight_v2` because `CASDFKeyFillHighlightEffect` draws nothing on 26.6; glyphs are 26.6 assets (thinner than 27); the 27 increased contrast branch and `showBorders` outline are missing.
 - Pocket: top edge only; the QuartzCore 27 blur-fill is rebuilt with three backdrops (its exact render semantics are unknown); the background replay uses our own captureOnly backdrop under the content (the 26.6 capture is disabled while 26.6 draws a hard pocket); table headers do not force Hard yet.
