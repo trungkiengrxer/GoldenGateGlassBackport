@@ -4,7 +4,7 @@
 set -e
 here=${0:A:h}; b=${ISLAND_BUILD:-${here:h}/build}
 mkdir -p $b
-swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/metrics-tests ${here:h}/Sources/*.swift(N) $here/tests.swift $here/nowplaying-tests.swift
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/metrics-tests ${here:h}/Sources/*.swift(N) $here/tests.swift $here/nowplaying-tests.swift $here/contracts-tests.swift
 $b/metrics-tests
 # Banners have their own @main (no hook in tests.swift).
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/banner-tests ${here:h}/Sources/*.swift(N) $here/banners-tests.swift

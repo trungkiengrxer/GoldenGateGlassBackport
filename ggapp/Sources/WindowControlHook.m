@@ -46,11 +46,13 @@ static void apply(id provider) {
                  w.isKeyWindow || w.isMainWindow, zoom);
 }
 
-static void hUpdate(id self, SEL _cmd, id cfg) {
-    ((void (*)(id, SEL, id))oUpdate)(self, _cmd, cfg);
+// Phase 1 app.tsv A29.updateBezelConfiguration.returnEncoding: Q24@0:8@16 (unsigned long long).
+static uint64_t hUpdate(id self, SEL _cmd, id cfg) {
+    uint64_t r = ((uint64_t (*)(id, SEL, id))oUpdate)(self, _cmd, cfg);
     NSButton *b = object_getIvar(self, ivButton);
     if (b && cfg) objc_setAssociatedObject(b, &kConfig, cfg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     apply(self);
+    return r;
 }
 
 static void hLayout(id self, SEL _cmd) {

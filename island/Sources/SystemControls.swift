@@ -81,13 +81,24 @@ enum PowerSource {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
     }
 
-    /// RE-27-BEHAVIOR s19.2: the banner button sets the energy mode of the current power source. ControlCenter 26.6 makes
-    /// the same call (0x10001cb65): IOPMSetEnergyModePreference(mode "Low Power" | "Automatic", source "Battery Power" | ...).
+    /// Returns the IOKit energy mode string for Low Power Mode (`island.tsv` `I11.mode.LowPowerMode` / `I11.mode.Automatic`).
+    static func energyMode(lowPower: Bool) -> String { lowPower ? "LowPowerMode" : "Automatic" }
+
+    /// Sets the energy mode of the current power source (`island.tsv` `I11.mode.LowPowerMode` "LowPowerMode",
+    /// `I11.mode.Automatic` "Automatic", `I11.source.ACPower` "AC Power", `I11.source.BatteryPower` "Battery Power";
+    /// invalid strings such as "Low Power" are rejected by IOKit with `0xe00002c2`, `I11.invalid-mode-return`).
     @discardableResult
-    static func setLowPowerMode(_ on: Bool) -> Bool {
+    static func setLowPowerMode(_ on: Bool,
+                                source: String? = nil,
+                                setPreference: ((CFString, CFString) -> Int32)? = nil) -> Bool {
+        let mode = energyMode(lowPower: on)
+        let targetSource = source ?? read()?.source ?? kIOPSBatteryPowerValue
+        if let setPreference {
+            return setPreference(mode as CFString, targetSource as CFString) == 0
+        }
         typealias Fn = @convention(c) (CFString, CFString) -> Int32
         guard let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IOPMSetEnergyModePreference").map({ unsafeBitCast($0, to: Fn.self) })
         else { return false }
-        return f((on ? "Low Power" : "Automatic") as CFString, (read()?.source ?? kIOPSBatteryPowerValue) as CFString) == 0
+        return f(mode as CFString, targetSource as CFString) == 0
     }
 }

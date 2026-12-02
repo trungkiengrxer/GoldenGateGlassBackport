@@ -7,7 +7,9 @@ import Foundation
 import os
 
 @objc private protocol GGLNActionInit { func initWithIdentifier(_ i: String, mangledTypeName m: String, openAppWhenRun o: Bool, parameters p: [AnyObject]) -> AnyObject? }
-@objc private protocol GGLinkRunnerInit { func initWithLinkAction(_ a: AnyObject, bundleIdentifier b: String, runSource s: String) -> AnyObject? }
+// island.tsv I13: -[WFLinkActionWorkflowRunnerClient initWithLinkAction:bundleIdentifier:runSource:] and
+// WFLinkActionWorkflowRunnerClient.runSource.encoding (@40@0:8@16@24q32 -> Int64 runSource).
+@objc private protocol GGLinkRunnerInit { func initWithLinkAction(_ a: AnyObject, bundleIdentifier b: String, runSource s: Int64) -> AnyObject? }
 @objc private protocol GGRunnerAPI { func setDelegate(_ d: AnyObject?); func start() }
 
 /// WFWorkflowRunnerClientDelegate (informal); keeps the runner alive until it finishes.
@@ -36,10 +38,11 @@ final class VoiceMemosStopper: NSObject {
             log.error("Voice Memos stop: LinkServices/WorkflowKit API missing"); return false
         }
         // Mangled name from VoiceMemos.app Metadata.appintents/extract.actionsdata (26.6).
+        // runSource 0 (unknown surface) keeps shouldUseRunnerInfrastructureForRequest = YES (BackgroundShortcutRunner XPC).
         guard let action = unsafeBitCast(a, to: GGLNActionInit.self)
                 .initWithIdentifier("StopRecording", mangledTypeName: "10VoiceMemos13StopRecordingV", openAppWhenRun: false, parameters: []),
               let runner = unsafeBitCast(r, to: GGLinkRunnerInit.self)
-                .initWithLinkAction(action, bundleIdentifier: "com.apple.VoiceMemos", runSource: "widget") as? NSObject,
+                .initWithLinkAction(action, bundleIdentifier: "com.apple.VoiceMemos", runSource: 0) as? NSObject,
               runner.responds(to: NSSelectorFromString("setDelegate:")), runner.responds(to: NSSelectorFromString("start")) else {
             log.error("Voice Memos stop: runner init failed"); return false
         }

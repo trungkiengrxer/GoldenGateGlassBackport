@@ -145,6 +145,9 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -framework CoreGraphics -I $
 # In-app glass 27 recipe and recipe codes: tests/recipe.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/recipe $here/recipe.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/recipe || { cat $t/err; fail=1; }
+# WindowControlHook updateBezelConfiguration: 64-bit return ABI and side effects: tests/wc_hook.m.
+clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
+    -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }
 rm -rf $t
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"
 exit $fail

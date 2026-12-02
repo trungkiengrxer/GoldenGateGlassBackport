@@ -16,6 +16,7 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         content()
         interaction()
         NowPlayingTests.run()
+        ContractsTests.run()
         // Read-only: tests never change the volume or brightness.
         let v = SystemControls.volume(), b = SystemControls.brightness(display: CGMainDisplayID())
         expect(v.map { (0...1).contains($0) } ?? true, "volumeReadable (\(v.map { String($0) } ?? "nil"))")
