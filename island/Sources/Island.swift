@@ -24,10 +24,15 @@ func keepsPresentedContent(_ views: [NSView], shown: [NSView]) -> Bool {
 
 /// Mitosis background (CenterHUDMultiZoneMitosisBackgroundViewsComponent, sub_1001a85c8): the black fills of primary and
 /// adjunct share one container filtered by gaussianBlur (mitosis.blurRadius while mitosis / recombination runs, else 0;
-/// fcsel at 0x1001a8940) then alphaThreshold 0.5 (0x1001a898c), so close fills join with a neck [V].
+/// fcsel at 0x1001a8940) then alphaThreshold 0.5 (0x1001a8a34), so close fills join with a neck [V].
 enum Metaball {
     static let blurRadius = 6.6667   // centerHUD.mitosis.blurRadius
     static let threshold = 0.5
+    /// StandardZoneMitosisBackground uses a one-framebuffer-pixel inset (0x1001be2f8..0x1001be420).
+    static func source(_ shape: IslandShape, scale: CGFloat) -> IslandShape {
+        let inset = min(1 / scale, shape.frame.width / 2, shape.frame.height / 2)
+        return IslandShape(frame: shape.frame.insetBy(dx: inset, dy: inset), cornerRadius: max(0, shape.cornerRadius - inset))
+    }
     /// Blur, then alpha -> threshold + k (alpha - threshold) clamped to 0...1, k making the edge about one pixel wide
     /// (slope of a blurred straight edge is 1 / (sqrt(2 pi) sigma)) [I: the private alphaThreshold filter's softness].
     static func filters(scale: CGFloat) -> [CIFilter] {
@@ -106,13 +111,17 @@ struct IslandAnimator {
     private var targetShape: IslandShape
     private(set) var current: IslandShape
     private(set) var isSettled = true
+    var sensorHeight: CGFloat
+    private var heightFloor: Double
     private var response = Springs.transition.response, damping = Springs.transition.damping
 
     private static func values(_ s: IslandShape) -> [Double] {
         [s.frame.midX, s.frame.maxY, s.frame.width, s.frame.height, s.cornerRadius]
     }
 
-    init(_ s: IslandShape) {
+    init(_ s: IslandShape, sensorHeight: CGFloat = 34) {
+        self.sensorHeight = sensorHeight
+        heightFloor = min(sensorHeight, s.frame.height)
         target = Self.values(s)
         springs = target.map { FluidSpring(value: $0, velocity: 0) }
         targetShape = s
@@ -126,6 +135,7 @@ struct IslandAnimator {
         self.response = response
         self.damping = damping
         guard s != targetShape || !isSettled else { return }
+        heightFloor = min(sensorHeight, current.frame.height, s.frame.height)
         targetShape = s
         target = Self.values(s)
         isSettled = false
@@ -134,6 +144,11 @@ struct IslandAnimator {
     mutating func step(_ dt: Double) -> IslandShape {
         guard !isSettled else { return current }
         for i in springs.indices { springs[i].step(to: target[i], response: response, damping: damping, dt: dt) }
+        // shortcut: sensor-covering floor [I], until the 27.3 overshoot keyframe/settling sequence is fully decoded.
+        if springs[3].value < heightFloor {
+            springs[3].value = heightFloor
+            springs[3].velocity = max(0, springs[3].velocity)
+        }
         if springs.indices.allSatisfy({ springs[$0].settled(target: target[$0]) }) {
             springs = target.map { FluidSpring(value: $0, velocity: 0) }
             current = targetShape
@@ -148,60 +163,54 @@ struct IslandAnimator {
 
 /// Adjunct container motion (mitosis / recombination), window-free. `reveal` 0 = the hidden frame under the primary's tail
 /// (adjunctHidden: half size, centred on the right end), 1 = its own capsule interContainerPadding past the primary.
-/// `.follows` takes both from the primary's animated shape every frame (FOOTAGE-MAC-PROLED 5c: the circle buds from the
-/// centre of the right end, rides a growing body out of its top-right corner, drifts with the primary's right end while it
-/// settles, and slides into the tail on recombination) [I: the binary's adjunct layout guide is not read].
-/// `.fixed` holds one frame while an expanded body covers it: swallowed in place on a tap on the primary, back at full
-/// size at once when that body collapses (5b, 5c.3).
+/// Local motion is composed with the primary's animated edge guide (0x1001a2354..0x1001a2368).
+/// FixedHiddenTransition holds a nil hidden model before the scheduled boundary, not a full-size capsule.
 struct AdjunctMotion {
-    enum Anchor: Equatable { case follows, fixed(IslandShape) }
-    private(set) var anchor: Anchor
     private(set) var reveal: Tween
+    private var translation: Tween
+    private var boundary = Tween(0)
     let content: CGSize
 
     /// Mitosis toward the primary `target`, from `current` (the primary on screen now). `old`: the same view's motion.
     init(dividing old: AdjunctMotion?, content: CGSize, target: IslandShape, current: IslandShape, in g: IslandGeometry, response: Double) {
-        let final = g.adjunct(after: target, content: content)
         self.content = content
-        if current.covers(final) {
-            anchor = .fixed(final)
-            reveal = Tween(1)
-        } else {
-            anchor = .follows
-            // An interrupted recombination turns around with its velocity; a swallowed one comes back at full size.
-            if let o = old, case .follows = o.anchor { reveal = o.reveal } else { reveal = Tween(old == nil ? 0 : 1) }
-        }
+        // 0x100106704 always builds the hidden layout; 0x100106c50 reuses an interrupted existing model.
+        reveal = old?.reveal ?? Tween(0)
         reveal.set(1, response: response, damping: Springs.transition.damping)
+        translation = old?.translation ?? Tween(Self.hiddenTranslation(content: content, primary: target, in: g))
+        translation.set(0, response: response, damping: Springs.transition.damping)
+        boundary.set(1, response: response, damping: Springs.transition.damping)
     }
 
-    /// Recombination: into the tail of the primary, or held in place when `target` will cover it.
+    /// 0x10010d65c targets the same hidden layout in the reverse direction.
     mutating func recombine(target: IslandShape, current: IslandShape, in g: IslandGeometry, response: Double) {
-        let s = shape(primary: current, in: g)
-        if target.covers(s) { anchor = .fixed(s) }
-        else if case .fixed = anchor { anchor = .follows; reveal = Tween(1) }
         reveal.set(0, response: response, damping: Springs.transition.damping)
+        translation.set(Self.hiddenTranslation(content: content, primary: target, in: g),
+                        response: response, damping: Springs.transition.damping)
+        boundary = Tween(0)
+        boundary.set(1, response: response, damping: Springs.transition.damping)
     }
 
-    /// Returns true when settled. A revealed fixed adjunct follows `primary` (on screen now, unhovered) from the frame its
-    /// following place reaches it: the shrinking body's right end is back at interContainerPadding, so it rides the
-    /// primary's undershoot instead of opening the gap (FOOTAGE-MAC-PROLED 5c.3: both drift left 6 px after the break).
+    var recombinationProgress: Double { boundary.value }
+    var contentScale: CGFloat { 0.5 + 0.5 * CGFloat(reveal.value) }
+
+    /// The scheduled boundary has its own normalized timeline, independent of interrupted geometry/velocity.
     mutating func step(_ dt: Double, primary: IslandShape, in g: IslandGeometry) -> Bool {
-        let settled = reveal.step(dt)
-        if reveal.target == 1, case .fixed(let s) = anchor, g.adjunct(after: primary, content: content).frame.minX <= s.frame.minX {
-            anchor = .follows
-        }
-        return settled
+        _ = boundary.step(dt)
+        let moved = reveal.step(dt), translated = translation.step(dt)
+        return moved && translated
     }
 
-    /// Out in its own capsule at the full gap: nothing left for the mitosis metaball to join, and its blur would only
-    /// shrink both ends (about sigma^2 / 2R = 1.3 pt each) for the rest of the settle.
-    var isApart: Bool { anchor == .follows && reveal.target == 1 && reveal.value >= 1 }
+    /// 0x1001f7b74 / 0x1001f7d6c: LTR container translation, separate from content scale.
+    private static func hiddenTranslation(content: CGSize, primary: IslandShape, in g: IslandGeometry) -> Double {
+        let visible = g.adjunct(after: primary, content: content)
+        return -cornerInset(Double(visible.frame.height) / 4, radius: Double(primary.cornerRadius))
+    }
 
     func shape(primary: IslandShape, in g: IslandGeometry) -> IslandShape {
-        if case .fixed(let s) = anchor { return s }
         let to = g.adjunct(after: primary, content: content), from = g.adjunctHidden(to), k = CGFloat(reveal.value)
         func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * k }
-        return IslandShape(frame: CGRect(x: mix(from.frame.minX, to.frame.minX), y: mix(from.frame.minY, to.frame.minY),
+        return IslandShape(frame: CGRect(x: mix(from.frame.minX, to.frame.minX) + CGFloat(translation.value), y: mix(from.frame.minY, to.frame.minY),
                                          width: mix(from.frame.width, to.frame.width), height: mix(from.frame.height, to.frame.height)),
                            cornerRadius: mix(from.cornerRadius, to.cornerRadius))
     }
@@ -234,6 +243,8 @@ final class IslandPanel: NSPanel {
     private(set) var geometry: IslandGeometry
     var onClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
+    /// Local clients must re-layout when the sensor or its fixed privacy indicator changes.
+    var onObstructionChange: (() -> Void)?
     enum DragPhase { case began, changed, ended }
     /// Mouse down/drag/up inside the island, in the coordinates of the current content view.
     var onDrag: ((CGPoint, DragPhase) -> Void)?
@@ -248,12 +259,17 @@ final class IslandPanel: NSPanel {
     /// True when at least one Live Activity is hidden via swipe so the inert pill stays reachable to swipe-reveal.
     var hasHiddenActivity = false {
         didSet {
-            guard hasHiddenActivity != oldValue, zone == .inert else { return }
-            setHidden(idleHidden(.inert, showWhenIdle: showsIdle, settled: animator.isSettled))
-            render(animator.current)
-            wake()
+            guard hasHiddenActivity != oldValue else { return }
+            refreshIdleVisibility()
         }
     }
+    func refreshIdleVisibility() {
+        guard zone == .inert else { return }
+        setHidden(idleHidden(.inert, showWhenIdle: showsIdle, settled: animator.isSettled))
+        render(animator.current)
+        wake()
+    }
+
     private(set) var expandedType: ExpandedType?
     private(set) var zone: Zone = .inert
 
@@ -280,7 +296,7 @@ final class IslandPanel: NSPanel {
     private var followsShape = false         // in-place resize: centered content is sized to the current shape each frame
     private var incoming: [(NSView, Anchor)] = []
     private var outgoing: [(NSView, Anchor)] = []
-    /// Adjunct container: own shape spring, content alpha/blur (mitosis.blurRadius) and whether it is recombining.
+    /// Adjunct container: own shape spring, content alpha/blur and whether it is recombining.
     private struct Adjunct {
         var view: NSView
         var motion: AdjunctMotion
@@ -288,11 +304,13 @@ final class IslandPanel: NSPanel {
         var leaving = false
     }
     private var adjunct: Adjunct?
-    /// Metaball fill while mitosis / recombination runs (Metaball); background then draws the shadow only.
+    private var pendingAdjunct: (view: NSView, response: Double)?
+    /// Metaball bridge while mitosis / recombination runs; the sharp background preserves each capsule's silhouette.
     private let blob = CAShapeLayer()
     private var mitosis = false
-    /// throughInert second leg: the state to grow into once the collapse from `startWidth` passes collisionProgress.
-    private var pending: (state: IslandState, momentary: Bool, startWidth: CGFloat)?
+    private var mitosisProgress = Tween(1)
+    /// throughInert second leg: boundary timeline, independent of the primary's interrupted geometry.
+    private var pending: (state: IslandState, momentary: Bool, boundary: Tween)?
     private var shown: IslandState = .inert   // last state passed to show, re-laid out when the privacy indicator changes
     /// Privacy indicator dot, fixed on screen at the sensor's maxX + 6 (WindowServer draws it there on 27.3).
     private let privacyDot = CALayer()
@@ -330,7 +348,7 @@ final class IslandPanel: NSPanel {
     init(displayMetrics metrics: CenterHUDDisplayMetrics) {
         displayID = metrics.displayID
         geometry = metrics.geometry
-        animator = IslandAnimator(geometry.inert)
+        animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
         // Density of the real panel (SkyLight keys the table on points per inch; no physical size gives 5).
         privacyDiameter = PrivacyIndicatorMetrics.diameter(pointsPerInch: PrivacyIndicatorMetrics.pointsPerInch(
             points: metrics.displayFrame.size, millimeters: metrics.millimeters))
@@ -354,12 +372,12 @@ final class IslandPanel: NSPanel {
         background.fillColor = NSColor.black.cgColor
         background.shadowColor = NSColor.black.cgColor
         background.shadowOpacity = 0
-        island.layer!.addSublayer(background)
         island.layerUsesCoreImageFilters = true
         blob.frame = island.bounds   // filters render within the layer's bounds
         blob.fillColor = NSColor.black.cgColor
         blob.filters = Metaball.filters(scale: metrics.scale)
         island.layer!.addSublayer(blob)
+        island.layer!.addSublayer(background)
         // Key line = lighten of #262626 over what is behind the window (Apple's kit; 27.3 draws it inside a backdrop
         // group). A compositing filter alone only sees this window's transparent backing, so the ring holds a
         // CABackdropLayer (private, windowServerAware: a copy of the screen behind) with the lighten layer above it.
@@ -419,6 +437,7 @@ final class IslandPanel: NSPanel {
         var g = metrics.geometry
         g.privacyIndicatorDiameter = dotDiameter
         geometry = g
+        animator.sensorHeight = g.sensor.height
         let size = frame.size
         let newOrigin = CGPoint(x: metrics.displayFrame.midX - size.width / 2, y: metrics.displayFrame.maxY - size.height)
         setFrame(CGRect(origin: newOrigin, size: size), display: false)
@@ -429,6 +448,7 @@ final class IslandPanel: NSPanel {
             privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY)
         }
         relayout()
+        onObstructionChange?()
     }
 
     private func setHidden(_ h: Bool) {
@@ -455,13 +475,12 @@ final class IslandPanel: NSPanel {
     /// `throughInert`: another element replaces the shown one (CenterHUDPrimaryZoneTransitionConfiguration.throughInert
     /// { from, to, waypoint }): collapse to the inert pill, then grow into `state` once the collapse passes
     /// Springs.collisionProgress [V mode and value, I when the resolver picks it: a different primary element].
-    /// FOOTAGE-MAC-PROLED 5c: a tap on the adjunct and a split 1 -> 2 both pass the neutral (inert) pill this way, the
-    /// fromInert leg starting about 0.20 s after the collapse starts; contents go dark first (Springs.mergeContentFade).
     func show(_ state: IslandState, momentary: Bool = false, throughInert: Bool) {
         guard throughInert, zone != .inert else { return show(state, momentary: momentary) }
-        let start = animator.current.frame.width
-        present(.inert, momentary: false, merging: true)
-        pending = (state, momentary, start)
+        present(.inert, momentary: false)
+        var boundary = Tween(0)
+        boundary.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
+        pending = (state, momentary, boundary)
     }
 
     /// Shape, anchored views and zone of a state. Anchors are edge-relative, so they hold when only the shape changes.
@@ -470,9 +489,14 @@ final class IslandPanel: NSPanel {
         case .inert:
             return (geometry.inert, [], .inert)
         case let .compact(leading, trailing):
-            let l = geometry.compact(leading: leading.frame.width, trailing: trailing?.frame.width)
-            var views: [(NSView, Anchor)] = [(leading, .leading(l.leadingX - l.shape.frame.minX))]
-            if let trailing, let x = l.trailingX { views.append((trailing, .trailing(l.shape.frame.maxX - x))) }
+            let isRTL = NSApp.userInterfaceLayoutDirection == .rightToLeft
+            let l = geometry.compact(leading: leading.frame.width, trailing: trailing?.frame.width, isRTL: isRTL)
+            var views: [(NSView, Anchor)] = [(leading, isRTL
+                ? .trailing(l.shape.frame.maxX - l.leadingX)
+                : .leading(l.leadingX - l.shape.frame.minX))]
+            if let trailing, let x = l.trailingX {
+                views.append((trailing, isRTL ? .leading(x - l.shape.frame.minX) : .trailing(l.shape.frame.maxX - x)))
+            }
             return (l.shape, views, .compact)
         case let .minimal(view, edge):
             let l = geometry.minimal(width: view.frame.width, edge: edge)
@@ -487,10 +511,9 @@ final class IslandPanel: NSPanel {
         }
     }
 
-    func show(_ state: IslandState, momentary: Bool = false) { present(state, momentary: momentary, merging: false) }
+    func show(_ state: IslandState, momentary: Bool = false) { present(state, momentary: momentary) }
 
-    /// `merging`: throughInert's toInert leg; the shown contents and the adjunct's go dark on Springs.mergeContentFade.
-    private func present(_ state: IslandState, momentary: Bool, merging: Bool) {
+    private func present(_ state: IslandState, momentary: Bool) {
         pending = nil
         shown = state
         let (target, views, z) = layout(state)
@@ -515,7 +538,7 @@ final class IslandPanel: NSPanel {
         if keepsPresentedContent(views.map(\.0), shown: incoming.map(\.0)) {
             incoming = views   // same views: new anchors only, no swap, blur, fade or entry scale
         } else {
-            for (v, _) in outgoing { v.removeFromSuperview() }
+            for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
             outgoing = incoming
             incoming = views
             swap(&front, &back)   // the old front keeps its views and becomes the outgoing container
@@ -524,48 +547,63 @@ final class IslandPanel: NSPanel {
             front.scale = Tween(Double(contentEntryScale(from: old, to: new)))
             front.scale.set(1, response: response, damping: t.damping)
             for (v, _) in incoming {
+                v.layer?.setAffineTransform(.identity)
                 v.alphaValue = 0
                 front.view.addSubview(v)
                 v.layoutSubtreeIfNeeded()   // presentation.stallDeadline: present only once the client content is laid out
                 v.displayIfNeeded()
             }
-            let m = Springs.mergeContentFade
             fade = Tween(0)
-            fade.set(1, response: merging ? m.response : response, damping: merging ? m.damping : t.damping)
+            fade.set(1, response: response, damping: t.damping)
         }
         let current = animator.current
         animator.setTarget(target, response: response, damping: t.damping)
         if let view = state.adjunctView { divide(view, primary: target, current: current, response: response) }
-        else { recombine(primary: target, current: current, response: response, merging: merging) }
+        else {
+            pendingAdjunct = nil
+            recombine(primary: target, current: current, response: response)
+        }
         updateHover()
         wake()
     }
 
     /// Mitosis (CenterHUDAdjunctMitosisZoneModelComponent, AdjunctMotion): the adjunct buds from the primary's right end
-    /// to its own capsule while its content clears from mitosis.blurRadius, or waits at full size under an expanded body
-    /// that covers it. A new view starts its own mitosis; the same view turns an interrupted recombination around
-    /// [I timing: same transition spring].
+    /// to its own capsule while its content clears from transitions.contentBlurRadius.
+    /// A replacement waits for recombination's collision milestone (0x10018a778..0x10018a794);
+    /// the same view stays steady or reverses an interrupted recombination [I spring interpolation].
     private func divide(_ view: NSView, primary: IslandShape, current: IslandShape, response: Double) {
         let t = Springs.transition, same = adjunct?.view === view
-        if !same { adjunct?.view.removeFromSuperview() }
+        if same, adjunct?.leaving == false {
+            pendingAdjunct = nil
+            return
+        }
+        if !same, adjunct != nil {
+            pendingAdjunct = (view, response)
+            recombine(primary: primary, current: current, response: response)
+            return
+        }
+        pendingAdjunct = nil
         let motion = AdjunctMotion(dividing: same ? adjunct?.motion : nil, content: view.frame.size, target: primary,
                                    current: current, in: geometry, response: response)
         adjunct = Adjunct(view: view, motion: motion, fade: same ? adjunct!.fade : Tween(0))
         if view.superview !== island { view.alphaValue = 0; island.addSubview(view) }
         adjunct!.fade.set(1, response: response, damping: t.damping)
         mitosis = true
+        mitosisProgress = Tween(0)
+        mitosisProgress.set(1, response: response, damping: t.damping)
     }
 
-    /// Recombination (AdjunctMotion.recombine): into the primary's tail (neck at mid height, a knob at the centre of the
-    /// right end, absorbed), or swallowed in place by an expanded body that covers it; removed once settled.
-    private func recombine(primary: IslandShape, current: IslandShape, response: Double, merging: Bool) {
+    /// Recombination follows the animated primary guide into the hidden layout, including expansion of the primary.
+    private func recombine(primary: IslandShape, current: IslandShape, response: Double) {
         guard var a = adjunct, !a.leaving else { return }
-        let t = Springs.transition, m = Springs.mergeContentFade
+        let t = Springs.transition
         a.motion.recombine(target: primary, current: current, in: geometry, response: response)
-        a.fade.set(0, response: merging ? m.response : response, damping: merging ? m.damping : t.damping)
+        a.fade.set(0, response: response, damping: t.damping)
         a.leaving = true
         adjunct = a
         mitosis = true
+        mitosisProgress = Tween(0)
+        mitosisProgress.set(1, response: response, damping: t.damping)
     }
 
     /// Resizes expanded content in place (slider inflation): new shape target, same content view, no crossfade.
@@ -606,7 +644,10 @@ final class IslandPanel: NSPanel {
         privacyDot.opacity = 1
         if appearing { fadePrivacyDot(from: 0, to: 1, delay: PrivacyIndicatorMetrics.appearDelay, duration: PrivacyIndicatorMetrics.appearDuration) }
         CATransaction.commit()
-        if appearing { relayout() }
+        if appearing {
+            relayout()
+            onObstructionChange?()
+        }
     }
 
     private func removePrivacyIndicator() {
@@ -618,6 +659,7 @@ final class IslandPanel: NSPanel {
         fadePrivacyDot(from: 1, to: 0, delay: 0, duration: PrivacyIndicatorMetrics.exitFade)
         CATransaction.commit()
         relayout()
+        onObstructionChange?()
     }
 
     private func fadePrivacyDot(from: Float, to: Float, delay: Double, duration: Double) {
@@ -642,7 +684,10 @@ final class IslandPanel: NSPanel {
     }
 
     /// The idle pill stays visible while it holds a privacy indicator or a swipe-hidden activity.
-    private var showsIdle: Bool { showsIdlePill() || geometry.privacyIndicatorDiameter > 0 || hasHiddenActivity }
+    private var showsIdle: Bool {
+        shouldShowIdlePill(showWhenIdle: showsIdlePill(), privacyDiameter: geometry.privacyIndicatorDiameter,
+                          hasHiddenActivity: hasHiddenActivity)
+    }
 
     /// Tracks live horizontal swipe displacement using 27.3 pan tracking spring (0.694 / 0.85).
     func setPan(translation: CGPoint) {
@@ -692,27 +737,40 @@ final class IslandPanel: NSPanel {
     /// Advances panel springs by `dt` seconds and renders one frame.
     func advance(dt: Double) {
         let shape = animator.step(dt)
-        if let p = pending,
-           collapseProgress(start: p.startWidth, current: shape.frame.width, inert: geometry.inert.frame.width) >= Springs.collisionProgress {
-            show(p.state, momentary: p.momentary)
+        if var p = pending {
+            _ = p.boundary.step(dt)
+            pending = p
+            if p.boundary.value >= Springs.collisionProgress { show(p.state, momentary: p.momentary) }
         }
         setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
         hideTime = min(hideTime + dt, IdleHide.duration)
         let tweens = [fade.step(dt), hoverScale.step(dt), leanX.step(dt), leanY.step(dt),
                       panX.step(dt), panY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
-                      front.scale.step(dt), back.scale.step(dt), hideTime >= IdleHide.duration]
+                      front.scale.step(dt), back.scale.step(dt), mitosisProgress.step(dt), hideTime >= IdleHide.duration]
         var adjunctSettled = true
         if var a = adjunct {
             let moved = a.motion.step(dt, primary: shape, in: geometry)
             adjunctSettled = a.fade.step(dt) && moved
             adjunct = a
-            if adjunctSettled && a.leaving { a.view.removeFromSuperview(); adjunct = nil }
+            if a.leaving, (pendingAdjunct != nil && a.motion.recombinationProgress >= Springs.collisionProgress) || adjunctSettled {
+                // A minimal view may already have moved into the primary content container after a role swap.
+                if a.view.superview === island {
+                    a.view.layer?.setAffineTransform(.identity)
+                    a.view.removeFromSuperview()
+                }
+                adjunct = nil
+                if let next = pendingAdjunct {
+                    divide(next.view, primary: layout(shown).target,
+                           current: shape, response: next.response)
+                    adjunctSettled = false
+                }
+            }
         }
-        // Blur back to 0 (sharp edges) at rest, or as soon as the adjunct is out at the full gap.
-        if adjunctSettled && animator.isSettled || adjunct.map({ !$0.leaving && $0.motion.isApart }) == true { mitosis = false }
+        // 0x100107800: mitosis remains enabled until the adjunct transition reports completed.
+        if adjunctSettled { mitosis = false }
         render(shape)
         if animator.isSettled && !tweens.contains(false) && adjunctSettled {
-            for (v, _) in outgoing { v.removeFromSuperview() }
+            for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
             outgoing = []
             link.isPaused = true
         }
@@ -747,12 +805,21 @@ final class IslandPanel: NSPanel {
             let h2 = CGMutablePath(); h2.addPath(path); h2.addPath(adjPath); hit = h2
         }
         let joined = mitosis && adj != nil
-        background.path = joined ? nil : fill
+        // Separate ordinary backgrounds and inset mitosis sources, as in 0x1001b4694..0x1001b46e8.
+        background.path = fill
         background.shadowPath = fill
         // At rest the blob keeps a 1 pt square: blurred to alpha 1 / (2 pi sigma^2) < 0.004 it is cut by the threshold, but
         // the filters stay compiled, so the first merge does not stall (ControlCenter 2026-11-23: one 150 ms hold on the
         // first collapse after launch) [I cause: Core Image kernel compile on first use].
-        blob.path = joined ? fill : CGPath(rect: CGRect(x: local.frame.midX, y: local.frame.midY, width: 1, height: 1), transform: nil)
+        if joined {
+            let sources = CGMutablePath()
+            for s in [shown] + (adj.map { [$0] } ?? []) {
+                sources.addPath(islandPath(Metaball.source(s, scale: geometry.scale)))
+            }
+            blob.path = sources
+        } else {
+            blob.path = CGPath(rect: CGRect(x: local.frame.midX, y: local.frame.midY, width: 1, height: 1), transform: nil)
+        }
         background.shadowOpacity = Float(max(shadowAlpha.value, 0))
         let t = KeyLine.thickness
         let ring = CGMutablePath()
@@ -763,16 +830,18 @@ final class IslandPanel: NSPanel {
             ring.addPath(islandPath(s))
         }
         keyLine.path = ring
-        // The key line is off during mitosis (12.3: restored at keyLine.mitosisRestorationProgress 0.7 [I: here at rest]),
-        // so no ring cuts across the neck.
-        keyLineGroup.opacity = joined ? 0 : Float(min(max(keyLineAlpha.value, 0), 1))
+        keyLineGroup.opacity = joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
+            ? 0 : Float(min(max(keyLineAlpha.value, 0), 1))
         island.hitPath = hidden ? nil : hit   // a hidden island takes no clicks or hover
-        if let a = adjunct, let adj {
-            let s = a.view.frame.size, p = min(max(a.fade.value, 0), 1)
+        if let a = adjunct, let adj, a.view.superview === island {
+            let s = a.view.bounds.size, p = min(max(a.fade.value, 0), 1)
             a.view.setFrameOrigin(CGPoint(x: adj.frame.midX - s.width / 2, y: adj.frame.midY - s.height / 2))
             a.view.alphaValue = p
             a.view.wantsLayer = true
-            let blur = (1 - p) * Metaball.blurRadius
+            let scale = a.motion.contentScale
+            a.view.layer?.setAffineTransform(CGAffineTransform(translationX: s.width * (1 - scale) / 2,
+                                                              y: s.height * (1 - scale) / 2).scaledBy(x: scale, y: scale))
+            let blur = (1 - p) * contentBlurRadius
             a.view.layer?.filters = blur > 0.05 ? [CIFilter(name: "CIGaussianBlur", parameters: ["inputRadius": blur])!] : nil
         }
         // Content is laid out on the unhovered shape, then scaled about its center by the hover scale and its item scale.

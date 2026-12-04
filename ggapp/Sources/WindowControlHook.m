@@ -127,7 +127,8 @@ BOOL gg_wc_hook(void) {
 BOOL gg_wc_spi_check(void) {
     // app.tsv A13-A22 VWT rows 37-44 and A08/A09 full rows 113/115.
     static const uint32_t provider[] = {0, 0x11, 0x11, 0x11, 0x11, 0x11}, fill[] = {0, 0x11, 0x11, 0x11};
-    const char *types[] = {"MaterialProvider", "CustomFillProvider", "8Material", "_ShapeSet", "_ColorMatrix", "materialEffect", "4Body7SwiftUI4View", NULL};
+    // NSHostingView: GGWCHost's superclass, absent from the iOSSupport SwiftUI that Mac Catalyst processes bind to.
+    const char *types[] = {"MaterialProvider", "CustomFillProvider", "8Material", "_ShapeSet", "_ColorMatrix", "materialEffect", "4Body7SwiftUI4View", "NSHostingView", NULL};
     for (size_t i = 0; types[i]; i++) if (!ggCheckSPI("trafficLights", types[i])) return NO;
     // app.tsv A08/A09 full records and exported anchors: defaulted requirements also keep their exact slots.
     const char *providerRequirements[] = {

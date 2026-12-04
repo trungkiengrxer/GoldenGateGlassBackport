@@ -57,6 +57,7 @@ public enum IslandActivityKit {
     public let showsOnLockScreen: Bool
     public let allowsLockScreenExpansion: Bool
     public let hidesAttachedAVModule: Bool
+    public let replacesMicrophoneActivity: Bool
     public var preferredMode: ActivityMode
     public var expandedLayout: ActivityExpandedLayout
     /// Optional explicit interactive hit areas (top-left coordinates per variant), merged with auto-discovered controls.
@@ -85,6 +86,7 @@ public enum IslandActivityKit {
         allowsLockScreenExpansion: Bool = false,
         preferredMode: ActivityMode = .compact,
         hidesAttachedAVModule: Bool = false,
+        replacesMicrophoneActivity: Bool = false,
         expandedLayout: ActivityExpandedLayout = .automatic,
         @ViewBuilder compactLeading: () -> L,
         @ViewBuilder compactTrailing: () -> T,
@@ -98,6 +100,7 @@ public enum IslandActivityKit {
         self.allowsLockScreenExpansion = allowsLockScreenExpansion
         self.preferredMode = preferredMode
         self.hidesAttachedAVModule = hidesAttachedAVModule
+        self.replacesMicrophoneActivity = replacesMicrophoneActivity
         self.expandedLayout = expandedLayout
         let l = AnyView(compactLeading())
         let t = AnyView(compactTrailing())
@@ -121,6 +124,7 @@ public enum IslandActivityKit {
         allowsLockScreenExpansion: Bool = false,
         preferredMode: ActivityMode = .compact,
         hidesAttachedAVModule: Bool = false,
+        replacesMicrophoneActivity: Bool = false,
         expandedLayout: ActivityExpandedLayout = .automatic,
         compactLeadingView: @escaping () -> NSView,
         compactTrailingView: @escaping () -> NSView,
@@ -134,6 +138,7 @@ public enum IslandActivityKit {
         self.allowsLockScreenExpansion = allowsLockScreenExpansion
         self.preferredMode = preferredMode
         self.hidesAttachedAVModule = hidesAttachedAVModule
+        self.replacesMicrophoneActivity = replacesMicrophoneActivity
         self.expandedLayout = expandedLayout
         self.makeSurfaceContent = [
             .compactLeading: { RenderSurface(contentView: compactLeadingView(), maxSize: $0, fixedHeight: $1) },
@@ -159,6 +164,7 @@ public enum IslandActivityKit {
             allowsLockScreenExpansion: allowsLockScreenExpansion ? true : nil,
             preferredMode: preferredMode != .compact ? preferredMode : nil,
             hidesAttachedAVModule: hidesAttachedAVModule ? true : nil,
+            replacesMicrophoneActivity: replacesMicrophoneActivity ? true : nil,
             interactiveRects: rects.isEmpty ? nil : rects,
             expandedLayout: expandedLayout
         )
@@ -272,6 +278,7 @@ public enum IslandActivityKit {
             allowsLockScreenExpansion: allowsLockScreenExpansion ? true : nil,
             preferredMode: preferredMode != .compact ? preferredMode : nil,
             hidesAttachedAVModule: hidesAttachedAVModule ? true : nil,
+            replacesMicrophoneActivity: replacesMicrophoneActivity ? true : nil,
             interactiveRects: rects.isEmpty ? nil : rects,
             expandedLayout: expandedLayout
         )

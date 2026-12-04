@@ -4,23 +4,41 @@
 set -e
 here=${0:A:h}; b=${ISLAND_BUILD:-${here:h}/build}
 mkdir -p $b
+zsh $here/generic-host.sh
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/av-native-tests ${here:h}/Sources/*.swift(N) $here/av-native-tests.swift
+$b/av-native-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/microphone-client-tests ${here:h}/Sources/*.swift(N) $here/microphone-client-tests.swift
+$b/microphone-client-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/metrics-tests ${here:h}/Sources/*.swift(N) $here/tests.swift $here/nowplaying-tests.swift $here/contracts-tests.swift
 $b/metrics-tests
 # Banners have their own @main (no hook in tests.swift).
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/banner-tests ${here:h}/Sources/*.swift(N) $here/banners-tests.swift
 $b/banner-tests
+ISLAND_BUILD=$b zsh "$here/keyboard-mute.sh"
+ISLAND_BUILD=$b zsh "$here/slider-icon.sh"
+ISLAND_BUILD=$b zsh "$here/focus.sh"
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/airdrop-tests ${here:h}/Sources/*.swift(N) $here/airdrop-tests.swift
 $b/airdrop-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activities-tests ${here:h}/Sources/*.swift(N) $here/activities-tests.swift
 $b/activities-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/timer-tests ${here:h}/Sources/*.swift(N) $here/timer-tests.swift
 $b/timer-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-facetime-tests ${here:h}/Sources/*.swift(N) $here/alarm-facetime-tests.swift
+$b/alarm-facetime-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-obstruction-tests ${here:h}/Sources/*.swift(N) $here/alarm-obstruction-tests.swift
+$b/alarm-obstruction-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lockscreen-tests ${here:h}/Sources/*.swift(N) $here/lockscreen-tests.swift
 $b/lockscreen-tests
+clang -arch x86_64 -dynamiclib -framework CoreFoundation -o $b/hosting-fault.dylib $here/hosting-fault.c
+for fault in level type membership; do
+    GG_TEST_HOSTING_FAULT=$fault DYLD_INSERT_LIBRARIES=$b/hosting-fault.dylib $b/lockscreen-tests
+done
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/swipe-tests ${here:h}/Sources/*.swift(N) $here/swipe-tests.swift
 $b/swipe-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/display-tests ${here:h}/Sources/*.swift(N) $here/display-tests.swift
 $b/display-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/missioncontrol-tests ${here:h}/Sources/*.swift(N) $here/missioncontrol-tests.swift
+$b/missioncontrol-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activity-tests ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/activity-tests.swift
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.ggisland.client</string></dict></plist>' > $b/activity-sandbox-Info.plist
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/><key>com.apple.security.application-groups</key><array><string>group.test.ggisland</string></array></dict></plist>' > $b/activity-sandbox.ent
@@ -64,7 +82,6 @@ clang -arch x86_64 -dynamiclib -framework Foundation -Wl,-weak_framework,SwiftUI
 for fault in symbol layout; do
     GG_TEST_COLOR_FAULT=$fault DYLD_INSERT_LIBRARIES=$b/feature-fault.dylib $b/feature-tests
 done
-GG_TEST_VOICE_FAULT=1 DYLD_INSERT_LIBRARIES=$b/feature-fault.dylib $b/feature-tests
 $cc -framework AppKit -o $b/bridge-contracts $here/bridge-contracts.m
 for mode in happy class selector encoding banner focus disabled preactivation; do
     test_home=$(mktemp -d /tmp/gg-island-bridge.XXXXXX)
@@ -77,3 +94,5 @@ for mode in happy class selector encoding banner focus disabled preactivation; d
 done
 python3 $here/multi-build-offline-test.py
 GG_APPLE_BIN=$b/nonexistent-apple-bin python3 $here/multi-build-offline-test.py
+# Client regressions moved out of the generic host retain their assertions and suite coverage.
+GG_CLIENT_TEST_BUILD=$b/client-tests zsh ${here:h:h}/ggapp/tests/voice-memos.sh

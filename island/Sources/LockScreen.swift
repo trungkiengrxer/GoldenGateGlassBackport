@@ -65,8 +65,7 @@ enum LockScreenSessionParser {
 enum LockScreenAction: Equatable {
     case openFile
     case openApp
-    case stopRecording
-    case stopVoiceMemos
+    case stopScreenRecording
     case mediaTransport
     case timerControl
     case volumeBrightness
@@ -81,7 +80,7 @@ enum LockScreenPolicy {
     }
 
     static func allowsDisplay(_ element: PassiveElement, bundleID: String?, isAirDropFinished: Bool,
-                              mode: LockScreenMode, showLiveActivities: Bool = true,
+                              mode: LockScreenMode, activityKind: String? = nil, showLiveActivities: Bool = true,
                               showsOnLockScreen: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
         if !mode.isLocked { return true }
@@ -91,23 +90,24 @@ enum LockScreenPolicy {
         case .nowPlaying, .media:
             return true
         case .client:
-            if bundleID == TimerActivityClient.bundleID { return true }
+            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" { return true }
             return showLiveActivities && showsOnLockScreen
         }
     }
 
     static func allowsUserExpansion(_ element: PassiveElement, bundleID: String?, mode: LockScreenMode,
+                                    activityKind: String? = nil,
                                     showLiveActivities: Bool = true,
                                     showsOnLockScreen: Bool = false,
                                     allowsLockScreenExpansion: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
-        if case .media(.av) = element { return false }   // 27.3 0x1000b9e5c: AV module never expands
         if !mode.isLocked { return true }
         switch element {
         case .nowPlaying:
             return true
         case .client:
-            if bundleID == TimerActivityClient.bundleID { return true }
+            // ClockAngel also owns Alarm; the Timer exception must not grant new Alarm controls lock-screen access.
+            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" { return true }
             return showLiveActivities && showsOnLockScreen && allowsLockScreenExpansion
         case .airDrop, .media:
             return false
@@ -115,11 +115,12 @@ enum LockScreenPolicy {
     }
 
     static func shouldCollapseOnLock(expanded: PassiveElement?, bundleID: String?, mode: LockScreenMode,
+                                     activityKind: String? = nil,
                                      showLiveActivities: Bool = true,
                                      showsOnLockScreen: Bool = false,
                                      allowsLockScreenExpansion: Bool = false) -> Bool {
         guard mode.isLocked, let expanded else { return false }
-        return !allowsUserExpansion(expanded, bundleID: bundleID, mode: mode,
+        return !allowsUserExpansion(expanded, bundleID: bundleID, mode: mode, activityKind: activityKind,
                                     showLiveActivities: showLiveActivities,
                                     showsOnLockScreen: showsOnLockScreen,
                                     allowsLockScreenExpansion: allowsLockScreenExpansion)
@@ -128,7 +129,7 @@ enum LockScreenPolicy {
     static func allowsAction(_ action: LockScreenAction, mode: LockScreenMode) -> Bool {
         guard mode.isLocked else { return true }
         switch action {
-        case .openFile, .openApp, .stopRecording, .stopVoiceMemos:
+        case .openFile, .openApp, .stopScreenRecording:
             return false
         case .mediaTransport, .timerControl, .volumeBrightness, .lowPowerMode:
             return true
@@ -138,15 +139,19 @@ enum LockScreenPolicy {
 
 // MARK: - 26.6 SkyLight Lock-Screen Space Delegation
 
-/// Places ONLY the island's own NSPanel into an unmanaged SkyLight space at level 400
-/// (`kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock`) while locked, and removes it on unlock so the panel
-/// stays at normal `.statusBar` level (below menus) during normal desktop use.
+/// Owns the island panels' persistent unmanaged desktop target or separate level-400 lock target.
 final class LockScreenSpace {
-    static func compatibilityFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+    enum Target { case lockScreen, centerHUD }
+
+    static func compatibilityFailure(target: Target = .lockScreen, symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
         let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
         // island.tsv I17 named SkyLight exports rows 2-8 and uint32 lock-space level row 9.
         if let failure = ggSymbolsFailure(handle, ["SLSMainConnectionID", "SLSSpaceCreate", "SLSSpaceDestroy",
             "SLSSpaceSetAbsoluteLevel", "SLSShowSpaces", "SLSSpaceAddWindowsAndRemoveFromSpaces", "SLSRemoveWindowsFromSpaces"], symbols: symbols) { return failure }
+        if target == .centerHUD {
+            guard centerHUDLevel(handle: handle, symbols: symbols) != nil else { return "missing or invalid desktop HUD space level" }
+            return ggSymbolsFailure(handle, ["SLSSpaceGetAbsoluteLevel", "SLSSpaceGetType", "SLSCopySpacesForWindows"], symbols: symbols)
+        }
         guard let level = symbols(handle, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock"),
               level.load(as: UInt32.self) == 400 else { return "wrong lock-screen space level" }
         return ggSymbolsFailure(UnsafeMutableRawPointer(bitPattern: -2), ["CGSessionCopyCurrentDictionary"], symbols: symbols)
@@ -154,12 +159,28 @@ final class LockScreenSpace {
     /// kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock (verified 400 in 26.6 & 27.3 SkyLight) [V].
     static let lockScreenSpaceLevel: Int32 = 400
 
+    private static func centerHUDLevel(handle: UnsafeMutableRawPointer?, symbols: GGSymbolLookup) -> Int32? {
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 {
+            // ControlCenter 26.6 0x10024b400..60e creates its type-3 Space at the default level.
+            // Avoids 26's entitlement-restricted 750...799 range; swipe composition still needs visual validation.
+            guard let pointer = symbols(handle, "kSLSSpaceAbsoluteLevelDefault"),
+                  pointer.load(as: Int32.self) == 0 else { return nil }
+            return 0
+        }
+        // MenuBarAgent 27.3 0x1001d7470 loads the exported Int32 and subtracts one with overflow checking.
+        guard let pointer = symbols(handle, "kSLSSpaceAbsoluteLevelPrivacyIndicator") else { return nil }
+        let level = pointer.load(as: Int32.self)
+        return level > 1 ? level - 1 : nil
+    }
+
     private typealias MainConnFn = @convention(c) () -> Int32
     // 26.6 SkyLight: create 0x7ff8094f41ae takes an optional dictionary and returns a 64-bit space ID;
     // add 0x7ff8094f27cb, destroy 0x7ff8094f44ef and show 0x7ff8094f2c27 have no status return [V].
     private typealias SpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
     private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Void
     private typealias SpaceSetLevelFn = @convention(c) (Int32, UInt64, Int32) -> Void
+    private typealias SpaceGetLevelFn = @convention(c) (Int32, UInt64) -> Int32
+    private typealias CopySpacesFn = @convention(c) (Int32, UInt32, CFArray) -> Unmanaged<CFArray>?
     private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Void
     private typealias AddWindowsFn = @convention(c) (Int32, UInt64, CFArray, Int32) -> Void
     private typealias RemoveWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Void
@@ -169,18 +190,27 @@ final class LockScreenSpace {
         let create: SpaceCreateFn
         let destroy: SpaceDestroyFn
         let setLevel: SpaceSetLevelFn
+        let getLevel: SpaceGetLevelFn?
+        let getType: SpaceGetLevelFn?
+        let copySpaces: CopySpacesFn?
         let show: ShowSpacesFn
         let addWindows: AddWindowsFn
         let removeWindows: RemoveWindowsFn
     }
 
     private let api: API?
-    private var spaceID: UInt64 = 0
+    private let absoluteLevel: Int32
+    private let target: Target
+    private(set) var spaceID: UInt64 = 0
+    private(set) var runtimeFailure: String?
     private var delegatedWindows: Set<Int> = []
     var delegatedWindowCount: Int { delegatedWindows.count }
 
-    init() {
-        guard Self.compatibilityFailure() == nil,
+    init(target: Target = .lockScreen) {
+        self.target = target
+        let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        absoluteLevel = target == .centerHUD ? (Self.centerHUDLevel(handle: handle, symbols: ggLookupSymbol) ?? 0) : Self.lockScreenSpaceLevel
+        guard Self.compatibilityFailure(target: target) == nil,
               let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
             api = nil
             return
@@ -196,6 +226,9 @@ final class LockScreenSpace {
            let addWindows = sym("SLSSpaceAddWindowsAndRemoveFromSpaces", AddWindowsFn.self),
            let removeWindows = sym("SLSRemoveWindowsFromSpaces", RemoveWindowsFn.self) {
             api = API(mainConn: mainConn, create: create, destroy: destroy, setLevel: setLevel,
+                      getLevel: sym("SLSSpaceGetAbsoluteLevel", SpaceGetLevelFn.self),
+                      getType: sym("SLSSpaceGetType", SpaceGetLevelFn.self),
+                      copySpaces: sym("SLSCopySpacesForWindows", CopySpacesFn.self),
                       show: show, addWindows: addWindows, removeWindows: removeWindows)
         } else {
             api = nil
@@ -213,18 +246,36 @@ final class LockScreenSpace {
 
     @discardableResult
     func delegate(windowNumber: Int) -> Bool {
-        guard let api, windowNumber > 0 else { return false }
+        guard let api, runtimeFailure == nil, windowNumber > 0 else { return false }
         if delegatedWindows.contains(windowNumber) { return true }
         let cid = api.mainConn()
         if spaceID == 0 {
             spaceID = api.create(cid, 1, nil)
             guard spaceID != 0 else { return false }
-            api.setLevel(cid, spaceID, Self.lockScreenSpaceLevel)
+            api.setLevel(cid, spaceID, absoluteLevel)
+            if target == .centerHUD, api.getLevel?(cid, spaceID) != absoluteLevel || api.getType?(cid, spaceID) != 3 {
+                runtimeFailure = "WindowServer rejected unmanaged desktop HUD Space contract"
+                api.destroy(cid, spaceID)
+                spaceID = 0
+                ggFeatureLog("centerhud-hosting", runtimeFailure)
+                return false
+            }
             api.show(cid, [NSNumber(value: spaceID)] as CFArray)
         }
         api.addWindows(cid, spaceID, [NSNumber(value: windowNumber)] as CFArray, 7)
+        if target == .centerHUD {
+            // SkyLight 26.6 0x7ff8093463af..407: mask 7 excludes unmanaged Spaces; mask 15 includes both kinds.
+            let spaces = api.copySpaces?(cid, 15, [NSNumber(value: windowNumber)] as CFArray)?.takeRetainedValue() as? [NSNumber]
+            guard spaces == [NSNumber(value: spaceID)] else {
+                api.removeWindows(cid, [NSNumber(value: windowNumber)] as CFArray, [NSNumber(value: spaceID)] as CFArray)
+                runtimeFailure = "WindowServer did not exclusively associate window with unmanaged HUD Space"
+                if delegatedWindows.isEmpty { api.destroy(cid, spaceID); spaceID = 0 }
+                ggFeatureLog("centerhud-hosting", runtimeFailure)
+                return false
+            }
+        }
         delegatedWindows.insert(windowNumber)
-        lockLog.info("delegated island window \(windowNumber) to lock space \(self.spaceID) at level \(Self.lockScreenSpaceLevel)")
+        lockLog.info("delegated island window \(windowNumber) to unmanaged space \(self.spaceID) at level \(self.absoluteLevel)")
         return true
     }
 

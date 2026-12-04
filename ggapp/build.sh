@@ -2,7 +2,7 @@
 # Builds GGApp.dylib, GGAppLoader.dylib and GGLegibility.dylib (x86_64, ad-hoc signed).
 # Swift uses SwiftUICore 26.6 SPI: interface = SDK interface + SPI/appendix.swiftinterface, combined into build/fake
 # so this module replaces the SDK module at compile time. Links through SwiftUI (re-exports SwiftUICore), weakly:
-# missing symbols become NULL instead of dyld stopping the app. Also compiles IslandActivityKit + VoiceMemosViews from
+# missing symbols become NULL instead of dyld stopping the app. Also compiles IslandActivityKit from
 # island/ so the Voice Memos module drives the island through the Island Activity API. A first link pass collects the
 # needed SwiftUI symbols and generates gg_spi_syms for local consumer checks and all-build ABI verification.
 # Run: ggapp/build.sh
@@ -24,7 +24,8 @@ link() {   # link <output> <extra .o files>
     swiftc -target x86_64-apple-macos26.0 -O -module-name GGApp -D GGAPP_NO_NSHOSTINGVIEW -emit-library -o $out \
         -I $b/fake -Xlinker -weak_framework -Xlinker SwiftUI -framework AppKit -framework QuartzCore \
         -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGApp.dylib \
-        $here/Sources/*.swift ${here:h}/island/Sources/ActivityWire.swift ${here:h}/island/Sources/VoiceMemosViews.swift ${here:h}/island/ClientKit/*.swift $objs "$@"
+        $here/Sources/*.swift ${here:h}/island/Sources/ActivityWire.swift ${here:h}/island/Sources/SystemActivities.swift \
+        ${here:h}/island/ClientKit/*.swift $objs "$@"
 }
 print 'const char *const gg_spi_syms[] = {0};' > $b/obj/spisyms.c
 clang -arch x86_64 -c -o $b/obj/spisyms.o $b/obj/spisyms.c
@@ -37,9 +38,16 @@ link $b/GGApp.dylib $b/obj/spisyms.o
 clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall -dynamiclib -install_name /Users/Shared/GoldenGate/GGAppLoader.dylib \
     -o $b/GGAppLoader.dylib $here/Stage1/Stage1.c
 # GGLegibility.dylib: 27 slider path, no AppKit/SwiftUI (can load into the Dock).
-clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -dynamiclib \
-    -install_name /Users/Shared/GoldenGate/GGLegibility.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics \
-    -F/System/Library/PrivateFrameworks -weak_framework SkyLight -o $b/GGLegibility.dylib $here/Legibility/Legibility.m \
-    $here/Legibility/Recipe27.c $here/Legibility/Recipe.m   # in-app glass 27 recipes
+legobjs=()
+for m in $here/Legibility/Legibility.m $here/Legibility/Recipe27.c $here/Legibility/Recipe.m $here/Legibility/CenterHUD.m $here/Legibility/MissionControl.m; do
+    o=$b/obj/leg-${m:t:r}.o
+    clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -c -o $o $m
+    legobjs+=$o
+done
+swiftc -target x86_64-apple-macos26.0 -O -emit-library -o $b/GGLegibility.dylib \
+    -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGLegibility.dylib \
+    -framework Foundation -framework QuartzCore -framework CoreGraphics \
+    -F/System/Library/PrivateFrameworks -Xlinker -weak_framework -Xlinker SkyLight \
+    ${here:h}/island/Sources/Metrics.swift ${here:h}/island/Sources/ObstructionGeometry.swift $legobjs
 codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib 2>/dev/null
 echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib and $b/GGLegibility.dylib"

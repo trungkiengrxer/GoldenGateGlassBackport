@@ -41,6 +41,7 @@ struct LockScreenTests {
         testDelayedUnlock()
         testSpoofedUnlockAndNewLock()
         testSpaceTracking()
+        testCenterHUDHosting()
 
         print("lockscreen-tests: \(passed) OK, \(failed) FAIL")
         if failed > 0 { exit(1) }
@@ -118,6 +119,10 @@ struct LockScreenTests {
                                               mode: .lockedLogin, showLiveActivities: false),
               "generic client hidden when showLiveActivities=false on lock screen")
 
+        check(LockScreenPolicy.allowsUserExpansion(.media(.av(.camera)), bundleID: nil, mode: .unlocked),
+              "camera attribution can expand while unlocked")
+        check(LockScreenPolicy.allowsUserExpansion(.media(.av(.mic)), bundleID: nil, mode: .unlocked),
+              "microphone attribution can expand while unlocked")
         // Expansion rules on lockedLogin (27.3 allowsUserExpansionOnLockScreen)
         check(LockScreenPolicy.allowsUserExpansion(.nowPlaying, bundleID: nil, mode: .lockedLogin),
               "Now Playing can expand on lock screen")
@@ -127,10 +132,12 @@ struct LockScreenTests {
               "AirDrop cannot expand on lock screen")
         check(!LockScreenPolicy.allowsUserExpansion(.media(.screenRecording), bundleID: nil, mode: .lockedLogin),
               "Screen Recording cannot expand on lock screen")
-        check(!LockScreenPolicy.allowsUserExpansion(.media(.voiceMemos), bundleID: nil, mode: .lockedLogin),
-              "Voice Memos cannot expand on lock screen")
+        check(!LockScreenPolicy.allowsUserExpansion(.client("test/recorder"), bundleID: "test.recorder", mode: .lockedLogin),
+              "Recording client cannot expand on lock screen")
         check(!LockScreenPolicy.allowsUserExpansion(.media(.av(.camera)), bundleID: nil, mode: .lockedLogin),
               "AV module cannot expand on lock screen (27.3 0x1000b9e5c)")
+        check(!LockScreenPolicy.allowsUserExpansion(.media(.av(.mic)), bundleID: nil, mode: .lockedLogin),
+              "microphone attribution cannot expand while locked")
         check(!LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: "com.example.app", mode: .lockedLogin),
               "generic third-party client cannot expand on lock screen")
 
@@ -139,6 +146,9 @@ struct LockScreenTests {
               "AirDrop expanded collapses on lock")
         check(LockScreenPolicy.shouldCollapseOnLock(expanded: .media(.screenRecording), bundleID: nil, mode: .lockedLogin),
               "Screen Recording expanded collapses on lock")
+        check(LockScreenPolicy.shouldCollapseOnLock(expanded: .media(.av(.camera)), bundleID: nil, mode: .lockedLogin)
+                && LockScreenPolicy.shouldCollapseOnLock(expanded: .media(.av(.mic)), bundleID: nil, mode: .lockedLogin),
+              "camera and microphone names collapse on lock")
         check(!LockScreenPolicy.shouldCollapseOnLock(expanded: timerEl, bundleID: TimerActivityClient.bundleID, mode: .lockedLogin),
               "Timer expanded stays open on lock")
         check(!LockScreenPolicy.shouldCollapseOnLock(expanded: .nowPlaying, bundleID: nil, mode: .lockedLogin),
@@ -150,8 +160,9 @@ struct LockScreenTests {
         check(LockScreenPolicy.allowsAction(.openFile, mode: .unlocked), "openFile allowed unlocked")
         check(!LockScreenPolicy.allowsAction(.openFile, mode: .lockedLogin), "openFile blocked locked")
         check(!LockScreenPolicy.allowsAction(.openApp, mode: .lockedLogin), "openApp blocked locked")
-        check(!LockScreenPolicy.allowsAction(.stopRecording, mode: .lockedLogin), "stopRecording blocked locked")
-        check(!LockScreenPolicy.allowsAction(.stopVoiceMemos, mode: .lockedLogin), "stopVoiceMemos blocked locked")
+        check(!LockScreenPolicy.allowsAction(.stopScreenRecording, mode: .lockedLogin), "stopScreenRecording blocked locked")
+        check(!LockScreenPolicy.allowsUserExpansion(.client("test/recorder"), bundleID: "test.recorder", mode: .lockedLogin),
+              "Client recording controls blocked locked")
         check(LockScreenPolicy.allowsAction(.mediaTransport, mode: .lockedLogin), "mediaTransport allowed locked")
         check(LockScreenPolicy.allowsAction(.timerControl, mode: .lockedLogin), "timerControl allowed locked")
         check(LockScreenPolicy.allowsAction(.volumeBrightness, mode: .lockedLogin), "volumeBrightness allowed locked")
@@ -212,5 +223,53 @@ struct LockScreenTests {
 
     static func testSpaceLevelConstant() {
         check(LockScreenSpace.lockScreenSpaceLevel == 400, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock = 400 [V]")
+    }
+
+    static func testCenterHUDHosting() {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
+                            styleMask: .borderless, backing: .buffered, defer: false)
+        let space = LockScreenSpace(target: .centerHUD)
+        check(LockScreenSpace.compatibilityFailure(target: .centerHUD) == nil, "desktop HUD hosting contract available")
+        let delegated = space.delegate(windowNumber: panel.windowNumber)
+        let injectedFailure = ProcessInfo.processInfo.environment["GG_TEST_HOSTING_FAULT"] != nil
+        check(delegated != injectedFailure, "default-level unmanaged HUD succeeds unless server contract is rejected")
+        if !delegated {
+            check(space.runtimeFailure != nil && space.spaceID == 0 && space.delegatedWindowCount == 0,
+                  "server-rejected HUD level leaves no delegated windows or Space")
+            check(!space.delegate(windowNumber: panel.windowNumber) && space.spaceID == 0,
+                  "unsupported HUD target stays disabled without repeated allocation")
+            check(LockScreenSpace.compatibilityFailure() == nil, "HUD level rejection preserves independent lock hosting")
+            panel.close()
+            return
+        }
+        let first = space.spaceID
+        space.undelegate(windowNumber: panel.windowNumber)
+        check(space.delegate(windowNumber: panel.windowNumber) && space.spaceID == first && first != 0,
+              "HUD target survives detach and reattach across lock routing")
+        check(space.delegate(windowNumber: panel.windowNumber) && space.delegatedWindowCount == 1,
+              "persistent HUD delegation stays idempotent")
+        // 25G72 SkyLight 0x7ff8094f34d4 / 0x7ff8094f6478: inspect the real server association and level.
+        typealias MainConnection = @convention(c) () -> Int32
+        typealias CopySpaces = @convention(c) (Int32, UInt32, CFArray) -> Unmanaged<CFArray>?
+        typealias GetLevel = @convention(c) (Int32, UInt64) -> Int32
+        let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)!
+        let connection = unsafeBitCast(dlsym(handle, "SLSMainConnectionID")!, to: MainConnection.self)()
+        let copySpaces = unsafeBitCast(dlsym(handle, "SLSCopySpacesForWindows")!, to: CopySpaces.self)
+        let getLevel = unsafeBitCast(dlsym(handle, "SLSSpaceGetAbsoluteLevel")!, to: GetLevel.self)
+        let is26 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
+        let expected = is26 ? dlsym(handle, "kSLSSpaceAbsoluteLevelDefault")!.load(as: Int32.self)
+            : dlsym(handle, "kSLSSpaceAbsoluteLevelPrivacyIndicator")!.load(as: Int32.self) - 1
+        let windows = [NSNumber(value: panel.windowNumber)] as CFArray
+        panel.collectionBehavior.remove(.canJoinAllSpaces)
+        let associated = copySpaces(connection, 15, windows)?.takeRetainedValue() as? [NSNumber]
+        check(associated == [NSNumber(value: space.spaceID)],
+              "WindowServer associates panel with persistent HUD Space after collection behavior update")
+        check(getLevel(connection, space.spaceID) == expected, "WindowServer stores native default level on macOS 26")
+        space.undelegate(windowNumber: panel.windowNumber)
+        let detached = copySpaces(connection, 15, windows)?.takeRetainedValue() as? [NSNumber]
+        check(detached?.contains(NSNumber(value: first)) == false, "undelegation removes actual server association")
+        panel.close()
+        check(LockScreenSpace.compatibilityFailure(target: .centerHUD, symbols: { _, _ in nil }) != nil,
+              "missing HUD symbols fail without invoking server")
     }
 }

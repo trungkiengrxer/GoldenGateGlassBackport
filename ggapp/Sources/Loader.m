@@ -127,59 +127,9 @@ BOOL ggSwizzle(Class c, SEL s, IMP imp, IMP *orig) {
     return YES;
 }
 
-/// Calls f(image name, GOT slot) for each x86_64 stub `jmp *slot(%rip)` (FF 25 rel32) in __TEXT,__stubs of every image.
-static void eachStubSlot(void (^f)(const char *image, void **slot)) {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        unsigned long sz = 0;
-        uint8_t *s = getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i), "__TEXT", "__stubs", &sz);
-        for (unsigned long k = 0; s && k + 6 <= sz && s[k] == 0xff && s[k + 1] == 0x25; k += 6) {
-            int32_t rel; memcpy(&rel, s + k + 2, 4);
-            f(_dyld_get_image_name(i), (void **)(s + k + 6 + rel));
-        }
-    }
-}
-
-static BOOL hasSuffix(const char *s, const char *suf) {
-    size_t a = strlen(s), b = strlen(suf);
-    return a >= b && strcmp(s + a - b, suf) == 0;
-}
-
-/// Redirects calls to target from one image to replacement. In the shared cache an image's stubs point to coalesced GOT
-/// slots outside its own __got (DesignLibrary: all 780 stubs), so slots are found through __stubs. Only patches slots no
-/// other image shares (checks every loaded image). Returns the number of patched slots, -1 if a slot is shared.
-/// Simplification: an image loaded later (dlopen) sharing a slot would be affected; recheck in a _dyld_register callback if seen.
-int gg_patch_got(const char *imageSuffix, void *target, void *replacement) {
-    if (!target || !replacement) return 0;
-    NSMutableSet<NSValue *> *mine = [NSMutableSet set];
-    eachStubSlot(^(const char *image, void **slot) {
-        if (hasSuffix(image, imageSuffix) && *slot == target) [mine addObject:[NSValue valueWithPointer:slot]];
-    });
-    __block BOOL shared = NO;
-    eachStubSlot(^(const char *image, void **slot) {
-        if (!hasSuffix(image, imageSuffix) && [mine containsObject:[NSValue valueWithPointer:slot]]) {
-            ggLog(@"GOT slot %p shared with %s, not patching", slot, image);
-            shared = YES;
-        }
-    });
-    if (shared) return -1;
-    int n = 0;
-    for (NSValue *v in mine) {
-        void **slot = v.pointerValue;
-        uintptr_t page = (uintptr_t)slot & ~(uintptr_t)(getpagesize() - 1);
-        // Restore the exact previous page protection (read with mach_vm_region), do not assume read-only.
-        mach_vm_address_t addr = page; mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
-        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS
-            || addr > page) { ggLog(@"cannot read the page protection of GOT slot %p", slot); continue; }
-        int old = (info.protection & VM_PROT_READ ? PROT_READ : 0) | (info.protection & VM_PROT_WRITE ? PROT_WRITE : 0);
-        if (!(old & PROT_WRITE) && mprotect((void *)page, getpagesize(), old | PROT_WRITE)) { ggLog(@"mprotect of GOT slot failed %d", errno); continue; }
-        *slot = replacement;
-        if (!(old & PROT_WRITE)) mprotect((void *)page, getpagesize(), old);
-        ggLog(@"patched GOT slot %p (previous page protection %d)", slot, old);
-        n++;
-    }
-    return n;
-}
+#define GG_GOT_LOG(...) ggLog(__VA_ARGS__)
+#include "../Shared/ScopedGOT.h"
+#undef GG_GOT_LOG
 
 static NSString *guardPath(NSString *ext) {
     return [[gLogDir stringByAppendingPathComponent:@"guard"] stringByAppendingPathComponent:[gBid stringByAppendingPathExtension:ext]];
@@ -256,6 +206,8 @@ void gg_install_all(void) {
         callInstall("settingsSlider", "gg_settings_slider_install", ggSetting(@"GGApp.settingsSlider"));
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.VoiceMemos"])
         callInstall("voiceMemosWaveform", "gg_voicememos_install", ggSetting(@"GGApp.voiceMemosWaveform"));
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.screencaptureui"])
+        callInstall("screenRecording", "gg_screenshot_activity_install", ggSetting(@"GGApp.island"));
     if (ggSetting(@"GGApp.legibility")) {   // 27 slider path (GGLegibility.dylib in the same directory)
         Dl_info me;
         if (dladdr((const void *)gg_install_all, &me) && me.dli_fname) {

@@ -285,6 +285,7 @@ private let vmStopCGColor = NSColor(srgbRed: 1, green: 0.3504, blue: 0.3462, alp
 
         let act = IslandActivity(
             kind: "voiceMemos",
+            replacesMicrophoneActivity: true,
             compactLeadingView: { leading },
             compactTrailingView: { trailing },
             minimalView: { minimal },

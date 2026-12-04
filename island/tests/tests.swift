@@ -246,42 +246,46 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
                && airDropEnd(cancelled: true) == nil, "airDropCancelledEndsWithoutReady")
         // 26.6 STMediaStatusDomain attributions (bundle ids) -> system activity shown in the island (RE s22).
         expect(mediaActivity(camera: [], mic: [], screen: []) == nil, "mediaIdle")
-        expect(mediaActivity(camera: [], mic: ["com.apple.VoiceMemos"], screen: []) == .voiceMemos, "mediaVoiceMemos")
+        expect(mediaActivity(camera: [], mic: ["test.recorder"], screen: []) == .av(.mic), "mediaRecorderUsesGenericMic")
         expect(mediaActivity(camera: [], mic: ["us.zoom.xos"], screen: []) == .av(.mic), "mediaMic")
         expect(mediaActivity(camera: ["us.zoom.xos"], mic: ["us.zoom.xos"], screen: []) == .av(.camera), "mediaCameraWinsOverMic")
-        expect(mediaActivity(camera: [], mic: ["com.apple.VoiceMemos"], screen: ["com.apple.screencaptureui"]) == .screenRecording,
+        expect(mediaActivity(camera: [], mic: ["test.recorder"], screen: ["com.apple.screencaptureui"]) == .screenRecording,
                "mediaScreenRecordingFirst")
         expect(mediaActivity(camera: [], mic: [], screen: ["com.example.Sharer"]) == nil, "mediaOtherScreenCaptureIgnored")
         // All activities at once, in priority order; camera + mic of a call is one AV module (camera icon).
         expect(mediaActivities(camera: ["us.zoom.xos"], mic: ["us.zoom.xos"], screen: ["com.apple.screencaptureui"])
                == [.screenRecording, .av(.camera)], "mediaActivitiesScreenAndCall")
-        expect(mediaActivities(camera: [], mic: ["com.apple.VoiceMemos", "us.zoom.xos"], screen: []) == [.voiceMemos, .av(.mic)],
-               "mediaActivitiesVoiceMemosAndMic")
-        expect(mediaActivities(camera: [], mic: ["com.apple.VoiceMemos"], screen: []) == [.voiceMemos], "mediaActivitiesVoiceMemosOnly")
+        expect(mediaActivities(camera: [], mic: ["test.recorder", "test.call"], screen: []) == [.av(.mic)],
+               "mediaActivitiesMultipleMicApps")
+        expect(mediaActivities(camera: [], mic: ["test.recorder"], screen: []) == [.av(.mic)], "mediaActivitiesRecorderOnly")
         // Privacy indicator kinds (WindowServer dot, RE 22.11): any attributed app counts, not only screencaptureui.
         expect(privacyKinds(camera: [], mic: [], screen: [], systemAudio: []).isEmpty, "privacyNone")
-        expect(privacyKinds(camera: ["us.zoom.xos"], mic: ["com.apple.VoiceMemos"], screen: ["com.example.Sharer"], systemAudio: ["x"])
+        expect(privacyKinds(camera: ["us.zoom.xos"], mic: ["test.recorder"], screen: ["com.example.Sharer"], systemAudio: ["x"])
                == [.camera, .microphone, .screenRecording, .systemAudio], "privacyAllKinds")
         // Split (mitosis, RE 22.8): the first two elements, both needing a minimal view; otherwise one element.
         expect(splitPair([1, 2, 3], hasMinimal: { _ in true }).map { [$0.0, $0.1] } == [1, 2], "splitFirstTwo")
         expect(splitPair([1, 2], hasMinimal: { $0 != 2 }) == nil && splitPair([1], hasMinimal: { _ in true }) == nil,
                "splitNeedsTwoMinimals")
-        expect(effectiveMediaActivities([.screenRecording, .voiceMemos, .av(.mic)], clientBundles: ["com.apple.VoiceMemos"])
-               == [.screenRecording, .av(.mic)], "effectiveMediaDropsVoiceMemosWhenClientActive")
-        expect(effectiveMediaActivities([.voiceMemos], clientBundles: ["com.example.other"]) == [.voiceMemos],
-               "effectiveMediaKeepsVoiceMemosFallback")
-        // Click on a split container (RE 22.20): that element becomes the primary expanded, adjunct included; the AV
-        // module has no expanded view yet.
-        expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .media(.voiceMemos)) == .media(.voiceMemos),
+        expect(mediaActivities(camera: [], mic: ["test.recorder", "test.call"], screen: ["com.apple.screencaptureui"],
+                               replacingMicrophoneBundles: ["test.recorder"]) == [.screenRecording, .av(.mic)],
+               "effectiveMediaReplacesOnlyClientMic")
+        expect(mediaActivities(camera: [], mic: ["test.recorder"], screen: [], replacingMicrophoneBundles: ["test.other"]) == [.av(.mic)],
+               "effectiveMediaKeepsUnrelatedMic")
+        // Click on either split container requests that element's expanded view, including the AV module.
+        expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .client("test/recorder")) == .client("test/recorder"),
                "splitTapAdjunctExpandsAdjunct")
-        expect(splitExpansionTarget(onAdjunct: false, primary: .nowPlaying, adjunct: .media(.voiceMemos)) == .nowPlaying,
+        expect(splitExpansionTarget(onAdjunct: false, primary: .nowPlaying, adjunct: .client("test/recorder")) == .nowPlaying,
                "splitTapPrimaryExpandsPrimary")
-        expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .media(.av(.camera))) == nil, "splitTapAVIgnored")
+        expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .media(.av(.camera))) == .media(.av(.camera)), "splitTapAVExpands")
+        expect(splitExpansionTarget(onAdjunct: false, primary: .media(.av(.mic)), adjunct: .nowPlaying) == .media(.av(.mic)), "splitTapMicPrimaryExpands")
+        expect(!needsPassiveTransition(from: .media(.av(.camera)), to: .media(.av(.mic))), "avIconChangeKeepsSameModule")
+        expect(needsPassiveTransition(from: .media(.av(.camera)), to: .media(.screenRecording)), "otherMediaChangesPrimary")
+        expect(!needsPassiveTransition(from: nil, to: .media(.av(.camera))), "avFirstAppearanceNoSwitch")
         // RE 22.25 (3): beside an expanded body only consequential elements and the AV module stay as the adjunct.
         expect(adjunctBesideExpanded(.airDrop), "adjunctBesideExpandedAirDrop")
         expect(adjunctBesideExpanded(.media(.screenRecording)), "adjunctBesideExpandedScreenRecording")
         expect(adjunctBesideExpanded(.media(.av(.camera))), "adjunctBesideExpandedAV")
-        expect(!adjunctBesideExpanded(.media(.voiceMemos)), "adjunctBesideExpandedNotVoiceMemos")
+        expect(!adjunctBesideExpanded(.client("test/recorder")), "adjunctBesideExpandedNotOrdinaryRecorder")
         expect(!adjunctBesideExpanded(.nowPlaying), "adjunctBesideExpandedNotNowPlaying")
         expect(!adjunctBesideExpanded(.client("1/a")), "adjunctBesideExpanded.client")
         expect(splitExpansionTarget(onAdjunct: true, primary: .nowPlaying, adjunct: .client("1/a")) == .client("1/a"),
@@ -293,17 +297,17 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         // RE 22.25: whichever way the body was expanded, the first other element that qualifies sits beside it
         // (hidden -> visible = mitosis when it arrives later), the rest stay hidden.
         expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.airDrop, .nowPlaying]) == .airDrop, "expandedAdjunctArrivingAirDrop")
-        expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.media(.voiceMemos), .nowPlaying]) == nil, "expandedAdjunctNoneForOrdinary")
-        expect(adjunctBesideExpanded(expanded: .media(.voiceMemos), elements: [.media(.voiceMemos), .media(.av(.camera)), .nowPlaying])
+        expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.client("test/recorder"), .nowPlaying]) == nil, "expandedAdjunctNoneForOrdinary")
+        expect(adjunctBesideExpanded(expanded: .client("test/recorder"), elements: [.client("test/recorder"), .media(.av(.camera)), .nowPlaying])
                == .media(.av(.camera)), "expandedAdjunctSkipsNowPlaying")
         expect(adjunctBesideExpanded(expanded: .airDrop, elements: [.airDrop]) == nil, "expandedAdjunctNotItself")
         // The user-expanded element outranks the split while it is still present.
-        expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [.screenRecording, .voiceMemos],
-                                   mediaExpanded: .voiceMemos, nowPlayingExpanded: false) == .media(.voiceMemos),
+        expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [.screenRecording, .av(.mic)],
+                                   mediaExpanded: .screenRecording, nowPlayingExpanded: false) == .media(.screenRecording),
                "userExpandedPicksClickedMedia")
-        expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [], mediaExpanded: .voiceMemos,
+        expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [], mediaExpanded: .screenRecording,
                                    nowPlayingExpanded: false) == nil, "userExpandedGoneWithActivity")
-        expect(userExpandedElement(airDrop: true, airDropExpanded: false, media: [.voiceMemos], mediaExpanded: nil,
+        expect(userExpandedElement(airDrop: true, airDropExpanded: false, media: [.av(.mic)], mediaExpanded: nil,
                                    nowPlayingExpanded: true) == .nowPlaying, "userExpandedNowPlaying")
         expect(userExpandedElement(airDrop: false, airDropExpanded: true, media: [], mediaExpanded: nil,
                                    nowPlayingExpanded: false) == nil, "userExpandedAirDropGone")
@@ -397,11 +401,20 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         let s0 = IdleHide.factors(0, hiding: false), sEnd = IdleHide.factors(IdleHide.duration, hiding: false)
         expect(h0 == (1, 1) && near(hMid.w, 0.37, 0.03) && near(hMid.h, 0.46, 0.03) && hEnd == (0, 0)
                && s0 == (1, 1) && sEnd == (1, 1), "idleHideDuoFootage")
+        expect(islandSettingsNotification == "com.goldengate.island.settings", "islandSettingsNotification")
+        expect(!shouldShowIdlePill(showWhenIdle: false, privacyDiameter: 0, hasHiddenActivity: false), "idlePillWithoutReasonHidden")
+        expect(shouldShowIdlePill(showWhenIdle: true, privacyDiameter: 0, hasHiddenActivity: false), "idlePillPreferenceKeepsVisible")
+        expect(shouldShowIdlePill(showWhenIdle: false, privacyDiameter: 6, hasHiddenActivity: false), "idlePrivacyKeepsVisible")
+        expect(shouldShowIdlePill(showWhenIdle: false, privacyDiameter: 0, hasHiddenActivity: true), "idleHiddenActivityKeepsVisible")
         let prefs = UserDefaults(suiteName: "gg-island-tests-\(getpid())")!
-        expect(!showsIdlePill(prefs), "idlePillHiddenByDefault")
+        defer { prefs.removePersistentDomain(forName: "gg-island-tests-\(getpid())") }
+        // A suite inherits NSGlobalDomain, including the user's real idle-pill preference.
+        let globalIdlePill = UserDefaults.standard.bool(forKey: "GGIsland.showWhenIdle")
+        expect(showsIdlePill(prefs) == globalIdlePill, "idlePillInheritsGlobalDefault")
         prefs.set(true, forKey: "GGIsland.showWhenIdle")
         expect(showsIdlePill(prefs), "idlePillShownByFlag")
-        prefs.removePersistentDomain(forName: "gg-island-tests-\(getpid())")
+        prefs.set(false, forKey: "GGIsland.showWhenIdle")
+        expect(!showsIdlePill(prefs), "idlePillHiddenAfterFlagCleared")
     }
 
     static func animator() {
@@ -419,6 +432,32 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         b.setTarget(g.inert)
         let after = b.step(1.0 / 60)
         expect(abs(after.frame.width - before.frame.width) < 15 && !b.isSettled, "animatorRetargetIsContinuous")
+
+        let body = g.expanded(content: CGSize(width: 286, height: 152), type: nil, preference: .standard).shape
+        for target in [g.inert, compact, g.minimal(width: 30, hasAdjunct: true).shape] {
+            var collapse = IslandAnimator(body), minimum = body.frame.height, narrowest = body.frame.width
+            collapse.setTarget(target)
+            for _ in 0..<240 {
+                let frame = collapse.step(1.0 / 120).frame
+                minimum = min(minimum, frame.height)
+                narrowest = min(narrowest, frame.width)
+            }
+            // Inert intentionally uses the 33 pt physical sensor; content zones use the 34 pt dynamic sensor.
+            expect(minimum >= min(g.sensor.height, target.frame.height), "collapseCoversSensor \(target.frame.width): minimum \(minimum)")
+            expect(narrowest < target.frame.width && collapse.isSettled, "collapseKeepsHorizontalSpring \(target.frame.width)")
+        }
+        var physical = IslandAnimator(body, sensorHeight: 32)
+        let physicalIdle = IslandShape(frame: CGRect(x: 930, y: 1041, width: 60, height: 32), cornerRadius: 16)
+        physical.setTarget(physicalIdle)
+        var physicalMinimum = body.frame.height
+        for _ in 0..<240 { physicalMinimum = min(physicalMinimum, physical.step(1.0 / 120).frame.height) }
+        expect(physicalMinimum >= 32 && physical.current == physicalIdle, "collapseUsesPhysicalSensorHeight")
+        physical.setTarget(body)
+        for _ in 0..<8 { _ = physical.step(1.0 / 120) }
+        physical.setTarget(physicalIdle)
+        var interruptedMinimum = physical.current.frame.height
+        for _ in 0..<240 { interruptedMinimum = min(interruptedMinimum, physical.step(1.0 / 120).frame.height) }
+        expect(interruptedMinimum >= 32 && physical.isSettled, "collapseInterruptedStillCoversSensor")
 
         // transitionPolicy.momentaryArrivalResponseScale 0.6: a momentary element (HUD) arrives faster.
         let target = g.expanded(content: CGSize(width: 309, height: 34), type: nil, preference: .defaultPill).shape

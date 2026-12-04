@@ -2,9 +2,18 @@ import Foundation
 
 struct Effect {
     let key: String
+    let prefKey: String
     let title: String
     let detail: String
     let defaultOn: Bool
+
+    init(key: String, prefKey: String? = nil, title: String, detail: String, defaultOn: Bool) {
+        self.key = key
+        self.prefKey = prefKey ?? ("GGApp." + key)
+        self.title = title
+        self.detail = detail
+        self.defaultOn = defaultOn
+    }
 }
 
 let effects = [
@@ -14,6 +23,7 @@ let effects = [
     Effect(key: "toolbarPress", title: "Toolbar Button Press", detail: "Show a highlight when you press a toolbar button.", defaultOn: true),
     Effect(key: "pocket", title: "Scroll Edge Effect", detail: "Show a glass edge where content scrolls under controls.", defaultOn: true),
     Effect(key: "sidebar", title: "Sidebar", detail: "Apply the updated glass appearance to supported sidebars.", defaultOn: true),
+    Effect(key: "sidebarCatalyst", title: "Mac Catalyst Sidebars", detail: "Apply the updated sidebar appearance to supported Mac Catalyst apps.", defaultOn: true),
     Effect(key: "sidebarGlass", title: "Sidebar Glass Recipe", detail: "Use the macOS 27 glass recipe for supported sidebars.", defaultOn: false),
     Effect(key: "windowCorners", title: "Window Corners", detail: "Apply the macOS 27 corner shape to supported windows.", defaultOn: true),
     Effect(key: "menuGlass", title: "Interactive Menus", detail: "Animate glass highlights as you move through menus.", defaultOn: true),
@@ -23,6 +33,47 @@ let effects = [
     Effect(key: "systemUI", title: "Glass Transparency in Dock and Control Center", detail: "Apply the glass transparency setting to supported system interfaces.", defaultOn: true),
     Effect(key: "appRecipes", title: "Per-Glass Recipes", detail: "Use the macOS 27 appearance for supported glass surfaces.", defaultOn: true),
 ]
+
+let islandEffects = [
+    Effect(key: "island", title: "Dynamic Island", detail: "Show the macOS 27 Dynamic Island in Control Center.", defaultOn: true),
+    Effect(key: "showWhenIdle", prefKey: "GGIsland.showWhenIdle", title: "Always Show When Idle", detail: "Keep the idle pill visible at the top of the screen when no activity is active.", defaultOn: false),
+    Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: true),
+]
+
+var allEffects: [Effect] { effects + islandEffects }
+let islandSettingsNotificationName = "com.goldengate.island.settings"
+
+func isIslandSubtoggleDisabled(key: String, appOff: Bool, islandOn: Bool) -> Bool {
+    appOff || (key != "island" && !islandOn)
+}
+
+func isEffectToggleDisabled(key: String, appOff: Bool, values: [String: Bool]) -> Bool {
+    appOff || (key == "flexGlassButton" && values["flex"] == false)
+        || (["sidebarGlass", "sidebarCatalyst"].contains(key) && values["sidebar"] == false)
+}
+
+func notifiesIslandSettings(key: String) -> Bool { key == "showWhenIdle" || key == "timerNumericTransition" }
+
+func systemInterfaceRestarts(key: String) -> [String] {
+    switch key {
+    case "island":
+        return ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"]
+    case "systemUI":
+        return ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"]
+    case "disable":
+        var seen = Set<String>()
+        return (systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")).filter { seen.insert($0).inserted }
+    default: return []
+    }
+}
+
+func applySystemInterfaceRestarts(_ pending: Set<String>, restart: (String) -> Bool) -> Set<String> {
+    var remaining = pending
+    for service in systemInterfaceRestarts(key: "disable") where pending.contains(service) {
+        if restart(service) { remaining.remove(service) }
+    }
+    return remaining
+}
 
 func machineProblem(checkExitCode: Int32) -> String? {
     switch checkExitCode {
@@ -50,6 +101,47 @@ struct FeatureStatus: Equatable {
     let reportedAt: Date
 }
 
+func featureDisplayName(_ key: String) -> String {
+    if let effect = allEffects.first(where: { $0.key == key }) { return effect.title }
+    switch key {
+    case "sidebarCatalyst": return "Mac Catalyst Sidebars"
+    case "sidebarIcon": return "Sidebar Icons"
+    case "searchField": return "Search Fields"
+    case "settingsMoof": return "System Settings Preview"
+    case "settingsToolbarStyle": return "System Settings Toolbar"
+    case "voiceMemosWaveform": return "Voice Memos Live Activity"
+    case "screenRecording": return "Screen Recording Live Activity"
+    case "coordinatedGlass": return "Coordinated Glass Effects"
+    case "constantAccessors": return "Glass Settings"
+    case "glassShaders": return "Glass Rendering"
+    case "highlightSuppression": return "Glass Highlights"
+    case "osd-hooks": return "Volume and Brightness Indicators"
+    case "banner-window": return "Notification Banners"
+    case "focus": return "Focus Notifications"
+    case "media-status": return "Camera, Microphone and Screen Sharing"
+    case "timers": return "Clock Timers"
+    case "now-playing": return "Media Playback"
+    case "now-playing-ca": return "Media Playback Animations"
+    case "now-playing-colormatrix": return "Album Artwork Colors"
+    case "private-symbols": return "Dynamic Island Support"
+    case "display-brightness": return "Display Brightness"
+    case "energy-mode": return "Low Power Mode"
+    case "lock-screen": return "Lock Screen Support"
+    case "centerhud-hosting": return "Island Desktop Hosting"
+    case "island-obstruction": return "Mission Control Obstruction Geometry"
+    case "mission-control-policy": return "Mission Control Presentation"
+    case "keyline-backdrop": return "Dynamic Island Background"
+    case "client-layer-host": return "Live Activity Display"
+    default: return "Additional Feature"
+    }
+}
+
+func featureStatusDescription(_ feature: FeatureStatus) -> String {
+    if feature.active { return "Available." }
+    if feature.reason.contains("disabled in settings") { return "Turned off in settings." }
+    return "Not available. See logs for details."
+}
+
 func parseFeatureStatuses(log: String) -> [FeatureStatus] {
     let dates = DateFormatter()
     dates.locale = Locale(identifier: "en_US_POSIX")
@@ -67,6 +159,8 @@ func parseFeatureStatuses(log: String) -> [FeatureStatus] {
               let pid = Int32(pidText), pid > 0 else { return nil }
         let parts = line[marker.upperBound...].split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         guard parts.count == 2, !parts[0].isEmpty, !parts[0].contains(where: \.isWhitespace) else { return nil }
+        // Older test runs wrote this fixture into the user's log; it is not a shipped feature.
+        guard parts[0] != "legacy-client-stop-test" else { return nil }
         let active: Bool
         let reason: String
         if parts[1] == "on (checks passed)" {

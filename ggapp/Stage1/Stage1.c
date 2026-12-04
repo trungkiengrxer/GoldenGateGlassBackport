@@ -20,7 +20,7 @@ static const char *const kUIPoints[] = {"com.apple.Settings.extension.ui", 0};
 // Must match gg_system_ui_apps in Legibility/Legibility.m.
 static const char *const kSystemUI[] = {"/Dock.app/Contents/MacOS/", "/ControlCenter.app/Contents/MacOS/",
                                         "/NotificationCenter.app/Contents/MacOS/", "/SystemUIServer.app/Contents/MacOS/",
-                                        "/Spotlight.app/Contents/MacOS/", 0};
+                                        "/Spotlight.app/Contents/MacOS/", "/WindowManager.app/Contents/MacOS/", 0};
 
 static int uiExtension(const char *exe) {
     const char *mark = strstr(exe, ".appex/Contents/MacOS/");

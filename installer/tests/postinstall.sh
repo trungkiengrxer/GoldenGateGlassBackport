@@ -20,6 +20,10 @@ payload() {
 payload
 /bin/zsh $script x x $V/ >/dev/null 2>&1; rc=$?
 [[ $rc == 0 ]] && ok "postinstall finished" || bad "exit code $rc"
+alias_plist=$V/Library/Preferences/com.goldengate.island.plist
+groups=$(/usr/libexec/PlistBuddy -c 'Print :activityAppGroups' $alias_plist 2>/dev/null)
+[[ "$groups" == *group.com.apple.VoiceMemos.shared* ]] && ok "fresh install configures recording client alias for all users" \
+    || bad "missing configured recording client alias"
 [[ -f $G/GGGlass.dylib && -f $G/ggd && -f $G/app/GGAppLoader.dylib && -f $G/app/GGIsland.dylib && -f $G/app/Resources/SettingsPreview/pond.heic ]] \
     && ok "files moved into place" || bad "missing files: $(find $G | sort)"
 [[ ! -e $G/.payload ]] && ok ".payload removed" || bad ".payload still present"
@@ -30,10 +34,14 @@ payload
 
 # Reinstall: old Resources replaced, no temp folder left; if the previous uninstall has not restarted yet, cancel its cleanup.
 print -n "old" > $G/app/Resources/old.txt
+/usr/libexec/PlistBuddy -c 'Add :activityAppGroups: string group.test.custom' $alias_plist
 mkdir -p $V/Library/LaunchDaemons; touch $V/Library/LaunchDaemons/com.goldengateglass.cleanup.plist $V/Users/Shared/GoldenGate/disable
 payload
 /bin/zsh $script x x $V >/dev/null 2>&1
 [[ ! -e $G/app/Resources/old.txt && ! -e $G/app/.Resources.old ]] && ok "reinstall replaces Resources, no temp folder left" || bad "Resources on reinstall"
+groups=$(/usr/libexec/PlistBuddy -c 'Print :activityAppGroups' $alias_plist 2>/dev/null)
+[[ $(print -r -- "$groups" | grep -c 'group.com.apple.VoiceMemos.shared') == 1 && "$groups" == *group.test.custom* ]] \
+    && ok "reinstall preserves custom aliases without duplicating recording client" || bad "alias configuration on reinstall"
 [[ ! -e $V/Library/LaunchDaemons/com.goldengateglass.cleanup.plist && ! -e $V/Users/Shared/GoldenGate/disable ]] \
     && ok "reinstall after uninstall: cancels scheduled cleanup and its disable" || bad "cleanup/disable still present"
 touch $V/Users/Shared/GoldenGate/disable; payload

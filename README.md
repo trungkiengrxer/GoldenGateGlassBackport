@@ -36,7 +36,7 @@ ggapp is loaded into GUI apps and brings over the macOS 27 behavior that lives i
 
 ### Management app (Golden Gate Glass)
 
-A small app in Applications shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its Features section shows each feature's last reported on/off status and reason, including reports from sandboxed apps and standalone system UI hosts. These reports describe the last check, not whether a host is still running. It has a switch for each effect, lists apps excluded after crashes (with "Allow Again"), opens the logs, turns everything off or on, and uninstalls.
+A small app in Applications shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its Feature Status section groups each feature's last reported on/off status, including reports from sandboxed apps and standalone system UI hosts; hovering a row shows its technical reason and process ID. These reports describe the last check, not whether a host is still running. It has switches for supported effects, including Mac Catalyst sidebars, lists apps excluded after crashes (with "Allow Again"), opens the logs, turns everything off or on, and uninstalls. Dynamic Island controls include on/off, Always Show When Idle and Timer Rolling Digits. Restart System Interfaces applies pending changes to the affected Dock, WindowManager, Control Center and other system hosts; failed restarts remain pending for retry. Voice Memos Live Activity has no separate toggle.
 
 ## Install
 

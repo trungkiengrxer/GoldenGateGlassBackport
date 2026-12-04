@@ -244,8 +244,7 @@ def actual_resource(build_root, name):
         found = list((build_root / "bin").glob("**/MediaCoreUI.framework/**/Resources/" + suffix))
         host = Path("/System/Library/PrivateFrameworks/MediaCoreUI.framework/Versions/A/Resources") / suffix
     else:
-        found = list((build_root / "bin").glob("**/VoiceMemos.app/Contents/Resources/Metadata.appintents/extract.actionsdata"))
-        host = Path("/System/Applications/VoiceMemos.app/Contents/Resources/Metadata.appintents/extract.actionsdata")
+        raise AssertionError(f"unknown host resource {name}")
     if found:
         return found[0]
     if build_root.name == "macos26.6-25G72" and host_reference():
@@ -278,8 +277,6 @@ METHODS = {
     "cameraAttributions": "@16@0:8", "microphoneAttributions": "@16@0:8", "screenCaptureAttributions": "@16@0:8",
     "systemAudioRecordingAttributions": "@16@0:8", "activityAttribution": "@16@0:8", "attributedEntity": "@16@0:8",
     "bundleIdentifier": "@16@0:8", "bundlePath": "@16@0:8",
-    "initWithIdentifier:mangledTypeName:openAppWhenRun:parameters:": "@44@0:8@16@24c32@36",
-    "initWithLinkAction:bundleIdentifier:runSource:": "@40@0:8@16@24q32", "setDelegate:": "v24@0:8@16", "start": "v16@0:8",
 }
 
 
@@ -369,7 +366,6 @@ def feature_for(row):
     if any(group in note for group in ("I08", "I09")): return "now-playing"
     if "I10" in note: return "display-brightness"
     if "I11" in note or name.startswith("I11."): return "energy-mode"
-    if any(group in note for group in ("I12", "I13", "I20")) or name.startswith("I20."): return "voicememos-stop"
     if any(group in note for group in ("I15", "I16")) or name.startswith("I16."): return "now-playing-ca"
     if any(group in note for group in ("I17", "I18")): return "lock-screen"
     if "CAContext" in name or "CALayerHost" in name: return "client-layer-host"
@@ -393,9 +389,7 @@ def verify_resource(row, path, data=None):
         if index:
             assert hashlib.sha256(path.with_name("index.xml").read_bytes()).hexdigest() == index[1]
     else:
-        action = json.loads(data)["actions"]["StopRecording"]
-        assert action["identifier"] == "StopRecording" and action["mangledTypeName"] == "10VoiceMemos13StopRecordingV"
-        assert action["openAppWhenRun"] is False and action["authenticationPolicy"] == 0
+        raise AssertionError(f"unknown host resource {row['name']}")
 
 
 def main():
@@ -417,12 +411,15 @@ def main():
     builds = [root for root in sorted(args.apple_bin.glob("macos26.*-*")) if not root.name.endswith("-supplemental")]
     if not builds: failures.append("apple-bin exists but no retained builds found")
     features = {"osd-hooks", "banner-window", "focus", "media-status", "timers", "now-playing", "display-brightness",
-                "energy-mode", "voicememos-stop", "now-playing-ca", "lock-screen", "client-layer-host", "keyline-backdrop",
+                "energy-mode", "now-playing-ca", "lock-screen", "client-layer-host", "keyline-backdrop",
                 "private-symbols", "now-playing-colormatrix"}
     for build_root in builds:
         if build_root.name.endswith("-supplemental"): continue
         build = build_root.name.rsplit("-", 1)[1]
-        selected = [row for row in rows if row["build"] == build]
+        # Client-specific historical contracts are maintained by ggapp/tests.
+        selected = [row for row in rows if row["build"] == build
+                    and not any(group in row["note"] for group in ("I12", "I13", "I20"))
+                    and not row["name"].startswith("I20.")]
         if not selected:
             failures.append(f"{build}: missing Phase 1 evidence")
             continue
@@ -436,7 +433,7 @@ def main():
                     image = images[name]
                     assert image.uuid == row["image_uuid"], "image UUID differs from evidence"
                     count = verify_row(row, image, osd_encodings)
-                elif row["name"].startswith(("I16.", "I20.VoiceMemos.StopRecording")):
+                elif row["name"].startswith("I16."):
                     verify_resource(row, actual_resource(build_root, row["image"]))
                     count = 1
                 else:
@@ -448,6 +445,42 @@ def main():
                 if feature: off.add(feature)
         for feature in sorted(seen | off):
             print(f"{'FAIL' if feature in off else 'OK  '} offline.{build}.{feature}={'off' if feature in off else 'on'}")
+        # These establish consumer export/constant coverage, not Dock producer or visual compatibility.
+        try:
+            skylight = images["SkyLight"]
+            for symbol in ["SLSSpaceGetAbsoluteLevel", "SLSSpaceGetType", "SLSCopySpacesForWindows",
+                           "SLSTransactionSetClientAdvisory"]:
+                assert isinstance(skylight.exports.get("_" + symbol), int), f"missing {symbol}"
+                total += 1
+            level = skylight.exports["_kSLSSpaceAbsoluteLevelDefault"]
+            assert struct.unpack("<i", skylight.read(level, 4))[0] == 0, "wrong default unmanaged Space level"
+            total += 1
+            # Complete 101-byte native serializer, including uint64 argument forwarding and opcode 0x32.
+            serializer = bytes.fromhex(
+                "554889e54157415653504889f34989ff4c8d7720488b472848ffc0483b4730760d"
+                "be010000004c89f7e8afa9ffff498b064885c07416498b4f28488d510149895728"
+                "4801c87409c60032eb0449ff47284c89f74889de4883c4085b415e415f5de9adabffff")
+            assert skylight.read(skylight.exports["_SLSTransactionSetClientAdvisory"], len(serializer)) == serializer, "client advisory serializer changed"
+            total += 1
+            handler = skylight.symbols["__ZL31PKGTransactionSetClientAdvisoryP22_PKGTransactionContext"]
+            assert skylight.read(handler + 0x74, 16) == bytes.fromhex("488d15b500000048630c8a4801d1ffe1"), "advisory dispatch changed"
+            total += 1
+            offsets = struct.unpack("<10i", skylight.read(handler + 0x130, 40))
+            assert tuple(0x130 + offset for offset in offsets) == (0x84, 0xab, 0x84, 0xc2, 0x93, 0xd1, 0x93, 0xb8, 0x101, 0xa5), "advisory cases changed"
+            total += 1
+            # Cases 1/3 set animating=true, 2 sets settled=true, 4 clears both. All call the same native setter.
+            for offset, literal in [(0x84, "84c00f8483000000be01000000eb35"),
+                                    (0xab, "84c0746031f6ba01000000eb12"),
+                                    (0xc2, "84c0744931f631d2")]:
+                expected = bytes.fromhex(literal)
+                assert skylight.read(handler + offset, len(expected)) == expected, "expose advisory semantics changed"
+                total += 1
+            assert handler + 0xcf + struct.unpack("<i", skylight.read(handler + 0xcb, 4))[0] == skylight.symbols["_WSWindowSessionSetExposeAnimating"], "wrong expose assertion setter"
+            total += 1
+            print(f"OK   offline.{build}.centerhud-consumer-exports-only")
+            print(f"OK   offline.{build}.expose-serializer-server-contract")
+        except (AssertionError, ValueError, KeyError) as error:
+            failures.append(f"{build} centerhud consumer: {error}")
         if seen != features: failures.append(f"{build}: missing feature checks {sorted(features - seen)}")
         # Verify the real CoreGraphics export is a reexport; the provider bytes are checked separately above.
         graphics = Image(actual_image(build_root, args.apple_bin, "CoreGraphics"))
@@ -514,10 +547,10 @@ def main():
         except AssertionError: total += 1
         swift.data = original
         total += verify_row(independent, quartz)
-        for resource in (row for row in selected if row["name"].startswith(("I16.", "I20.VoiceMemos.StopRecording"))):
+        for resource in (row for row in selected if row["name"].startswith("I16.")):
             try:
                 verify_resource(resource, actual_resource(build_root, resource["image"]),
-                                b"<caml/>" if resource["name"].startswith("I16.") else b'{"actions":{"StopRecording":{}}}')
+                                b"<caml/>")
                 failures.append(f"{build}: changed resource accepted {resource['name']}")
             except (AssertionError, KeyError): total += 1
             total += verify_row(independent, quartz)

@@ -10,6 +10,33 @@ enum SystemControls {
         // island.tsv I10 DisplayServicesGetBrightness / DisplayServicesSetBrightness rows 114-115.
         ggSymbolsFailure(displayServices, ["DisplayServicesGetBrightness", "DisplayServicesSetBrightness"], symbols: symbols)
     }
+    private static let coreBrightness = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY)
+    static func keyboardBrightnessFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+        _ = coreBrightness
+        let c: AnyClass? = classes("KeyboardBrightnessClient")
+        return ggMethodFailure(c, "init", "@16@0:8")
+            ?? ggMethodFailure(c, "copyKeyboardBacklightIDs", "@16@0:8")
+            ?? ggMethodFailure(c, "isKeyboardBuiltIn:", "c24@0:8Q16")
+            ?? ggMethodFailure(c, "setBrightness:forKeyboard:", "c28@0:8f16Q20")
+    }
+
+    /// CoreBrightness 26.6 checked Objective-C ABI, never a cached ARM offset. No client is created until a drag.
+    @discardableResult static func setKeyboardBrightness(_ value: Double) -> Bool {
+        guard value.isFinite, keyboardBrightnessFailure() == nil,
+              let c = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return false }
+        let client = c.init()
+        guard let ids = client.perform(NSSelectorFromString("copyKeyboardBacklightIDs"))?.takeRetainedValue() as? [NSNumber] else { return false }
+        typealias BuiltIn = @convention(c) (AnyObject, Selector, UInt64) -> Int8
+        typealias Set = @convention(c) (AnyObject, Selector, Float, UInt64) -> Int8
+        let builtInSelector = NSSelectorFromString("isKeyboardBuiltIn:")
+        let setSelector = NSSelectorFromString("setBrightness:forKeyboard:")
+        let builtIn = unsafeBitCast(client.method(for: builtInSelector), to: BuiltIn.self)
+        let set = unsafeBitCast(client.method(for: setSelector), to: Set.self)
+        let builtIns = ids.filter { builtIn(client, builtInSelector, $0.uint64Value) != 0 }
+        guard let id = builtIns.count == 1 ? builtIns.first : (ids.count == 1 ? ids.first : nil) else { return false }
+        return set(client, setSelector, Float(min(max(value, 0), 1)), id.uint64Value) != 0
+    }
+
     /// kAudioHardwareServiceDeviceProperty_VirtualMainVolume ('vmvc', AudioToolbox AudioServices.h).
     private static var volumeAddress = AudioObjectPropertyAddress(mSelector: 0x766d_7663, mScope: kAudioObjectPropertyScopeOutput,
                                                                   mElement: kAudioObjectPropertyElementMain)

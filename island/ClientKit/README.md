@@ -132,6 +132,7 @@ released on the next replacement or `end()`.
 - **Custom hit regions (`CALayer` or `.onTapGesture`):** If you draw custom controls without `Button` / `NSControl` (such as a custom `CALayer` stop button), set `activity.interactiveRects = [.expanded: [myButtonFrame]]` (top-left coordinates) and handle `activity.onTap = { variant, point in ... }`.
 - **Programmatic expand/collapse:** Pass `preferredMode: .expanded` in `IslandActivity(...)` to present expanded immediately on `start()`, or call `activity.requestExpanded(true)` / `activity.requestExpanded(false)` while live.
 - **Camera/mic indicator coexistence (`hidesAttachedAVModule`):** If your app uses the webcam/mic while displaying its own Live Activity (for example, face unlock), pass `hidesAttachedAVModule: true` so the redundant `.av` pill does not push your compact layout into minimal split mode. The hardware privacy indicator dot remains visible at all times.
+- **Recording client ownership (`replacesMicrophoneActivity`):** Pass `replacesMicrophoneActivity: true` when your activity supplies its own recording UI. Only your bundle's microphone attribution is replaced; other apps' microphone activity, all cameras, and privacy dots remain visible. It defaults to `false` and is optional on the wire for existing clients.
 
 ## Lock Screen Support
 
@@ -155,7 +156,7 @@ Security boundaries enforced by `LockScreenPolicy`:
 - Never transmit secrets (passwords, tokens, biometrics) over `IslandActivity`—only UI surfaces and coordinates cross IPC.
 - When `blackshield`, `screenOff`, or `headless`, the island stays hidden regardless of flags.
 - When the global `showLiveActivities` policy is disabled, lock-screen client activities stay hidden.
-- System security restrictions (`openFile`, `openApp`, screen recording stop, Voice Memos stop, AirDrop ready prompt) remain blocked while locked.
+- System security restrictions (`openFile`, `openApp`, screen recording stop, AirDrop ready prompt) remain blocked while locked. Client controls require lock-screen display and expansion opt-in.
 
 ## Sandboxed Apps (Alias Port Names)
 
@@ -171,8 +172,7 @@ App Sandbox blocks looking up arbitrary Mach global names, **except** names pref
 On the host side, `ActivityServer` registers:
 1. `com.goldengate.island.api` (unsandboxed clients)
 2. `group.com.goldengate.island.com.goldengate.island.api` (zero-config shared group for local/ad-hoc sandboxed apps that add `group.com.goldengate.island` to their entitlements)
-3. `group.com.apple.VoiceMemos.shared.com.goldengate.island.api`
-4. Any custom app groups configured via `defaults`:
+3. Any app groups configured by an integrator or installer in the existing `activityAppGroups` suite key (including `/Library/Preferences/com.goldengate.island.plist` for all users), or via `defaults`. All-user aliases are merged with user aliases so a user's custom list cannot hide installed integrations:
 
 ```bash
 defaults write com.goldengate.island activityAppGroups -array-add "group.com.example.myapp"

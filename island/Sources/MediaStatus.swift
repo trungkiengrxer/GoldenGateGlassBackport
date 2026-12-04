@@ -1,24 +1,100 @@
-// Camera / microphone / screen recording / Voice Memos activity for the island (RE-27-BEHAVIOR s22). 27.3 gets these
+// Camera / microphone / screen recording activity for the island (RE-27-BEHAVIOR s22). 27.3 gets these
 // as Live Activities; 26.6 has none, so they are read from SystemStatus.framework's media domain (the data behind the
 // menu-bar recording indicators). ControlCenter 26.6 holds com.apple.systemstatus.domains = [media] [V]; a process
 // without it gets no data.
-import Foundation
+import AppKit
 import os
 
 enum MediaActivity: Hashable {
-    case screenRecording, voiceMemos, av(AVActivityIcon)
+    case screenRecording, av(AVActivityIcon)
 }
 
-/// Bundle ids of the attributed apps per kind -> the activities, screen recording > Voice Memos > AV module [I order].
-/// Camera and mic of other apps make one AV module (camera icon wins).
-func mediaActivities(camera: [String], mic: [String], screen: [String]) -> [MediaActivity] {
-    let vm = "com.apple.VoiceMemos", otherMic = mic.filter { $0 != vm }
+func mediaExpansionAfterUpdate(_ expanded: MediaActivity?, activities: [MediaActivity]) -> MediaActivity? {
+    guard let expanded else { return nil }
+    if case .av = expanded { return activities.first { if case .av = $0 { return true }; return false } }
+    return activities.contains(expanded) ? expanded : nil
+}
+
+struct MediaAttribution: Equatable {
+    var bundleID: String
+    var displayName: String
+    var bundlePath: String?
+}
+
+struct AVApplication: Equatable, Identifiable {
+    var attribution: MediaAttribution
+    var camera = false
+    var microphone = false
+    var id: String { attribution.bundleID }
+}
+
+/// One identity per application even when multiple devices attribute both sensors to it.
+func avApplications(camera: [MediaAttribution], microphone: [MediaAttribution]) -> [AVApplication] {
+    var apps: [String: AVApplication] = [:]
+    for attribution in camera {
+        var app = apps[attribution.bundleID] ?? AVApplication(attribution: attribution)
+        app.camera = true
+        apps[attribution.bundleID] = app
+    }
+    for attribution in microphone {
+        var app = apps[attribution.bundleID] ?? AVApplication(attribution: attribution)
+        app.microphone = true
+        apps[attribution.bundleID] = app
+    }
+    return apps.values.sorted { $0.id < $1.id }
+}
+
+/// 26.6 AVFoundation modes: standard 0, wide spectrum 1, voice isolation 2; hidden modes have no UI.
+func visibleMicrophoneModes(supported: [Int], hidden: [Int], voiceProcessingBypassed: Bool = false,
+                            modulesAllowed: Bool = true) -> Set<Int> {
+    guard modulesAllowed, !voiceProcessingBypassed, !Set(supported).intersection([0, 1, 2]).isEmpty else { return [] }
+    // Native AppMicModes shows every non-hidden mode, including disabled unsupported choices (0x10019e912...eA1a).
+    return Set([0, 1, 2]).subtracting(hidden)
+}
+
+/// The same NSArray<NSNumber *> getters used by ControlCenter 26.6 (0x10019e430, 0x10019e7bb).
+enum MicrophoneModes {
+    private typealias Read = @convention(c) (NSString) -> Unmanaged<NSArray>?
+    private typealias IsBypassed = @convention(c) (NSString) -> Bool
+    private static let handle = dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY)
+    static func compatibilityFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
+        ggSymbolsFailure(handle, ["AVControlCenterMicrophoneModesModuleGetSupportedMicrophoneModesForBundleID",
+                                  "AVControlCenterMicrophoneModesModuleGetHiddenMicrophoneModesForBundleID",
+                                  "AVControlCenterMicrophoneModesModuleIsVoiceProcessingBypassedForBundleID",
+                                  "AVControlCenterModulesShouldBeShownForBundleID"], symbols: symbols)
+    }
+    static func supportsActivity(bundleID: String) -> Bool {
+        guard let handle,
+              let supported = dlsym(handle, "AVControlCenterMicrophoneModesModuleGetSupportedMicrophoneModesForBundleID"),
+              let hidden = dlsym(handle, "AVControlCenterMicrophoneModesModuleGetHiddenMicrophoneModesForBundleID"),
+              let bypassed = dlsym(handle, "AVControlCenterMicrophoneModesModuleIsVoiceProcessingBypassedForBundleID"),
+              let allowed = dlsym(handle, "AVControlCenterModulesShouldBeShownForBundleID"),
+              unsafeBitCast(allowed, to: IsBypassed.self)(bundleID as NSString) else { return false }
+        let s = unsafeBitCast(supported, to: Read.self)(bundleID as NSString)?.takeUnretainedValue() as? [NSNumber] ?? []
+        let h = unsafeBitCast(hidden, to: Read.self)(bundleID as NSString)?.takeUnretainedValue() as? [NSNumber] ?? []
+        return !visibleMicrophoneModes(supported: s.map(\.intValue), hidden: h.map(\.intValue),
+                                       voiceProcessingBypassed: unsafeBitCast(bypassed, to: IsBypassed.self)(bundleID as NSString)).isEmpty
+    }
+    static var changeNotifications: [Notification.Name] {
+        ["AVControlCenterMicrophoneModesModuleSupportedMicrophoneModesDidChangeNotification",
+         "AVControlCenterMicrophoneModesModuleHiddenMicrophoneModesDidChangeNotification",
+         "AVControlCenterMicrophoneModesModuleVoiceProcessingBypassedDidChangeNotification"].compactMap { symbol in
+            guard let handle, let p = dlsym(handle, symbol) else { return nil }
+            return Notification.Name(p.load(as: NSString.self) as String)
+        }
+    }
+}
+
+/// Attributed apps produce screen recording and one AV module (camera icon wins).
+/// Opt-in client surfaces replace only their own microphone activity, never the privacy indicator.
+func mediaActivities(camera: [String], mic: [String], screen: [String],
+                     replacingMicrophoneBundles: Set<String> = [], sharing: Bool = false) -> [MediaActivity] {
+    let otherMic = mic.filter { !replacingMicrophoneBundles.contains($0) }
     return (screen.contains("com.apple.screencaptureui") ? [.screenRecording] : [])
-        + (mic.contains(vm) ? [.voiceMemos] : [])
-        + (AVActivityIcon.current(camera: !camera.isEmpty, mic: !otherMic.isEmpty).map { [.av($0)] } ?? [])
+        + (AVActivityIcon.current(camera: !camera.isEmpty, mic: !otherMic.isEmpty, sharing: sharing).map { [.av($0)] } ?? [])
 }
 
-/// Privacy indicator kinds (the WindowServer dot, RE 22.11): any attributed app, Voice Memos and screen capture included.
+/// Privacy indicator kinds (the WindowServer dot, RE 22.11): every attributed app counts.
 func privacyKinds(camera: [String], mic: [String], screen: [String], systemAudio: [String]) -> Set<PrivacyIndicatorKind> {
     var k = Set<PrivacyIndicatorKind>()
     if !camera.isEmpty { k.insert(.camera) }
@@ -67,6 +143,12 @@ final class MediaStatusMonitor {
         return nil
     }
     var onChange: (([MediaActivity], Set<PrivacyIndicatorKind>) -> Void)?
+    private(set) var cameraBundles: [String] = []
+    private(set) var microphoneBundles: [String] = []
+    private(set) var screenBundles: [String] = []
+    private(set) var hasSharingActivity = false
+    private var nativeApplications: [AVAppState]?
+    private var observers: [NSObjectProtocol] = []
     private let domain: NSObject
     private let log = Logger(subsystem: "com.goldengate.island", category: "media")
     private var lastSummary = ""
@@ -81,35 +163,63 @@ final class MediaStatusMonitor {
             DispatchQueue.main.async { self?.update(data) }
         }
         domain.perform(observe, with: unsafeBitCast(block, to: AnyObject.self))
-        if domain.responds(to: NSSelectorFromString("data")) { update(domain.value(forKey: "data") as AnyObject?) }
+        if let failure = MicrophoneModes.compatibilityFailure() {
+            log.notice("Mic Modes unavailable; microphone keeps privacy dot only: \(failure, privacy: .public)")
+        }
+        for name in MicrophoneModes.changeNotifications {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.refresh()
+            })
+        }
+        refresh()
+    }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    func refresh() { update(domain.value(forKey: "data") as AnyObject?) }
+
+    func useNativeApplications(_ apps: [AVAppState]) {
+        guard nativeApplications != apps else { return }
+        nativeApplications = apps
+        refresh()
     }
 
     private func update(_ data: AnyObject?) {
-        let camera = Self.bundleIDs(data, "cameraAttributions"), mic = Self.bundleIDs(data, "microphoneAttributions")
-        let screen = Self.bundleIDs(data, "screenCaptureAttributions"), audio = Self.bundleIDs(data, "systemAudioRecordingAttributions")
-        // Every change (26.6 Voice Memos recording seen 2026-11-23: mic=["com.apple.VoiceMemos"] for the 6 s of recording).
+        let cameraApps = Self.attributions(data, "cameraAttributions"), micApps = Self.attributions(data, "microphoneAttributions")
+        let camera = cameraApps.map(\.bundleID), mic = micApps.map(\.bundleID)
+        let screen = Self.attributions(data, "screenCaptureAttributions").map(\.bundleID)
+        let audio = Self.attributions(data, "systemAudioRecordingAttributions").map(\.bundleID)
         let summary = "camera=\(camera) mic=\(mic) screen=\(screen) audio=\(audio)"
         if summary != lastSummary {
             lastSummary = summary
             log.notice("media status \(summary, privacy: .public)")
         }
-        // 27.3 builds the AV module for mic only with mic modes (AudioVideoController.AppInfo, sub_10036e1c0); CoreSpeech
-        // (Siri, dictation) gets the dot alone (RE 22.15). ponytail: [I] 26.6 has no per-app mic modes, apps only stands in.
-        let micApps = Self.bundleIDs(data, "microphoneAttributions", appsOnly: true)
-        onChange?(mediaActivities(camera: camera, mic: micApps, screen: screen),
+        // Eligibility comes from AVFoundation, independently of the unfiltered privacy attributions.
+        let micWithModes = nativeApplications.map { apps in
+            apps.filter { $0.usesMicrophone && $0.microphone?.modes.isEmpty == false }.map(\.id).sorted()
+        } ?? Set(mic).filter { MicrophoneModes.supportsActivity(bundleID: $0) }.sorted()
+        cameraBundles = camera
+        microphoneBundles = micWithModes
+        screenBundles = screen
+        hasSharingActivity = nativeApplications?.contains { !$0.streams.isEmpty || $0.isSharingViaLegacyAPI } == true
+        onChange?(mediaActivities(camera: camera, mic: micWithModes, screen: screen, sharing: hasSharingActivity),
                   privacyKinds(camera: camera, mic: mic, screen: screen, systemAudio: audio))
     }
 
-    /// data.<key> is a collection of attributions; each -> activityAttribution -> attributedEntity -> bundleIdentifier.
-    /// appsOnly keeps entities whose bundlePath is an .app.
-    private static func bundleIDs(_ data: AnyObject?, _ key: String, appsOnly: Bool = false) -> [String] {
+    /// Read identity and user-visible names from the same SystemStatus snapshot as the privacy dots.
+    static func attributions(_ data: AnyObject?, _ key: String) -> [MediaAttribution] {
         guard let d = data as? NSObject, d.responds(to: NSSelectorFromString(key)) else { return [] }
         let v = d.value(forKey: key)
         let items = (v as? NSArray as? [NSObject]) ?? ((v as? NSSet)?.allObjects as? [NSObject]) ?? []
-        return items.compactMap { a in
+        return items.enumerated().map { index, a in
             let entity = get(get(a, "activityAttribution") ?? a, "attributedEntity")
-            if appsOnly, (get(entity, "bundlePath") as? String)?.hasSuffix(".app") != true { return nil }
-            return get(entity, "bundleIdentifier") as? String
+            let id = (get(entity, "bundleIdentifier") as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let path = (get(entity, "bundlePath") as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let name = [get(entity, "localizedDisplayName") as? String,
+                        get(entity, "localizedExecutableDisplayName") as? String].compactMap { $0 }.first { !$0.isEmpty }
+                ?? path.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? id ?? "Unknown application"
+            // Missing identity must never remove a real sensor attribution or its privacy dot.
+            return MediaAttribution(bundleID: id ?? path ?? "unattributed:\(key):\(index)", displayName: name, bundlePath: path)
         }
     }
 

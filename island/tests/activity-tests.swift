@@ -16,7 +16,6 @@ private func ok(_ c: Bool, _ name: String) {
     static func main() {
         wire()
         expandedLayout()
-        vmSliceWindow()
         registry()
         lockScreenAndHostHelpers()
         transport()
@@ -63,48 +62,6 @@ private func ok(_ c: Bool, _ name: String) {
         ok(square.type == .square && square.shape.frame.width == 152
            && abs(square.shape.frame.height - 153) <= 0.5 && square.shape.cornerRadius == 39,
            "layout.squareGeometry39pt")
-    }
-
-    static func vmSliceWindow() {
-        let s0 = voiceMemosSliceIndices(recordingTime: 0)
-        let s1 = voiceMemosSliceIndices(recordingTime: 0.124)
-        let s2 = voiceMemosSliceIndices(recordingTime: 0.125)
-        let s3 = voiceMemosSliceIndices(recordingTime: 2.0)
-        ok(VoiceMemosMetrics.sliceDuration == 0.125
-           && s0 == Array(-15...0)
-           && s1.last == 0 && s1.count == 16
-           && s2.last == 1 && s2.count == 16
-           && s3 == Array(1...16),
-           "vmSliceWindow (s0=\(s0.first ?? -99)...\(s0.last ?? -99) s3=\(s3.first ?? -99)...\(s3.last ?? -99))")
-
-        // 27.3 RCPlatterWaveformView _xPositionForSliceAtIndex (0x100051fb8): x(idx) = (w + p) * (idx - (t - n*d) / d).
-        typealias M = VoiceMemosMetrics
-        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 1e-6 }
-        let x0 = M.sliceX(index: 0, recordingTime: 2.0, slices: 16)
-        let x15 = M.sliceX(index: 15, recordingTime: 2.0, slices: 16)
-        let x0Half = M.sliceX(index: 0, recordingTime: 2.0625, slices: 16)
-        let x16Half = M.sliceX(index: 16, recordingTime: 2.0625, slices: 16)
-        let xExpHalf = M.sliceX(index: 0, recordingTime: 2.0625, slices: 16, scale: M.expandedSliceScale)
-        let vis = voiceMemosVisibleSliceIndices(recordingTime: 2.0625, count: 16)
-        ok(near(x0, 0) && near(x15, 15 * 2.2) && near(x0Half, -1.1) && near(x16Half, 15.5 * 2.2)
-           && near(xExpHalf, -0.5 * 2.2 * M.expandedSliceScale)
-           && M.edgeTaper(x: 0, slices: 16, scale: M.expandedSliceScale) == 0
-           && M.edgeTaper(x: -1, slices: 16, scale: M.expandedSliceScale) == 0
-           && M.edgeTaper(x: 40, slices: 16, scale: M.expandedSliceScale) == 1
-           && vis == Array(0...16),
-           "vmSliceScrollOffset (x0=\(x0) x0Half=\(x0Half) x16Half=\(x16Half) vis=\(vis.first ?? -99)...\(vis.last ?? -99))")
-
-        // 27.3 VoiceMemos.TimeIntervalGate (0x1000fa33c, minimumInterval = 1/30 s at 0x100137ef4).
-        var gate = VoiceMemosTimeGate()
-        let g0 = gate.shouldAccept(0.0)
-        let g1 = gate.shouldAccept(0.016)
-        let g2 = gate.shouldAccept(1.0 / 30.0)
-        let g3 = gate.shouldAccept(1.0 / 30.0 + 0.01)
-        let g4 = gate.shouldAccept(2.0 / 30.0)
-        let gBack = gate.shouldAccept(0.0)
-        ok(VoiceMemosTimeGate.defaultInterval == 1.0 / 30.0
-           && g0 && !g1 && g2 && !g3 && g4 && gBack,
-           "vmTimeGate (\(g0),\(g1),\(g2),\(g3),\(g4),\(gBack))")
     }
 
     static func wire() {
@@ -174,7 +131,7 @@ private func ok(_ c: Bool, _ name: String) {
         ok(zero == ActivitySurface(contextID: 4, width: 1, height: 1), "clamp.zero")
 
         ok(activityClientNotification(token: 7) == "com.goldengate.island.client.7"
-           && activityAliasPortName(group: "group.com.apple.VoiceMemos.shared") == "group.com.apple.VoiceMemos.shared.com.goldengate.island.api"
+           && activityAliasPortName(group: "group.test.recorder") == "group.test.recorder.com.goldengate.island.api"
            && activityAliasPortNames(groups: [" group.a ", "", "group.a", "group.b"])
               == ["group.a.com.goldengate.island.api", "group.b.com.goldengate.island.api"],
            "names")
@@ -274,7 +231,7 @@ private func ok(_ c: Bool, _ name: String) {
         // helloV1Compat: v1 client still gets token, version 1 reply, and never receives v2-only event cases
         do {
             let (r, _, _, _) = make()
-            let h = hello(r, pid: 12, bundle: "com.apple.VoiceMemos", version: 1)
+            let h = hello(r, pid: 12, bundle: "test.legacy.client", version: 1)
             let tok = h?.token ?? 0
             _ = start(r, token: tok, id: "vm", surfaces: [:])
             let cid = r.activities.first?.id ?? ""
@@ -483,8 +440,8 @@ private func ok(_ c: Bool, _ name: String) {
            && !LockScreenPolicy.allowsUserExpansion(.media(.av(.camera)), bundleID: nil, mode: .lockedLogin)
            && !LockScreenPolicy.allowsAction(.openFile, mode: .lockedLogin)
            && !LockScreenPolicy.allowsAction(.openApp, mode: .lockedLogin)
-           && !LockScreenPolicy.allowsAction(.stopRecording, mode: .lockedLogin)
-           && !LockScreenPolicy.allowsAction(.stopVoiceMemos, mode: .lockedLogin),
+           && !LockScreenPolicy.allowsAction(.stopScreenRecording, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: "test.recorder", mode: .lockedLogin),
            "lockPolicy.securityGatesPreserved")
 
         // Bootstrap client helpers: AV indicator pill suppression, interactive collapse guard, high-priority client ordering, shape
@@ -644,17 +601,25 @@ private func ok(_ c: Bool, _ name: String) {
             let global = UserDefaults(suiteName: globalName)!
             suite.removePersistentDomain(forName: suiteName)
             global.removePersistentDomain(forName: globalName)
+            suite.set([String](), forKey: ActivityServer.appGroupsDefaultsKey)
+            global.set([String](), forKey: ActivityServer.globalAppGroupsDefaultsKey)
+            ok(ActivityServer.defaultNames(suiteDefaults: suite, globalDefaults: global, systemAppGroups: []) == [
+                activityPortName, activityAliasPortName(group: activitySharedAppGroup)
+            ], "transport.noAppSpecificDefaultAlias")
             suite.set(["group.custom.one", "  "], forKey: ActivityServer.appGroupsDefaultsKey)
             global.set(["group.custom.two", "group.custom.one"], forKey: ActivityServer.globalAppGroupsDefaultsKey)
-            let names = ActivityServer.defaultNames(suiteDefaults: suite, globalDefaults: global)
+            let names = ActivityServer.defaultNames(suiteDefaults: suite, globalDefaults: global,
+                                                    systemAppGroups: ["group.system.recorder", "group.custom.one"])
             suite.removePersistentDomain(forName: suiteName)
             global.removePersistentDomain(forName: globalName)
             ok(names.contains(activityPortName)
                && names.contains(activityAliasPortName(group: activitySharedAppGroup))
-               && names.contains(activityAliasPortName(group: "group.com.apple.VoiceMemos.shared"))
                && names.contains(activityAliasPortName(group: "group.custom.one"))
                && names.contains(activityAliasPortName(group: "group.custom.two")),
                "transport.defaultNamesFromDefaults")
+            ok(names.contains(activityAliasPortName(group: "group.system.recorder"))
+               && names.filter { $0 == activityAliasPortName(group: "group.custom.one") }.count == 1,
+               "transport.systemAliasSurvivesUserOverrides")
 
             let dynGroup = "group.test.ggisland.dyn.\(pid)"
             let dynAlias = activityAliasPortName(group: dynGroup)
@@ -667,7 +632,7 @@ private func ok(_ c: Bool, _ name: String) {
             let after = IslandClientTransport(names: [dynAlias]).isConnected
             ok(!before && registered && after, "transport.dynamicAliasRegister")
 
-            // Sandboxed third-party app with non-Voice-Memos group connecting via dynamically registered alias
+            // Sandboxed third-party app connecting via dynamically registered alias
             let tpBin = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
                 .appendingPathComponent("activity-sandbox-thirdparty")
             if FileManager.default.isExecutableFile(atPath: tpBin.path) {
@@ -931,6 +896,7 @@ private func ok(_ c: Bool, _ name: String) {
             allowsLockScreenExpansion: true,
             preferredMode: .expanded,
             hidesAttachedAVModule: true,
+            replacesMicrophoneActivity: true,
             compactLeading: { Text("L") },
             compactTrailing: { Text("T") },
             minimal: { Text("M") },
@@ -957,7 +923,7 @@ private func ok(_ c: Bool, _ name: String) {
             }
         }
         ok(iStarted && regAuth?.showsOnLockScreen == true && regAuth?.allowsLockScreenExpansion == true
-           && regAuth?.hidesAttachedAVModule == true && flagExpand,
+           && regAuth?.hidesAttachedAVModule == true && regAuth?.replacesMicrophoneActivity == true && flagExpand,
            "api.lockScreenAndAVFlags")
         ok(btnHits == 1, "api.buttonClickViaHostPointer (hits=\(btnHits))")
         interactiveAct.end()

@@ -127,10 +127,7 @@ void gg_vm_stop(void) {
     ggLog(@"voice memos stop: stopRecording -> %d", ok);
 }
 
-void gg_voicememos_install(void) {
-    static BOOL done;
-    if (done || ![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.VoiceMemos"]) return;
-    done = YES;
+static BOOL voiceMemosWaveformCheck(void) {
     // app.tsv A82-A92, rows 84-94: exact recorder, processor and range ABI.
     if (!ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "activityWaveformProcessor", "@16@0:8", NO)
         || !ggCheckMethod("voiceMemosWaveform", "VMAudioRecorderImp", "setActivityWaveformProcessor:", "v24@0:8@16", NO)
@@ -141,7 +138,15 @@ void gg_voicememos_install(void) {
         || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "recordingStartTime", "d16@0:8", NO)
         || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformProcessor", "punchInTime", "d16@0:8", NO)
         || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformDataProvider", "initWithWaveformProcessor:", "@24@0:8@16", NO)
-        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformDataProvider", "amplitudeForSliceWithTimeRange:fullTimeRangeSampled:", "d40@0:8{?=dd}16*32", NO)) return;
+        || !ggCheckMethod("voiceMemosWaveform", "RCActivityWaveformDataProvider", "amplitudeForSliceWithTimeRange:fullTimeRangeSampled:", "d40@0:8{?=dd}16*32", NO)) return NO;
+    return YES;
+}
+
+void gg_voicememos_install(void) {
+    static BOOL done;
+    if (done || ![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.VoiceMemos"]) return;
+    done = YES;
+    if (!voiceMemosWaveformCheck()) return;
     BOOL a = ggSwizzle(NSClassFromString(@"VMAudioRecorderImp"), sel_registerName("activityWaveformProcessor"), (IMP)hProcessor, &oProcessor);
     BOOL b = ggSwizzle(NSClassFromString(@"RCActivityWaveformProcessor"), sel_registerName("prepareToProcessWithFormat:audioTime:punchInTime:"),
                        (IMP)hPrepare, &oPrepare);

@@ -107,6 +107,7 @@ struct StartRequest: Codable, Equatable, Sendable {
     var allowsLockScreenExpansion: Bool? = nil
     var preferredMode: ActivityMode? = nil
     var hidesAttachedAVModule: Bool? = nil
+    var replacesMicrophoneActivity: Bool? = nil
     var interactiveRects: [String: [ActivityRect]]? = nil
     var expandedLayout: ActivityExpandedLayout? = nil
 }

@@ -502,6 +502,8 @@ final class TimerActivityClient {
     private var lastTrailingWidth: CGFloat = 0
     private var lastPhase: TimerPhase?
     private var debugOverride: TimerSnapshot?
+    private var suppressedByAlarm = false
+    private var latestSnapshot: TimerSnapshot?
 
     private let viewModel: TimerViewModel
     private let leadingView: NSHostingView<TimerCompactLeadingView>
@@ -624,7 +626,19 @@ final class TimerActivityClient {
         token = reply.token
     }
 
+    /// ClockAngel has one registry slot. An alarm temporarily takes it without stopping the actual timer.
+    func setSuppressedByAlarm(_ suppressed: Bool) {
+        guard suppressedByAlarm != suppressed else { return }
+        suppressedByAlarm = suppressed
+        publish(suppressed ? nil : latestSnapshot)
+    }
+
     private func apply(_ snapshot: TimerSnapshot?) {
+        latestSnapshot = snapshot
+        publish(suppressedByAlarm ? nil : snapshot)
+    }
+
+    private func publish(_ snapshot: TimerSnapshot?) {
         guard token > 0 else { return }
         guard let snap = snapshot else {
             if active {

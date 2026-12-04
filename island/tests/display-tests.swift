@@ -14,6 +14,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         MainActor.assumeIsolated {
             styleSelectorSub100202c90()
             perDisplayMetricsAndGeometries()
+            obstructionEnvelope()
             emulateOnlyMainDisplayWithMultiMonitor()
             targetDisplayBannerRoutingAndForwarding()
             multiDisplayReconcilerAndIndependentControllers()
@@ -101,6 +102,26 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         let active = DisplayComponent.resolveAll([main, ext], disabled: false, emulate: true)
         ok(active.count == 1 && active.first?.displayID == 1 && active.first?.style == .emulated,
            "emulate.skipsNonMainExternalDisplay")
+    }
+
+    static func obstructionEnvelope() {
+        let descriptor = DisplayDescriptor(displayID: 7, frame: CGRect(x: -1920, y: 120, width: 1920, height: 1080),
+                                           scale: 2, isMain: true)
+        let metrics = DisplayComponent.displayMetrics(emulate: true, descriptor: descriptor)!
+        // Physical bottom is 41 pt below the display top, independent of screen origin/scale/expanded content.
+        guard let obstruction = metrics.legacyObstructionRect else {
+            ok(false, "obstruction.validPhysicalEnvelope")
+            return
+        }
+        ok(near(obstruction.minX, 931.1) && obstruction.minY == 0 && near(obstruction.width, 57.8) && obstruction.height == 41,
+           "obstruction.physicalEnvelopeIncludesTopGapInDisplayLocalPoints")
+        ok(metrics.geometry.expanded(content: CGSize(width: 300, height: 160), type: .standard, preference: .automatic).shape.frame.height > obstruction.height,
+           "obstruction.expandedContentDoesNotDefineClearance")
+        let invalid = CenterHUDDisplayMetrics(style: .emulated, displayID: 7, displayFrame: descriptor.frame,
+            availableFrame: descriptor.frame, dynamicSensorFrame: .zero,
+            physicalSensorFrame: CGRect(x: -2000, y: 1200, width: 58, height: 33),
+            defaultMaximumCornerRadius: 32, scale: 2, millimeters: .zero)
+        ok(invalid.legacyObstructionRect == nil, "obstruction.rejectsSensorOutsideDisplay")
     }
 
     static func targetDisplayBannerRoutingAndForwarding() {

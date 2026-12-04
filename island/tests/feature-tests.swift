@@ -17,29 +17,6 @@ private final class UnsupportedPackageLayer: CALayer {
     }
 
     static func main() {
-        if ProcessInfo.processInfo.environment["GG_TEST_VOICE_FAULT"] != nil {
-            dlopen("/System/Library/PrivateFrameworks/LinkServices.framework/LinkServices", RTLD_NOW)
-            let cls: AnyClass = NSClassFromString("LNAction")!
-            var count: UInt32 = 0
-            let methods = class_copyMethodList(cls, &count)!
-            defer { free(methods) }
-            let method = (0..<Int(count)).map { methods[$0] }.first {
-                NSStringFromSelector(method_getName($0)) == "initWithIdentifier:mangledTypeName:openAppWhenRun:parameters:"
-            }!
-            var actionCalls = 0
-            let fake: @convention(block) (AnyObject, AnyObject, AnyObject, Bool, AnyObject) -> AnyObject? = { _, _, _, _, _ in
-                actionCalls += 1
-                return nil
-            }
-            let original = method_setImplementation(method, imp_implementationWithBlock(fake))
-            defer { method_setImplementation(method, original) }
-            check(voiceMemosStopFailure()?.contains("wrong encoding") == true, "voiceWrongEncoding")
-            VoiceMemosStopper.stop()
-            check(actionCalls == 0, "voiceWrongEncodingPreventsPrivateAction")
-            check(MobileTimerBridge.compatibilityFailure() == nil && MediaRemote.compatibilityFailure() == nil,
-                  "voiceFailureKeepsIndependentFeaturesOn")
-            exit(failures == 0 ? 0 : 1)
-        }
         if ProcessInfo.processInfo.environment["GG_TEST_COLOR_FAULT"] != nil {
             check(colorMatrixFailure() != nil, "injectedColorFailure")
             let artwork = NowPlayingArtwork(model: NowPlayingModel(), side: 20, radius: 5)
@@ -51,6 +28,10 @@ private final class UnsupportedPackageLayer: CALayer {
         }
         let missing = { (_: String) -> AnyClass? in nil }
         check(MediaStatusMonitor.compatibilityFailure() == nil, "mediaStatusOn")
+        check(MicrophoneModes.compatibilityFailure() == nil, "microphoneModesOn")
+        check(MicrophoneModes.compatibilityFailure(symbols: { _, _ in nil }) != nil, "microphoneModesMissingSymbols")
+        check(MicrophoneModes.changeNotifications.count == 3, "microphoneModesNotifications")
+        check(!MicrophoneModes.supportsActivity(bundleID: "test.nonexistent.camera-mic-app"), "unknownAppHasNoMicrophoneModes")
         check(MediaStatusMonitor.compatibilityFailure(classes: missing) != nil, "mediaStatusMissingClass")
         for name in ["STMediaStatusDomainCameraCaptureAttribution", "STMediaStatusDomainMicrophoneRecordingAttribution",
                      "STMediaStatusDomainScreenCaptureAttribution"] {
@@ -70,11 +51,17 @@ private final class UnsupportedPackageLayer: CALayer {
         check(SystemControls.brightnessFailure(symbols: { _, _ in nil }) != nil, "brightnessMissingSymbol")
         check(energyModeFailure() == nil, "energyModeOn")
         check(energyModeFailure(symbols: { _, _ in nil }) != nil, "energyModeMissingSymbol")
-        check(voiceMemosStopFailure() == nil, "voiceMemosOn")
-        check(voiceMemosStopFailure(classes: missing) != nil, "voiceMemosMissingClass")
-        check(voiceMemosActionFailure(path: "/nonexistent/golden-gate") != nil, "voiceMemosMissingResource")
         check(LockScreenSpace.compatibilityFailure() == nil, "lockScreenOn")
         check(LockScreenSpace.compatibilityFailure(symbols: { _, _ in nil }) != nil, "lockScreenMissingSymbol")
+        check(LockScreenSpace.compatibilityFailure(target: .centerHUD) == nil, "centerHUDHostingOn")
+        let withoutHUDLevel: GGSymbolLookup = { handle, name in
+            name == "kSLSSpaceAbsoluteLevelDefault" || name == "kSLSSpaceAbsoluteLevelPrivacyIndicator"
+                ? nil : ggLookupSymbol(handle, name)
+        }
+        check(LockScreenSpace.compatibilityFailure(target: .centerHUD, symbols: withoutHUDLevel) != nil,
+              "centerHUDMissingLevelDisablesOnlyHUDHost")
+        check(LockScreenSpace.compatibilityFailure(symbols: withoutHUDLevel) == nil,
+              "centerHUDFailurePreservesLockHosting")
         check(keylineBackdropFailure() == nil, "backdropOn")
         check(keylineBackdropFailure(classes: missing) != nil, "backdropMissingClass")
         check(LayerHostView.compatibilityFailure() == nil, "layerHostOn")
@@ -122,9 +109,6 @@ private final class UnsupportedPackageLayer: CALayer {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("gg-island-feature-" + UUID().uuidString)
         try! FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let actions = scratch.appendingPathComponent("extract.actionsdata")
-        try! Data("{}".utf8).write(to: actions)
-        check(voiceMemosActionFailure(path: actions.path) != nil, "voiceMemosMalformedResource")
         check(PackageGlyph.compatibilityFailure() == nil && privateSymbolFailure() == nil,
               "actionResourceFailureRemainsIsolated")
         for file in [PackageGlyph.File.playPause, .nextPrevious] {
@@ -144,7 +128,7 @@ private final class UnsupportedPackageLayer: CALayer {
         // Merely finding expected names in malformed text must not accept a package.
         try! Data(#"<broken name="play" name="pause" name="stop" name="origin" name="path-play-tint-shape" name="path-pause-tint-shape" name="stop-tint-bg""#.utf8).write(to: caml)
         check(PackageGlyph.resourceFailure(directory: scratch.path) != nil, "packageInvalidXMLWithExpectedNames")
-        check(voiceMemosStopFailure() == nil && SystemControls.brightnessFailure() == nil,
+        check(MediaRemote.compatibilityFailure() == nil && SystemControls.brightnessFailure() == nil,
               "packageResourceFailureRemainsIsolated")
         // Empty layers return nil for these dynamic collections; reject before KVC retargeting.
         check(PackageGlyph.dynamicArrays(CALayer()) == nil, "dynamicLayerMissingArraysRejected")

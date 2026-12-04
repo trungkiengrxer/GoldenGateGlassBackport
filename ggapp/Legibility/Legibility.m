@@ -474,7 +474,11 @@ void gg_legibility_install(void) {
 /// System processes where GGAppLoader loads GGLegibility directly (no GGApp, no AppKit). Must match the list in Stage1.c.
 const char *const gg_system_ui_apps[] = {"/Dock.app/Contents/MacOS/", "/ControlCenter.app/Contents/MacOS/",
                                          "/NotificationCenter.app/Contents/MacOS/", "/SystemUIServer.app/Contents/MacOS/",
-                                         "/Spotlight.app/Contents/MacOS/", 0};
+                                         "/Spotlight.app/Contents/MacOS/", "/WindowManager.app/Contents/MacOS/", 0};
+
+#ifndef GG_LEGIBILITY_TOOL
+extern void gg_centerhud_geometry_install(const char *imageSuffix);
+extern void gg_mission_control_install(const char *imageSuffix);
 
 __attribute__((constructor)) static void ggLegibilityInit(void) {
     char exe[PATH_MAX]; uint32_t n = sizeof exe;
@@ -488,15 +492,18 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
                               : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
         id systemUI = s[@"GGApp.systemUI"], island = s[@"GGApp.island"];
         BOOL disabled = [s[@"GGApp.disable"] boolValue];
-        BOOL on = (systemUI ? [systemUI boolValue] : YES) && !disabled;
+        BOOL windowManager = strstr(exe, "/WindowManager.app/Contents/MacOS/") != NULL;
+        BOOL dock = strstr(exe, "/Dock.app/Contents/MacOS/") != NULL;
+        BOOL on = !windowManager && (systemUI ? [systemUI boolValue] : YES) && !disabled;
+        BOOL obstruction = (windowManager || dock) && (island ? [island boolValue] : YES) && !disabled;
         // ControlCenter also runs the macOS 27 Dynamic Island (GGIsland.dylib, island/); GGIsland has its own kill switch.
         BOOL loadIsland = strstr(exe, "/ControlCenter.app/Contents/MacOS/") && (island ? [island boolValue] : YES) && !disabled;
         gLegState = on ? "installed" : "systemui:off";
-        if (!on && !disabled) {
+        if (!on && !disabled && !windowManager) {
             gg_legibility_feature("systemUI", NO, "disabled in settings");
             gg_legibility_feature("appRecipes", NO, "systemUI disabled in settings");
         }
-        if (on || loadIsland) {
+        if (on || loadIsland || obstruction) {
             // Crash guard (system processes do not go through GGApp): counts launches that did not live past 60 s; at 3
             // it stops installing. Same guard directory as GGApp, cleared by `ggapp on`.
             const char *home = getenv("GG_HOME");
@@ -513,6 +520,12 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
                 [@"0" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
             });
         }
+        // The executable's Swift display storage is initialized after this inserted-library constructor.
+        // Install the import before that first query; do not call WindowServer from the constructor.
+        if (obstruction) gg_centerhud_geometry_install(windowManager ? "/WindowManager.app/Contents/MacOS/WindowManager"
+                                                                    : "/Dock.app/Contents/MacOS/Dock");
+        else if (windowManager || dock) gg_legibility_feature("island-obstruction", NO, "disabled in settings");
+        if (obstruction && dock) gg_mission_control_install("/Dock.app/Contents/MacOS/Dock");
         Dl_info me;
         if (loadIsland && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
             NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGIsland.dylib"];
@@ -522,3 +535,4 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         if (on) dispatch_async(dispatch_get_main_queue(), ^{ gg_legibility_install(); });
     }
 }
+#endif

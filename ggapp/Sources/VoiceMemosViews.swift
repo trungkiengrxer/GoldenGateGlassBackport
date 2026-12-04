@@ -1,5 +1,5 @@
-// Voice Memos platter views (VoiceMemos.app 27.3, RCRecorderStyleProvider, isIOSMac branch), shared by
-// GGIsland (fallback when GGApp is absent) and GGApp's Voice Memos API client.
+// Voice Memos platter metrics and reference views (27.3 RCRecorderStyleProvider, isIOSMac branch).
+// Owned by GGApp's Voice Memos API client; the host only receives rendered client surfaces.
 // Must compile on its own with only AppKit and SwiftUI.
 import AppKit
 import SwiftUI

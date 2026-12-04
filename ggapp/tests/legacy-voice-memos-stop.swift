@@ -1,3 +1,4 @@
+// Test-only historical stop fixture, retained for maintained I13 ABI and fault assertions. Never compiled into a dylib.
 // Voice Memos stop on macOS 26.6 from inside ControlCenter (RE-27-BEHAVIOR 22.12). 27.3 stops through the VoiceMemos
 // process's own element scene (onDidTapStopRecording); 26.6 has no scene, so the App Intent VoiceMemos.StopRecording is
 // run through WorkflowKit's WFLinkActionWorkflowRunnerClient (BackgroundShortcutRunner, the path ControlCenter already
@@ -57,7 +58,7 @@ final class VoiceMemosStopper: NSObject {
     static func stop() {
         guard running == nil else { return }
         if let failure = voiceMemosStopFailure() {
-            ggFeatureLog("voicememos-stop", failure)
+            ggFeatureLog("legacy-client-stop-test", failure)
             return
         }
         let s = VoiceMemosStopper()

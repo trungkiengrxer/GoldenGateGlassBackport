@@ -1,5 +1,5 @@
-// System activity views from 27.3: screen recording (screencaptureui ScreenRecording Live Activity), Voice Memos
-// (VoiceMemos.app platter views) and the camera / microphone AV module (ControlCenter AudioVideoLAMinimalView).
+// System activity views from 27.3: screen recording (screencaptureui ScreenRecording Live Activity)
+// and the camera / microphone AV module (ControlCenter AudioVideoLAMinimalView).
 // Values and addresses: docs/RE-27-BEHAVIOR.md section 22. [V] read from the binary, [I] inferred, [?] unknown.
 import AppKit
 import SwiftUI
@@ -148,16 +148,30 @@ struct RecordingFlashing: ViewModifier {
 
 // MARK: Camera / microphone AV module (ControlCenter 27.3)
 
-/// AudioVideoLAActivityIcon cases used here (screen sharing and SharePlay need data the 26.6 hooks do not give).
+/// AudioVideoLAActivityIcon cases backed by the native 26.x AV and sharing controllers.
 enum AVActivityIcon: CaseIterable {
-    case camera, mic
+    case camera, mic, sharingContent
 
     /// Image(systemName:) globals (inits 0x1003b0ab0 "video.fill", 0x1003b0b54 "mic.fill") [V].
-    var symbol: String { self == .camera ? "video.fill" : "mic.fill" }
+    var symbol: String {
+        switch self {
+        case .camera: return "video.fill"
+        case .mic: return "mic.fill"
+        case .sharingContent: return "rectangle.inset.filled.and.cursorarrow"
+        }
+    }
     /// Color.green / Color.orange (inits 0x1003b0ae8, 0x1003b0b88) [V].
-    var color: Color { self == .camera ? .green : .orange }
+    var color: Color {
+        switch self {
+        case .camera: return .green
+        case .mic: return .orange
+        case .sharingContent: return .indigo
+        }
+    }
     /// AudioVideoLAModel.activityIcon: camera wins over mic [I order].
-    static func current(camera: Bool, mic: Bool) -> AVActivityIcon? { camera ? .camera : (mic ? .mic : nil) }
+    static func current(camera: Bool, mic: Bool, sharing: Bool = false) -> AVActivityIcon? {
+        sharing ? .sharingContent : (camera ? .camera : (mic ? .mic : nil))
+    }
     /// ForEach closure 0x1003a872c: opacity icon == activityIcon ? 1 : 0, the others accessibilityHidden [V].
     static func opacity(of icon: AVActivityIcon, current: AVActivityIcon) -> Double { icon == current ? 1 : 0 }
 }
@@ -172,6 +186,7 @@ struct AVModuleMinimal: View {
                 Image(systemName: icon.symbol)
                     .foregroundStyle(icon.color)
                     .opacity(AVActivityIcon.opacity(of: icon, current: current))
+                    .accessibilityHidden(icon != current)
             }
         }
         .font(.body)

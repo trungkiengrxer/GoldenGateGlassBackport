@@ -87,6 +87,8 @@ grep -q '^SEARCHOVERRIDE:base$' $t/out && grep -q '^A02:66$' $t/out \
 faultCase missing-sdf toolbarPress GG_FAIL_CLASS=CASDFElementLayer
 faultCase missing-menu-window menuGlass GG_FAIL_CLASS=NSPopupMenuWindow
 faultCase missing-glyph trafficLights GG_FAIL_GLYPH=WindowControls/CloseUnsaved
+# Mac Catalyst processes bind SwiftUI to /System/iOSSupport, which has no NSHostingView: ggWCMake would abort there.
+faultCase missing-hosting-view trafficLights GG_FAIL_SYMBOL='$s7SwiftUI13NSHostingViewCMn'
 env GG_PREFS=$t/prefs.plist GG_HOME=$t/masked GG_FAIL_BYTES=A01-mask \
     DYLD_INSERT_LIBRARIES=$t/fault.dylib:$b/GGApp.dylib $t/Host.app/Contents/MacOS/host > $t/out 2>$t/err
 grep -q ' feature sidebarIcon=on (checks passed)' $t/masked/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \

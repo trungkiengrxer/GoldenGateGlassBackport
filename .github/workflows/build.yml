@@ -44,7 +44,7 @@ jobs:
           ggapp/tests/cli.sh
           ggglass/tests/cli.sh
           ggglass/tests/offline.sh
-          ggapp/tests/offline.sh
+          zsh ggapp/tests/offline.sh
           python3 island/tests/multi-build-offline-test.py
 
       - uses: actions/upload-artifact@v4

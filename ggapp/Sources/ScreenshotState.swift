@@ -1,0 +1,102 @@
+import AppKit
+
+enum ScreenshotState: Equatable {
+    case countdown(remaining: Int, total: Int)
+    case recording(elapsed: Double)
+}
+
+enum ScreenshotNativeState {
+    static func field(_ value: Any, _ name: String) -> Any? {
+        var mirror: Mirror? = Mirror(reflecting: value)
+        while let current = mirror {
+            if let field = current.children.first(where: { $0.label == name }) {
+                let reflected = Mirror(reflecting: field.value)
+                return reflected.displayStyle == .optional ? reflected.children.first?.value : field.value
+            }
+            mirror = current.superclassMirror
+        }
+        return nil
+    }
+    static func countdown(_ delegate: Any) -> ScreenshotState? {
+        guard let interactive = field(delegate, "interactiveSession"), let toolbar = field(interactive, "toolbar"),
+              let model = field(toolbar, "viewModel"), let style = field(model, "_style"),
+              field(style, "forVideo") as? Bool == true, field(model, "_showTimerCountdown") as? Bool == true,
+              let label = field(model, "_captureTimeDelay") as? String else { return nil }
+        let digits = label.trimmingCharacters(in: .whitespaces).prefix(while: { $0.wholeNumberValue != nil })
+        guard !digits.isEmpty, digits.count <= 2 else { return nil }
+        let seconds = digits.reduce(0) { $0 * 10 + ($1.wholeNumberValue ?? 0) }
+        guard seconds > 0, seconds <= 10 else { return nil }
+        let delay = field(delegate, "captureDelay") as? Double ?? Double(seconds)
+        guard delay.isFinite, delay >= Double(seconds), delay <= 10 else { return nil }
+        return .countdown(remaining: seconds, total: Int(delay))
+    }
+    static func recording(elapsed: Double) -> ScreenshotState? {
+        elapsed.isFinite && elapsed >= 0 ? .recording(elapsed: elapsed) : nil
+    }
+    static func recording(elapsed: Double, creationDate: Double?, now: Double) -> ScreenshotState? {
+        if elapsed == 0, let creationDate {
+            let duration = now - creationDate
+            if duration.isFinite, duration >= 0, duration < 86400 { return .recording(elapsed: duration) }
+        }
+        return recording(elapsed: elapsed)
+    }
+    @MainActor static func cancelButton(_ delegate: Any) -> NSObject? {
+        guard countdown(delegate) != nil else { return nil }
+        func button(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.isEnabled, button.action != nil { return button }
+            return view.subviews.lazy.compactMap(button).first
+        }
+        if let object = delegate as? NSObject, method(object, "touchBar", "@16@0:8"),
+           let bar = object.value(forKey: "touchBar") as? NSTouchBar,
+           let item = bar.item(forIdentifier: .init("com.apple.screencaptureui.cancel")) as? NSCustomTouchBarItem,
+           let cancel = button(item.view) { return cancel }
+        // Intel desktops have no Touch Bar. The active countdown toolbar exposes only its Cancel button.
+        guard let interactive = field(delegate, "interactiveSession"),
+              let toolbar = field(interactive, "toolbar") as? NSWindowController,
+              let content = toolbar.window?.contentView else { return nil }
+        func buttons(_ value: Any, depth: Int) -> [NSObject] {
+            guard depth < 12, let element = value as? NSObject else { return [] }
+            // SwiftUI AccessibilityNode implements these selectors without NSAccessibility protocol conformance.
+            if method(element, "accessibilityRole", "@16@0:8"),
+               element.perform(NSSelectorFromString("accessibilityRole"))?.takeUnretainedValue() as? String == "AXButton" {
+                guard booleanMethod(element, "isAccessibilityEnabled"),
+                      (element.value(forKey: "accessibilityEnabled") as? NSNumber)?.boolValue == true,
+                      booleanMethod(element, "accessibilityPerformPress") else { return [] }
+                return [element]
+            }
+            guard method(element, "accessibilityChildren", "@16@0:8") else { return [] }
+            let children = element.perform(NSSelectorFromString("accessibilityChildren"))?.takeUnretainedValue() as? [Any] ?? []
+            return children.flatMap { buttons($0, depth: depth + 1) }
+        }
+        let candidates = buttons(content, depth: 0)
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+    static func booleanMethod(_ object: NSObject, _ name: String) -> Bool {
+        method(object, name, "c16@0:8") || method(object, name, "B16@0:8")
+    }
+    @MainActor static func pressCancel(_ button: NSObject) -> Bool {
+        guard booleanMethod(button, "accessibilityPerformPress"),
+              let method = class_getInstanceMethod(type(of: button), NSSelectorFromString("accessibilityPerformPress")) else { return false }
+        typealias Press = @convention(c) (NSObject, Selector) -> Bool
+        return unsafeBitCast(method_getImplementation(method), to: Press.self)(button, NSSelectorFromString("accessibilityPerformPress"))
+    }
+    static func method(_ object: NSObject, _ name: String, _ encoding: String) -> Bool {
+        guard let method = class_getInstanceMethod(type(of: object), NSSelectorFromString(name)),
+              let actual = method_getTypeEncoding(method) else { return false }
+        return String(cString: actual) == encoding
+    }
+    static func session(_ delegate: Any) -> NSObject? {
+        guard let session = field(delegate, "recordingSession") as? NSObject,
+              String(reflecting: type(of: session)) == "screencaptureui.ScreenRecordingSession",
+              method(session, "recordedTime", "d16@0:8"), method(session, "canStopRecording", "c16@0:8"),
+              method(session, "stopRecording", "v16@0:8") else { return nil }
+        return session
+    }
+    static func read(_ delegate: Any) -> ScreenshotState? {
+        if let session = session(delegate), let time = session.value(forKey: "recordedTime") as? Double {
+            let creation = field(session, "screenRecording").flatMap { field($0, "creationDate") as? Double }
+            return recording(elapsed: time, creationDate: creation, now: Date.timeIntervalSinceReferenceDate)
+        }
+        return countdown(delegate)
+    }
+}

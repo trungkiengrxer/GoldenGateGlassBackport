@@ -17,6 +17,7 @@ struct ClientActivity: Equatable {
     var showsOnLockScreen: Bool = false
     var allowsLockScreenExpansion: Bool = false
     var hidesAttachedAVModule: Bool = false
+    var replacesMicrophoneActivity: Bool = false
     var interactiveRects: [ActivityVariant: [CGRect]] = [:]
     var expandedLayout: ActivityExpandedLayout = .automatic
     var id: String { "\(token)/\(activityID)" }
@@ -74,6 +75,7 @@ final class ActivityRegistry {
             let showsLock = req.showsOnLockScreen ?? false
             let expandsLock = req.allowsLockScreenExpansion ?? false
             let hidesAV = req.hidesAttachedAVModule ?? false
+            let replacesMic = req.replacesMicrophoneActivity ?? false
             let activityID: String
             if let idx = activities.firstIndex(where: { $0.token == req.token && $0.activityID == req.activityID }) {
                 let old = activities[idx]
@@ -82,7 +84,8 @@ final class ActivityRegistry {
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
                                              surfaces: surfaces, order: old.order,
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
-                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects,
+                                             hidesAttachedAVModule: hidesAV, replacesMicrophoneActivity: replacesMic,
+                                             interactiveRects: rects,
                                              expandedLayout: req.expandedLayout ?? .automatic)
                 activities[idx] = updated
                 activityID = updated.id
@@ -105,7 +108,8 @@ final class ActivityRegistry {
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
                                              surfaces: surfaces, order: order,
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
-                                             hidesAttachedAVModule: hidesAV, interactiveRects: rects,
+                                             hidesAttachedAVModule: hidesAV, replacesMicrophoneActivity: replacesMic,
+                                             interactiveRects: rects,
                                              expandedLayout: req.expandedLayout ?? .automatic)
                 activities.append(created)
                 activityID = created.id

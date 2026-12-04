@@ -38,6 +38,19 @@ fi
 mkdir -p $T/Users/Shared/GoldenGate $T/Library/Logs/WindowServer/GoldenGate $T/Library/Logs/GoldenGate
 chmod 777 $T/Users/Shared/GoldenGate $T/Library/Logs/WindowServer/GoldenGate
 
+# ControlCenter reads this shared defaults suite before registering sandbox client aliases.
+# Voice Memos cannot write the host's preferences from its sandbox.
+mkdir -p $T/Library/Preferences
+island_alias_plist=$T/Library/Preferences/com.goldengate.island.plist
+island_alias_groups=$(/usr/libexec/PlistBuddy -c 'Print :activityAppGroups' "$island_alias_plist" 2>/dev/null) || island_alias_groups=""
+if ! print -r -- "$island_alias_groups" | grep -qx '    group.com.apple.VoiceMemos.shared'; then
+    if [[ -z "$island_alias_groups" ]]; then
+        /usr/libexec/PlistBuddy -c 'Add :activityAppGroups array' "$island_alias_plist" >/dev/null
+    fi
+    /usr/libexec/PlistBuddy -c 'Add :activityAppGroups: string group.com.apple.VoiceMemos.shared' "$island_alias_plist"
+fi
+chmod 644 "$island_alias_plist"
+
 if [[ -z $T ]]; then
     /bin/launchctl bootout system/com.goldengateglass.daemon 2>/dev/null || true
     /bin/launchctl bootstrap system /Library/LaunchDaemons/com.goldengateglass.daemon.plist

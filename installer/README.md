@@ -24,7 +24,7 @@ Tests: `installer/tests/run.sh` (pure functions of ggd and the app, feature log 
 | `/Users/Shared/GoldenGate/` | `disable` (kill-switch), GGGlass `settings.plist` |
 | `/Library/LaunchDaemons/com.goldengateglass.daemon.plist` | `ggd daemon`: arms GGGlass for WindowServer, restarts WindowServer once at the login window, sets `DYLD_INSERT_LIBRARIES` for the user right at login |
 | `/Library/LaunchAgents/com.goldengateglass.agent.plist` | `ggd agent`: safety net, relaunches processes that have not loaded the loader |
-| `/Applications/Golden Gate Glass.app` | management app |
+| `/Applications/Golden Gate Glass.app` | management app with Dynamic Island on/off, Always Show When Idle, Timer Rolling Digits, Mac Catalyst sidebar settings and an action to restart affected system interfaces; Voice Memos Live Activity has no separate toggle |
 
 Logs: `/Library/Logs/GoldenGate/ggd.log` (daemon), `~/Library/Logs/GoldenGate/agent.log` (agent), `/Library/Logs/WindowServer/GoldenGate/ggglass.log` (GGGlass), `~/Library/Logs/GoldenGate/ggapp.log` (ggapp and standalone GGLegibility/system UI), `~/Library/Logs/GoldenGate/ggisland.log` (GGIsland). Sandboxed apps use `~/Library/Containers/<bundle>/Data/Library/Logs/GoldenGate/ggapp.log`. `GG_HOME` overrides the user home for tests.
 
@@ -43,4 +43,4 @@ The dev setup (`ggapp install` + `ggapp session-on`, dylibs in `/Users/Shared/Go
 ```bash
 ggapp/build.sh && ggglass/build.sh && island/build.sh && installer/build.sh
 ```
-Then open `installer/build/GoldenGateGlass.pkg`. Updates do not need a restart: reopened apps get the new ggapp; a new GGGlass takes effect at the next restart. Only the first install needs a restart (the Installer conclusion page says so). On a machine with the package installed, do not use `ggapp install` (it copies into `/Users/Shared/GoldenGate`, which apps no longer load from).
+Then open `installer/build/GoldenGateGlass.pkg`. Reopened apps get the new ggapp; use Restart System Interfaces in the management app to reload the installed system components. Changing Dynamic Island reloads Dock, WindowManager and Control Center; changing system glass reloads its five system hosts. The action is also available without pending settings for applying an update. Failed restarts stay pending for retry. A new GGGlass takes effect at the next Mac restart; the first install needs a restart. On a machine with the package installed, do not use `ggapp install` (it copies into `/Users/Shared/GoldenGate`, which apps no longer load from).

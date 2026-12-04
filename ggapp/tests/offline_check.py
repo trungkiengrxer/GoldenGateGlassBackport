@@ -233,6 +233,20 @@ def resource(build, suffix):
     return matches[0]
 
 
+def checked_imports(manifest):
+    # Reviewed 453-symbol inventory plus the 41 SystemActivities.swift additions, not regenerated during tests.
+    baseline = Path(__file__).with_name("swiftui-imports.txt").read_text().splitlines()
+    assert len(baseline) == 494 and baseline == sorted(set(baseline)), "invalid reviewed SwiftUI import baseline"
+    expected = set(baseline)
+    need = set()
+    for line in manifest.read_text().splitlines():
+        if '"$' in line:
+            need.add("_" + line.split('"')[1])
+    assert need == expected, (f"SwiftUI import baseline mismatch: expected 494 imports, found {len(need)}; "
+                              f"missing={sorted(expected - need)}; unexpected={sorted(need - expected)}")
+    return need
+
+
 def main():
     root = Path(sys.argv[1])
     assets = Path(sys.argv[2]) if len(sys.argv) > 2 else root / "apple-bin"
@@ -241,14 +255,10 @@ def main():
         return
     with (root / "docs/multi-build/app.tsv").open() as handle:
         rows = list(csv.reader(handle, delimiter="\t"))[1:]
-    need = set()
     manifest = root / "ggapp/build/obj/spisyms.c"
     if len(sys.argv) > 3:
         manifest = Path(sys.argv[3])
-    for line in manifest.read_text().splitlines():
-        if '"$' in line:
-            need.add("_" + line.split('"')[1])
-    assert len(need) == 453, f"expected all 453 imports, found {len(need)}"
+    need = checked_imports(manifest)
     builds = sorted(p for p in assets.glob("macos26.*-*") if not p.name.endswith("-supplemental"))
     assert builds, "apple-bin exists but no retained build folders"
     total = 0
@@ -267,7 +277,7 @@ def main():
         exports = images["SwiftUI"].exports() | images["SwiftUICore"].exports()
         assert need <= exports.keys(), (buildid, sorted(need - exports.keys())[:5])
         if "--imports-only" in sys.argv:
-            print(f"OK  {buildid} all 453 SwiftUI-related imports exported")
+            print(f"OK  {buildid} all {len(need)} SwiftUI-related imports exported")
             total += 1
             continue
         ownrows = [row for row in rows if row[0] == buildid]
@@ -576,7 +586,7 @@ sidebarCatalyst|_UISplitViewControllerAdaptivePanelLayout|backgroundStyleForSpli
         # app.tsv A28 rows 56/144/369/464/559/654/749/844/939/1034.
         style = "_$s7SwiftUI24ToolbarControlGroupStyleVMa" in exports
         assert style == (buildid not in {"25F71", "25F80", "25F84"}), (buildid, "A28")
-        print(f"OK  {buildid} 453 imports; A28 {'on' if style else 'off (missing optional export)'}")
+        print(f"OK  {buildid} {len(need)} imports; A28 {'on' if style else 'off (missing optional export)'}")
         print(f"OK  {buildid} flex/flexGlassButton/sidebarIcon Swift layout, field order and protocol contracts on")
         total += 2
     print(f"TOTAL: {total} offline APP checks passed across {len(builds)} builds")

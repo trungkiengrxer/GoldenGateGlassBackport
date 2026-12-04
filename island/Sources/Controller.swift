@@ -1,9 +1,9 @@
 // What the island shows, decided from bridge events (window-free). M3 scope: volume and display brightness (expanded
-// slider, 27.3 preferredPresentationVariant = expanded) and Focus (compact). RE: docs/RE-27-CENTERHUD.md section 6.3b.
+// slider, 27.3 preferredPresentationVariant = expanded) and Focus (compact, user-expandable). RE: docs/RE-27-CENTERHUD.md section 6.3b.
 import CoreGraphics
 import Foundation
 
-enum LevelKind: Equatable { case volume, displayBrightness }
+enum LevelKind: Equatable { case volume, displayBrightness, keyboardBrightness }
 
 struct FocusActivity: Equatable {
     var identifier, name, symbol, colorName: String
@@ -43,9 +43,18 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
         return .level(kind, value: min(max(filled / total, 0), 1), fadeMs: Int(fade))
     }
     if event == "activeActivityDidChangeForManager:" {
+        if args.count == 1, args[0] is NSNull { return .focus(nil) }
         let s = args.map { $0 as? String }
-        guard s.count == 4, let id = s[0], let name = s[1], let symbol = s[2], let color = s[3] else { return .focus(nil) }
+        guard s.count == 4, let id = s[0], !id.isEmpty, let name = s[1], !name.isEmpty,
+              let symbol = s[2], !symbol.isEmpty, let color = s[3], !color.isEmpty else { return nil }
         return .focus(FocusActivity(identifier: id, name: name, symbol: symbol, colorName: color))
+    }
+    if event == "showKeyboardBrightness:max:isEnabled:" || event == "showMute:max:isEnabled:" {
+        guard let value = num(0), value.isFinite, let maximum = num(1), maximum.isFinite, maximum > 0,
+              num(2) == 1,
+              event != "showKeyboardBrightness:max:isEnabled:" || SystemControls.keyboardBrightnessFailure() == nil else { return nil }
+        return .level(event.hasPrefix("showMute") ? .volume : .keyboardBrightness,
+                      value: min(max(value / maximum, 0), 1), fadeMs: 1000)
     }
     // SystemBannerService (RE-27-BEHAVIOR s20). The *WithUserInfo: and showAccessoryWithType: forms stay with 26.6:
     // their name key / type numbering is not known yet [?].
@@ -89,8 +98,16 @@ struct IslandController {
     static let idleAfterInteraction = 0.5      // pointer over the island holds it; released 0.5 s after it leaves
     // ponytail: [I] 27.3 starts the countdown when the presentation transition completes; here it starts at the event.
 
-    private(set) var presentation: Presentation?
+    private(set) var presentation: Presentation? {
+        didSet {
+            guard case let .focus(current, _)? = presentation,
+                  case let .focus(previous, _)? = oldValue,
+                  current.identifier == previous.identifier else { focusExpanded = false; return }
+        }
+    }
     private(set) var deadline: Double?
+    private(set) var focusExpanded = false
+    var nextDeadline: Double? { hovering || dragging ? nil : deadline }
     private var hovering = false, dragging = false
     private var lastFocus: FocusActivity?
     private var power: (isCharging: Bool, lowPowerMode: Bool)?
@@ -168,6 +185,14 @@ struct IslandController {
 
     mutating func dragged(to value: Double) {
         if case let .level(kind, _)? = presentation { presentation = .level(kind, min(max(value, 0), 1)) }
+    }
+
+    @discardableResult
+    mutating func toggleFocusExpansion(now: Double) -> Bool {
+        guard case .focus? = presentation else { return false }
+        focusExpanded.toggle()
+        deadline = now + Self.focusDuration
+        return true
     }
 
     func suppressesBanner(now: Double) -> Bool { now < suppressUntil }
@@ -485,7 +510,7 @@ struct MultiDisplayController {
     }
 
     var nearestDeadline: Double? {
-        controllers.values.compactMap(\.deadline).min()
+        controllers.values.compactMap(\.nextDeadline).min()
     }
 
     mutating func tickAll(now: Double) {

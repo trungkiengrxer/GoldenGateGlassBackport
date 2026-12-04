@@ -23,9 +23,48 @@ enum ModelTests {
 
         let files = ["user": ["a.excluded", "b.crashes"], "container": ["z.excluded", "a.excluded"]]
         check(excludedBundleIDs(guardDirs: ["container", "user"]) { files[$0] ?? [] } == ["a", "z"], "merges, dedupes and sorts excluded apps")
-        check(effects.count == 14 && Set(effects.map(\.key)).count == 14, "all 14 effects, no duplicate keys")
+        check(effects.count == 15 && Set(effects.map(\.key)).count == 15, "all 15 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
-        check(!effects.contains { ["sidebarCatalyst", "settingsMoof"].contains($0.key) }, "experimental keys not exposed in the app")
+        check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
+        check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
+        check(islandEffects.count == 3 && Set(islandEffects.map(\.key)).count == 3, "all 3 Dynamic Island settings, no duplicate keys")
+        check(Set(allEffects.map(\.key)).count == 18 && Set(allEffects.map(\.prefKey)).count == 18, "all 18 settings have unique keys and prefKeys")
+        check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition"], "island settings use exact global defaults keys")
+        check(!allEffects.contains { $0.key == "voiceMemosWaveform" }, "Voice Memos integration is not exposed as an app setting")
+        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle"], "only showWhenIdle is off by default among island settings")
+        check(effects.allSatisfy { $0.prefKey == "GGApp." + $0.key }, "existing effects keep GGApp prefix")
+        check(!isIslandSubtoggleDisabled(key: "island", appOff: false, islandOn: false), "island master stays enabled when island is off")
+        check(isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: false), "island sub-toggle disabled when island is off")
+        check(!isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: true), "island sub-toggle enabled when app and island are on")
+        check(isIslandSubtoggleDisabled(key: "island", appOff: true, islandOn: true), "island master disabled when app is off")
+        check(allEffects.allSatisfy { systemInterfaceRestarts(key: $0.key).contains("com.apple.controlcenter") == ["island", "systemUI"].contains($0.key) },
+              "only island and system glass settings require Control Center restart")
+        check(systemInterfaceRestarts(key: "island") == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"],
+              "island changes reload geometry, producer and presentation hosts")
+        check(systemInterfaceRestarts(key: "systemUI") == ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"],
+              "system glass changes reload every glass host without WindowManager")
+        check(Set(systemInterfaceRestarts(key: "disable")) == Set(systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")),
+              "global switch reloads the union of island and glass hosts")
+        var restarted: [String] = []
+        let remaining = applySystemInterfaceRestarts(Set(systemInterfaceRestarts(key: "island"))) { service in
+            restarted.append(service)
+            return service != "com.apple.WindowManager.agent"
+        }
+        check(restarted == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"],
+              "apply restarts Dock before Control Center")
+        check(remaining == ["com.apple.WindowManager.agent"], "failed restart remains pending")
+        restarted.removeAll()
+        let retried = applySystemInterfaceRestarts(remaining) { restarted.append($0); return true }
+        check(retried.isEmpty && restarted == ["com.apple.WindowManager.agent"], "retry only restarts failed hosts and clears successful pending work")
+        check(["showWhenIdle", "timerNumericTransition", "sidebarCatalyst", "voiceMemosWaveform"].allSatisfy { systemInterfaceRestarts(key: $0).isEmpty },
+              "live and app-specific settings do not restart system interfaces")
+        check(isEffectToggleDisabled(key: "flexGlassButton", appOff: false, values: ["flex": false]), "glass button setting requires interactions")
+        check(["sidebarGlass", "sidebarCatalyst"].allSatisfy { isEffectToggleDisabled(key: $0, appOff: false, values: ["sidebar": false]) },
+              "sidebar subsettings require the sidebar installer")
+        check(!isEffectToggleDisabled(key: "sidebarCatalyst", appOff: false, values: [:]), "unset parent uses enabled default")
+        check(isEffectToggleDisabled(key: "sidebar", appOff: true, values: [:]), "global app switch disables effects")
+        check(allEffects.allSatisfy { notifiesIslandSettings(key: $0.key) == ["showWhenIdle", "timerNumericTransition"].contains($0.key) }, "only live island settings post notification")
+        check(islandSettingsNotificationName == "com.goldengate.island.settings", "matches island Darwin notification name")
 
         func featureLine(_ time: String = "08:00:00", pid: Int32 = 10, name: String = "flex",
                          state: String = "on (checks passed)") -> String {
@@ -33,6 +72,20 @@ enum ModelTests {
         }
         let reportedAt = ISO8601DateFormatter().date(from: "2026-12-02T08:00:00Z")!
         let active = parseFeatureStatuses(log: featureLine())
+        check(featureDisplayName("pocket") == "Scroll Edge Effect", "feature names reuse effect labels")
+        check(featureDisplayName("sidebarCatalyst") == "Mac Catalyst Sidebars", "Catalyst status names the supported Mac app technology")
+        check(featureDisplayName("sidebarIcon") == "Sidebar Icons", "sidebar icon status has a readable name")
+        check(featureDisplayName("voiceMemosWaveform") == "Voice Memos Live Activity", "recording status has a readable name without a toggle")
+        check(featureDisplayName("screenRecording") == "Screen Recording Live Activity", "Screenshot status has a readable name")
+        check(featureDisplayName("media-status") == "Camera, Microphone and Screen Sharing", "media status includes supported screen sharing")
+        check(featureDisplayName("futureFeature") == "Additional Feature", "unknown features never expose internal identifiers")
+        check(parseFeatureStatuses(log: featureLine(name: "legacy-client-stop-test", state: "off (wrong encoding LNAction.init)" )).isEmpty,
+              "test-only failures are not user feature status")
+        let unavailable = FeatureStatus(name: "timers", active: false, reason: "wrong encoding SomePrivateAPI", pid: 10, reportedAt: reportedAt)
+        check(featureStatusDescription(unavailable) == "Not available. See logs for details.", "unavailable features use a readable explanation")
+        let disabled = FeatureStatus(name: "pocket", active: false, reason: "disabled in settings", pid: 10, reportedAt: reportedAt)
+        check(featureStatusDescription(disabled) == "Turned off in settings.", "disabled features are distinguished from compatibility failures")
+        check(featureStatusDescription(active[0]) == "Available.", "available features use plain language")
         check(active == [FeatureStatus(name: "flex", active: true, reason: "checks passed", pid: 10, reportedAt: reportedAt)],
               "feature parser retains on reason, PID and timestamp")
         for reason in ["SkyLight UUID unknown", "disabled in settings", "expected (Q24@0:8@16), slot [0] missing", "size=8 (expected 16)"] {
@@ -94,6 +147,9 @@ enum ModelTests {
                                                        featureLine("08:00:03", pid: 41, name: "focus"),
                                                        featureLine("08:00:02", pid: 40, name: "volume")].joined(separator: "\n"))
         check(latestReportingPID(islandReports) == 41, "ISLAND selects latest reporting PID by date despite interleaving")
+        let polluted = parseFeatureStatuses(log: [featureLine(pid: 40, name: "timers"),
+                                                  featureLine("08:00:09", pid: 999, name: "legacy-client-stop-test", state: "off (wrong encoding)")].joined(separator: "\n"))
+        check(latestReportingPID(polluted) == 40, "test processes cannot replace the real island status")
         check(latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports)).map(\.name) == ["focus"],
               "ISLAND excludes features reported only by older PID")
         check(latestFeatureStatuses([]).isEmpty && latestReportingPID([]) == nil, "missing feature reports stay unknown")

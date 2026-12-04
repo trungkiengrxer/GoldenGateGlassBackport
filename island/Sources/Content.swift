@@ -63,6 +63,8 @@ enum SliderMetrics {
             return v < 0.001 ? "speaker.slash.fill" : v < 0.333 ? "speaker.wave.1.fill" : v < 0.667 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
         case .displayBrightness:
             return v < 0.333 ? "sun.min.fill" : "sun.max.fill"
+        case .keyboardBrightness:
+            return v < 0.333 ? "light.min" : "light.max"   // SystemBannerUI 0x2b1ad038c [V], .fill has no keyboard variant.
         }
     }
 
@@ -79,35 +81,6 @@ enum SliderMetrics {
     static func value(atX x: CGFloat, inflated: Bool) -> Double {
         let t = trackFrame(inflated: inflated)
         return Double(min(max((x - t.minX) / t.width, 0), 1))
-    }
-}
-
-/// Focus compact (SystemBannerUI): SystemBannerAssetView 18 + padding(.leading, 8); GreedyTextLayout(max 120) +
-/// padding(.trailing, 10); Font.system(.callout, weight: .semibold).leading(.tight). 27.3 scales compact content by
-/// ReferenceScaledLayout(obstruction height / 41) (CenterHUDBannerContainer 0x2b1aadfe4): 34 / 41 on the emulate path.
-/// User decision (2026-11-23): the PROLED look, i.e. the hardware case where the obstruction equals the reference: scale 1.
-enum FocusMetrics {
-    static let iconSize: CGFloat = 18, leading: CGFloat = 8, trailing: CGFloat = 10, maxTextWidth: CGFloat = 120
-    static var font: NSFont {
-        NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .semibold)
-    }
-    static func textWidth(_ s: String) -> CGFloat {
-        min(ceil((s as NSString).size(withAttributes: [.font: font]).width), maxTextWidth)
-    }
-    static var leadingWidth: CGFloat { leading + iconSize }
-    static func trailingWidth(isOn: Bool) -> CGFloat { textWidth(stateText(isOn: isOn)) + trailing }
-
-    /// The trailing text is the localized state, not the Focus name: isOn ? "FOCUS_MODE_ON" : "FOCUS_MODE_OFF"
-    /// (0x2b1ac05c4, accessibilityIdentifier "focus-mode-state"); values from the 27.3 SystemBannerUI.loctable (en, vi).
-    static func stateText(isOn: Bool, language: String = Locale.preferredLanguages.first ?? "en") -> String {
-        language.hasPrefix("vi") ? (isOn ? "Bật" : "Tắt") : (isOn ? "On" : "Off")
-    }
-
-    /// Off: icon and text Color(red 0.38824, green 0.38824, blue 0.4) = #636366 (@0x2e1f4cb00, init 0x2b1ac09cc);
-    /// on: both in the activity colour (RE-27-BEHAVIOR s18).
-    static let offGrey = (0.38824, 0.38824, 0.4)
-    static func color(_ activity: FocusActivity, isOn: Bool) -> Color {
-        isOn ? systemColor(activity.colorName) : Color(red: offGrey.0, green: offGrey.1, blue: offGrey.2)
     }
 }
 
@@ -141,7 +114,8 @@ struct SliderView: View {
                 .symbolEffect(.bounce, options: .default, value: model.bounceSeed)
                 .offset(y: model.kind == .displayBrightness ? -0.5 : 0)   // brightness symbol vertical offset (0x2b1acf7bc)
                 .scaleEffect(model.inflated ? SliderMetrics.iconInflatedScale : 1, anchor: .trailing)
-                .frame(width: icon.width, height: icon.height, alignment: .leading)   // starts right after padding 16
+                // Native brightness centers both sun variants; volume keeps its leading speaker anchor (0x2b1acf84c / 0x2b1ad131c).
+                .frame(width: icon.width, height: icon.height, alignment: model.kind == .displayBrightness ? .center : .leading)
                 .offset(x: icon.minX, y: icon.minY)
             TrackView(value: model.value, tickProgress: SliderMetrics.tickProgress(inflated: model.inflated))
                 .animation(SliderMetrics.fillSpring, value: model.value)
@@ -203,30 +177,6 @@ func symbolImage(_ name: String, pointSize: CGFloat) -> Image {
         return Image(systemName: "questionmark")
     }
     return Image(nsImage: sized).renderingMode(.template)
-}
-
-struct FocusLeading: View {
-    var activity: FocusActivity
-    var isOn = true
-    var body: some View {
-        symbolImage(activity.symbol, pointSize: FocusMetrics.iconSize)   // Image(_internalSystemName: activity.imageName)
-            .foregroundStyle(FocusMetrics.color(activity, isOn: isOn))
-            .frame(width: FocusMetrics.iconSize, height: FocusMetrics.iconSize)
-            .padding(.leading, FocusMetrics.leading)
-    }
-}
-
-struct FocusTrailing: View {
-    var activity: FocusActivity
-    var isOn = true
-    var body: some View {
-        Text(FocusMetrics.stateText(isOn: isOn))
-            .font(.system(.callout, weight: .semibold).leading(.tight))
-            .foregroundStyle(FocusMetrics.color(activity, isOn: isOn))
-            .lineLimit(1)
-            .frame(maxWidth: FocusMetrics.maxTextWidth, alignment: .leading)
-            .padding(.trailing, FocusMetrics.trailing)
-    }
 }
 
 /// NSHostingView sized to `size`, transparent, not hit-testable (the island view handles the mouse).

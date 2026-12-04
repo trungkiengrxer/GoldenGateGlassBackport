@@ -224,13 +224,13 @@ __attribute__((constructor)) static void gg_island_install(void) {
         emit(sDisp, @[@(b), @(v), @(m), @(e)]); o_displayBrightness(me, sDisp, b, v, m, e); });
     SEL sKbd = @selector(showKeyboardBrightness:max:isEnabled:);
     o_keyboardBrightness = (void *)swap(c, sKbd, ^(id me, double b, double m, signed char e) {
-        emit(sKbd, @[@(b), @(m), @(e)]); o_keyboardBrightness(me, sKbd, b, m, e); });
+        if (emit(sKbd, @[@(b), @(m), @(e)])) o_keyboardBrightness(me, sKbd, b, m, e); });
     SEL sVol = @selector(showVolume:max:isEnabled:);
     o_volume = (void *)swap(c, sVol, ^(id me, double v, double m, signed char e) {
         emit(sVol, @[@(v), @(m), @(e)]); o_volume(me, sVol, v, m, e); });
     SEL sMute = @selector(showMute:max:isEnabled:);
     o_mute = (void *)swap(c, sMute, ^(id me, double v, double m, signed char e) {
-        emit(sMute, @[@(v), @(m), @(e)]); o_mute(me, sMute, v, m, e); });
+        if (emit(sMute, @[@(v), @(m), @(e)])) o_mute(me, sMute, v, m, e); });
     SEL sSr = @selector(showSmartRoutingConnected:);
     o_srConnected = (void *)swap(c, sSr, ^(id me, id x) { emit(sSr, @[orNull(x)]); o_srConnected(me, sSr, x); });
     SEL sSrInfo = @selector(showSmartRoutingConnectedWithUserInfo:);

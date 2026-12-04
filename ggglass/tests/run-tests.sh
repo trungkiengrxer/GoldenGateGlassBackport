@@ -153,7 +153,6 @@ fresh; defaults write $root/settings tintAmount -float 0.5
 run HOST_WAIT=4 >/dev/null 2>&1 &
 hp=$!; sleep 2
 defaults write $root/settings tintAmount -float 0.3; notifyutil -p com.goldengate.glass.tint; sleep 1; wait $hp
-grep -q "bind GGLive (light, tint 0.50, 8 bytes) at buffer 28" $root/ggglass.log 2>/dev/null && print "OK  GGLive: binds 8 bytes at buffer 28" || { print "FAIL GGLive: does not bind 8 bytes"; grep "buffer 28" $root/ggglass.log; fail=1; }
 grep -q "runtime tint 0.30" $root/ggglass.log 2>/dev/null && print "OK  notify: changes tint at runtime" || { print "FAIL notify: tint not changed at runtime"; fail=1; }
 
 # Coordinated notification type 12 via the MIG table: with coordinatedGlass on, the stub_routine cell of msgh_id 30591

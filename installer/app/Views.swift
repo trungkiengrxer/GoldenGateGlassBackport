@@ -9,11 +9,11 @@ struct ContentView: View {
         Form {
             Section("Status") {
                 StatusRow(ok: store.problem == nil, title: "This Mac",
-                          detail: store.problem ?? "macOS 26.5 to 26.x, Intel, SIP and AMFI off")
+                          detail: store.problem ?? "Compatible with this Mac and macOS version")
                 StatusRow(ok: store.daemonRunning && store.agentRunning, title: "Background helpers",
                           detail: store.daemonRunning && store.agentRunning ? "Running" : "Not running. Reinstall or restart your Mac.")
-                StatusRow(ok: store.glassActive, title: "WindowServer",
-                          detail: store.glassActive ? "GGGlass loaded" : "GGGlass not loaded. Restart your Mac.")
+                StatusRow(ok: store.glassActive, title: "System Glass Effects",
+                          detail: store.glassActive ? "Active" : "Not active. Restart your Mac.")
                 StatusRow(ok: store.sessionOn, title: "This session",
                           detail: store.sessionOn ? "App effects on" : "App effects off. Log out and back in.")
                 HStack {
@@ -23,25 +23,32 @@ struct ContentView: View {
                         Button("Turn Everything Off") { store.turnOff() }.buttonStyle(.glass)
                     }
                     if store.glassChanged {
-                        Text("Takes effect after WindowServer restarts (restart your Mac).")
+                        Text("Takes effect after you restart your Mac.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
             Section {
-                if store.glassFeatures.isEmpty && store.appFeatures.isEmpty && store.islandFeatures.isEmpty {
-                    Text("No feature status logged yet.").foregroundStyle(.secondary)
-                }
-                ForEach([("GGGlass", store.glassFeatures), ("GGApp", store.appFeatures), ("GGIsland", store.islandFeatures)], id: \.0) { group in
-                    ForEach(group.1, id: \.name) { feature in
-                        StatusRow(ok: feature.active, title: "\(group.0): \(feature.name)",
-                                  detail: "Last reported \(feature.active ? "on" : "off") (\(feature.reportedAt.formatted())): \(feature.reason)")
+                ForEach(islandEffects, id: \.key) { effect in
+                    Toggle(isOn: Binding(get: { store.values[effect.key] ?? effect.defaultOn },
+                                         set: { store.set(effect.key, $0) })) {
+                        Text(effect.title)
+                        Text(effect.detail)
                     }
+                    .disabled(isIslandSubtoggleDisabled(key: effect.key, appOff: store.appOff, islandOn: store.islandEnabled))
                 }
             } header: {
-                Text("Features")
+                Text("Dynamic Island")
             } footer: {
-                Text("Reports describe the last feature check, not whether an app is still running.").foregroundStyle(.secondary)
+                Text("Includes camera and microphone controls, screen sharing and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately.").foregroundStyle(.secondary)
+            }
+            Section("Apply System Changes") {
+                    Text("Dock, Mission Control and the affected menu bar interfaces will briefly close and reopen.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("Restart System Interfaces") { store.restartSystemInterfaces() }.buttonStyle(.glass)
+                    if let failure = store.restartFailure {
+                        Text(failure).font(.callout).foregroundStyle(.orange)
+                    }
             }
             Section {
                 ForEach(effects, id: \.key) { effect in
@@ -50,12 +57,12 @@ struct ContentView: View {
                         Text(effect.title)
                         Text(effect.detail)
                     }
-                    .disabled(store.appOff)
+                    .disabled(isEffectToggleDisabled(key: effect.key, appOff: store.appOff, values: store.values))
                 }
             } header: {
                 Text("Effects")
             } footer: {
-                Text("Applies to apps opened from now on.").foregroundStyle(.secondary)
+                Text("Reopen apps to apply effect changes. System interface changes also need the restart action above.").foregroundStyle(.secondary)
             }
             Section("Excluded after crashes") {
                 if store.excluded.isEmpty {
@@ -70,6 +77,26 @@ struct ContentView: View {
                 }
             }
             Section {
+                if store.glassFeatures.isEmpty && store.appFeatures.isEmpty && store.islandFeatures.isEmpty {
+                    Text("No feature status logged yet.").foregroundStyle(.secondary)
+                }
+                ForEach([("System", store.glassFeatures), ("Apps", store.appFeatures), ("Dynamic Island", store.islandFeatures)], id: \.0) { group in
+                    if !group.1.isEmpty {
+                        Text(group.0).font(.headline)
+                    }
+                    ForEach(group.1, id: \.name) { feature in
+                        StatusRow(ok: feature.active,
+                                  title: featureDisplayName(feature.name),
+                                  detail: "\(featureStatusDescription(feature)) Last checked \(feature.reportedAt.formatted()).")
+                        .help("\(feature.reason)\nProcess ID: \(feature.pid)")
+                    }
+                }
+            } header: {
+                Text("Feature Status")
+            } footer: {
+                Text("Results are from the last check. Open Logs for technical details.").foregroundStyle(.secondary)
+            }
+            Section {
                 HStack {
                     Button("Open Logs") { store.openLogs() }.buttonStyle(.glass)
                     Spacer()
@@ -78,6 +105,8 @@ struct ContentView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.hard, for: .top)
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in store.refresh() }
     }
 }

@@ -3,6 +3,7 @@
 //          and compare the opaque area with the computed shape; prints OK/FAIL, exit status = failures.
 //   live   cycle the states every 3 s for 90 s; click the island to expand/collapse, click elsewhere to collapse.
 //   nowplaying  Now Playing with a fake track (compact, expanded, paused), captured like shots.
+//   split-collapse  capture expanded -> split at 30 fps, with actual capture times in split-collapse-times.txt.
 import AppKit
 
 let mode = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "live"
@@ -290,6 +291,46 @@ func burst() {
     step(0)
 }
 
+/// Binary 27.3 mitosis: the adjunct grows from its hidden half-size frame along the primary's shrinking edge.
+func splitCollapse() {
+    let primary = symbol("music.note", 30), adjunct = symbol("timer", 20)
+    panel.show(.split(primary: primary, adjunct: adjunct))
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+        panel.show(.expanded(card("Now Playing"), size: CGSize(width: 286.5, height: 147), type: nil))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            typealias Fn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+            guard let fn = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage")
+                .map({ unsafeBitCast($0, to: Fn.self) }) else { expect(false, "split-collapse capture API"); exit(1) }
+            let id = UInt32(panel.windowNumber), start = ProcessInfo.processInfo.systemUptime
+            panel.show(.split(primary: primary, adjunct: adjunct))
+            DispatchQueue(label: "split-collapse").async {
+                var frames: [(Double, CGImage)] = []
+                for i in 0..<25 {
+                    let wait = start + Double(i) / 30 - ProcessInfo.processInfo.systemUptime
+                    if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+                    let time = ProcessInfo.processInfo.systemUptime - start
+                    if let image = fn(.null, 8, id, 1)?.takeRetainedValue() { frames.append((time, image)) }
+                }
+                DispatchQueue.main.async {
+                    for (i, frame) in frames.enumerated() {
+                        let path = "\(outDir)/island-split-collapse-\(String(format: "%02d", i)).png"
+                        do {
+                            guard let png = NSBitmapImageRep(cgImage: frame.1).representation(using: .png, properties: [:])
+                            else { expect(false, "split-collapse PNG \(i)"); continue }
+                            try png.write(to: URL(fileURLWithPath: path))
+                        } catch { expect(false, "split-collapse write \(error)") }
+                    }
+                    let times = frames.enumerated().map { String(format: "%02d %.3f ms", $0.offset, $0.element.0 * 1000) }.joined(separator: "\n")
+                    do { try times.write(toFile: "\(outDir)/split-collapse-times.txt", atomically: true, encoding: .utf8) }
+                    catch { expect(false, "split-collapse timing log \(error)") }
+                    expect(frames.count == 25, "split-collapse captured \(frames.count)/25 frames")
+                    exit(Int32(failures))
+                }
+            }
+        }
+    }
+}
+
 /// Key line over a coloured backdrop window: captures the panel composited with the window below it and compares the
 /// ring (1 pt above the compact island) with the bare backdrop at the same height. Lighten of #262626 must leave any
 /// backdrop lighter than #262626 unchanged and lift a black one to 0.149.
@@ -567,6 +608,7 @@ DispatchQueue.main.async {
     case "shots": shots(0)
     case "osd": osd()
     case "burst": burst()
+    case "split-collapse": splitCollapse()
     case "keyline": keyline()
     case "keyline-pattern": keylinePattern()
     case "keyline-idle": keylinePattern(idle: true)

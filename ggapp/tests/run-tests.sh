@@ -5,6 +5,13 @@
 set -u
 here=${0:A:h}; bdir=${GG_BUILD:-${here:h}/build}; dylib=$bdir/GGApp.dylib   # GG_BUILD: separate build directory, as in build.sh
 t=$(mktemp -d /tmp/gg-loader.XXXXXX); fail=0
+clang -arch x86_64 -fobjc-arc -O2 -Wall -framework Foundation $here/missioncontrol.m -o $t/missioncontrol-tests || exit 1
+$t/missioncontrol-tests || exit 1
+clang -arch x86_64 -fobjc-arc -O2 -Wall -c $here/centerhud.m -o $t/centerhud.o || exit 1
+clang -arch x86_64 -O2 -dynamiclib $here/centerhud-got-target.c -o $t/CenterHUDGOTTarget.dylib || exit 1
+swiftc -target x86_64-apple-macos26.0 -O -o $t/centerhud-tests -framework Foundation -framework CoreGraphics \
+    ${here:h:h}/island/Sources/Metrics.swift ${here:h:h}/island/Sources/ObstructionGeometry.swift $t/centerhud.o || exit 1
+$t/centerhud-tests $t/CenterHUDGOTTarget.dylib || exit 1
 ok() { print "OK  $1"; }
 bad() { print "FAIL $1 (got: $2)"; fail=1; }
 mkapp() {   # mkapp <.app directory> <bundle id>
@@ -60,6 +67,35 @@ s=$(DYLD_INSERT_LIBRARIES=$dylib GG_FAKE_BUILD=25G72 $t/sb/SB.app/Contents/MacOS
 rm -rf ~/Library/Containers/vn.gg.sandbox 2>/dev/null
 # Stage 1 loader (GGAppLoader.dylib, next to GGApp.dylib in build/): only apps load GGApp.dylib; the variable is removed.
 loader=$bdir/GGAppLoader.dylib
+wm=$t/WindowManager.app/Contents/MacOS/WindowManager
+mkdir -p ${wm:h}
+clang -arch x86_64 -fobjc-arc -O2 -framework Foundation -framework CoreGraphics \
+    -F/System/Library/PrivateFrameworks -framework SkyLight -o $wm $here/centerhud-windowmanager.m || exit 1
+native_wm=$($wm)
+wm_result=$(env GG_PREFS=$prefs GG_HOME=$t/wm-on DYLD_INSERT_LIBRARIES=$loader $wm 2>/dev/null)
+[[ "$wm_result" == *"GGAPP:nodylib"* ]] && ok "WindowManager uses lightweight system loader" || bad "WindowManager loader" "$wm_result"
+grep -q 'feature island-obstruction=on (checks passed)' $t/wm-on/Library/Logs/GoldenGate/ggapp.log \
+    && ok "WindowManager import patched before first executable query" || bad "WindowManager early geometry import" "$wm_result"
+if [[ "$native_wm" == *"OBSTRUCTION:0:0.0"* && "$native_wm" == *"SYNTHETIC:yes"* ]]; then
+    [[ "$wm_result" == *"OBSTRUCTION:0:41.0"* ]] && ok "WindowManager fixture receives physical envelope" || bad "WindowManager physical envelope" "$wm_result"
+else
+    [[ "$wm_result" == "$native_wm" ]] && ok "WindowManager preserves native or unsupported display geometry" || bad "WindowManager geometry preservation" "$wm_result"
+fi
+defaults write $prefs GGApp.island -bool NO
+wm_result=$(env GG_PREFS=$prefs GG_HOME=$t/wm-off DYLD_INSERT_LIBRARIES=$loader $wm 2>/dev/null)
+[[ "$wm_result" == "$native_wm" ]] && ok "disabled Island preserves native obstruction" || bad "disabled Island geometry" "$wm_result"
+defaults delete $prefs GGApp.island
+legacy_dock=$t/Dock.app/Contents/MacOS/Dock
+mkdir -p ${legacy_dock:h}
+cp $wm $legacy_dock
+legacy_result=$(env GG_PREFS=$prefs GG_HOME=$t/dock-geometry DYLD_INSERT_LIBRARIES=$loader $legacy_dock 2>/dev/null)
+if [[ "$native_wm" == *"OBSTRUCTION:0:0.0"* && "$native_wm" == *"SYNTHETIC:yes"* ]]; then
+    [[ "$legacy_result" == *"OBSTRUCTION:0:41.0"* ]] && ok "legacy Dock fixture receives physical envelope" || bad "legacy Dock geometry" "$legacy_result"
+else
+    [[ "$legacy_result" == "$native_wm" ]] && ok "legacy Dock preserves native geometry" || bad "legacy Dock geometry preservation" "$legacy_result"
+fi
+grep -q 'feature island-obstruction=on (checks passed)' $t/dock-geometry/Library/Logs/GoldenGate/ggapp.log \
+    && ok "legacy Dock uses same scoped geometry adapter" || bad "legacy Dock geometry import" "$legacy_result"
 st1() { env GG_PREFS=$prefs GG_HOME=$t/home-st1 GG_FAKE_BUILD=25G72 DYLD_INSERT_LIBRARIES=$loader $1 2>/dev/null | tr '\n' ' '; }
 s=$(st1 $H); [[ "$s" == *"GGAPP:active"*"ENV:removed"* ]] && ok "stage 1 loader: app -> loads GGApp, removes the variable" || bad "stage 1 app" "$s"
 s=$(st1 $t/host); [[ "$s" == *"GGAPP:nodylib"*"ENV:removed"* ]] && ok "stage 1 loader: not an app -> does not load GGApp" || bad "stage 1 non-app" "$s"
@@ -130,7 +166,7 @@ s=$(isl $t/sys/ControlCenter.app/Contents/MacOS/host); [[ "$s" != *"ISLAND"* ]] 
 defaults delete $prefs GGApp.systemUI
 # The host app injects DYLD_INSERT_LIBRARIES (GGAppLoader in the same directory) into the extension launch configuration (AppexEnv.m).
 s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ax GG_FAKE_BUILD=25G72 HOST_APPEXENV=1 DYLD_INSERT_LIBRARIES=$dylib $H 2>/dev/null | sed -n 's/^APPEXENV://p')
-L=${dylib:h}/GGAppLoader.dylib
+L=${dylib:h:A}/GGAppLoader.dylib
 [ "$s" = "$L|/x.dylib:$L|v|no duplicate" ] && ok "host app injects the loader into the extension environment (keeps other libraries, no duplicate)" || bad "appex env injection" "$s"
 # Spring 27 (Sources/Spring.swift).
 cp $here/spring.swift $t/main.swift
@@ -149,6 +185,7 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdi
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }
 zsh $here/compatibility.sh || fail=1
+zsh $here/voice-memos.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
     DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }

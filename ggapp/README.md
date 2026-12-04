@@ -34,10 +34,11 @@ A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that b
 | `Sources/WindowCorners.m` | 27 window corner radius (replaces `-[NSThemeFrame _getCachedWindowCornerRadius]`) |
 | `Sources/AppexEnv.m` | injects the loader into extensions launched by a host app (System Settings panes) |
 | `Sources/VoiceMemosWaveform.m`, `Sources/VoiceMemosActivity.swift` | Voice Memos Live Activity: creates `RCActivityWaveformProcessor` on 26.6 and publishes the waveform, timer and stop button to `GGIsland` through the Island Activity API (`island/ClientKit/`) |
+| `Sources/VoiceMemosViews.swift` | GGApp-owned 27.3 platter metrics and reference rendering; the injected client keeps its AppKit/CALayer implementation for Mac Catalyst |
 | `Legibility/Legibility.m` | `GGLegibility.dylib`: the 27 glass transparency path (receives the type 12 coordinated notification, tracks `NSGlassTintAmount`, injects the code into `glassBackground` filters and recommits, `GGGlassSetSystemLegibility` API). Foundation/QuartzCore/SkyLight only; the stage 1 loader loads it directly (without GGApp) into Dock, Control Center, Notification Center, SystemUIServer and Spotlight |
 | `Legibility/Recipe27.c`, `Legibility/Recipe.m` | (in `GGLegibility.dylib`) in-app glass 27 recipes at the CA level plus recipe codes; recipe picked from the view (`_variant` 16-18 sidebar, 20 popover in `NSPopoverFrame`), the 26.6 face and `_hasActiveAppearance`; written in `setFilters:`, rewritten when bounds, window or slider change |
 | `SPI/appendix.swiftinterface` | hand-declared SwiftUICore 26.6 SPI, appended to the SDK interface at build time |
-| `build.sh` | builds the three dylibs; SwiftUI and GGLegibility's SkyLight imports are weak linked, all 453 SwiftUI-related imports are captured, and consumers check their own symbols/layouts/protocols before use |
+| `build.sh` | builds the three dylibs; SwiftUI and GGLegibility's SkyLight imports are weak linked, all 494 SwiftUI-related imports are captured, and consumers check their own symbols/layouts/protocols before use. The offline suite requires the exact reviewed `tests/swiftui-imports.txt` inventory and checks every symbol against each retained build |
 | `ggapp` | control tool |
 | `tests/` | `abi.sh` (all imports on host and retained builds, type sizes), `offline.sh` (retained-image contracts; safe SKIP without apple-bin), `run-tests.sh` (loader, hooks, failures, logs, late shader handshake, spring, glow, recipes), `cli.sh` (control tool), `app.sh <mode>` (explicit GUI capture tests) |
 
@@ -111,6 +112,10 @@ Set a key with `ggapp set <key> on|off` (for the keys the tool lists) or `defaul
 Log: `~/Library/Logs/GoldenGate/ggapp.log`; sandboxed apps write to `~/Library/Containers/<bundle>/Data/Library/Logs/GoldenGate/`. Crash guard: after 3 consecutive crashes with no run surviving 60 s, `guard/<bundleID>.excluded` is created next to the log (`ggapp on` clears it).
 
 Standalone GGLegibility uses the same `ggapp.log`. Feature status lines are `<date> [<pid>] feature <name>=on|off (<reason>)`; success says `checks passed`. Host-specific features report only in their host. Disabled evaluated features report why they are off. Recipes wait for GGGlass shader ABI 2 and can activate after lazy shader validation completes. Other builds have static verification only; rendered behavior still requires live verification on those systems.
+
+Voice Memos owns its recording UI and stop action in GGApp. Its client opts into generic `replacesMicrophoneActivity` handling so other apps' microphone indicators remain visible. The package configures `group.com.apple.VoiceMemos.shared` in the existing all-user island `activityAppGroups` preference; the island contains no built-in app alias. Without this client, recording receives only the normal microphone AV indicator and privacy dot. `tests/voice-memos.sh` preserves the moved geometry, pixel, ABI, malformed-resource and isolated-fault assertions. The historical WorkflowKit implementation exists only as a test fixture and is never shipped.
+
+Screenshot also publishes a recording activity while `GGApp.island` is enabled. `ScreenshotState.swift` reads the process's native recording session and active toolbar countdown, and `ScreenshotActivity.swift` sends its AppKit surfaces through the existing authenticated Island Activity API. Its stop control calls the current native session; countdown cancellation resolves the native Touch Bar cancel item or the active toolbar's unique accessibility Cancel button. Unsupported native schemas produce no client activity. State, action validation and non-modal rendering regressions are maintained in `tests/screen-recording-tests.swift` and `tests/screen-recording-render-tests.swift`.
 
 ## Known limitations
 

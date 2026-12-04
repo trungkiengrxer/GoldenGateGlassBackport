@@ -29,6 +29,8 @@ float gg_legibility_current(void);
 /// Installs the -[CALayer setFilters:] hook (injects the code into every glassBackground filter) and the notification
 /// receiver. Safe to call again.
 void gg_legibility_install(void);
+/// Shared feature diagnostics for lightweight system adapters.
+void gg_legibility_feature(const char *name, BOOL on, const char *reason);
 /// Rewrites the code on every glassBackground filter in the process CAContexts (committed in one CATransaction):
 /// the 27 "recompute recipe then commit" step.
 void gg_legibility_recommit(void);

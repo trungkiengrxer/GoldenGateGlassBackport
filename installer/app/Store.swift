@@ -2,6 +2,7 @@
 // The pure parts (effect list, log parsing, machine check codes) live in Model.swift, which is tested.
 import AppKit
 import Observation
+import notify
 
 @Observable @MainActor
 final class Store {
@@ -26,8 +27,11 @@ final class Store {
     var values: [String: Bool] = [:]
     var excluded: [String] = []
     var glassChanged = false   // GGGlass kill-switch changed during this app run: WindowServer restart needed
+    var pendingSystemRestarts: Set<String> = []
+    var restartFailure: String?
 
     var everythingOff: Bool { glassOff && appOff }
+    var islandEnabled: Bool { values["island"] ?? true }
 
     func refresh() {
         let check = Bundle.main.path(forResource: "check", ofType: "sh") ?? ""
@@ -46,20 +50,33 @@ final class Store {
         sessionOn = run("/bin/launchctl", ["getenv", "DYLD_INSERT_LIBRARIES"]).out.contains(Self.loader)
         glassOff = FileManager.default.fileExists(atPath: Self.disableFile)
         appOff = pref("GGApp.disable") ?? false
-        values = Dictionary(uniqueKeysWithValues: effects.map { ($0.key, pref("GGApp." + $0.key) ?? $0.defaultOn) })
+        values = Dictionary(uniqueKeysWithValues: allEffects.map { ($0.key, pref($0.prefKey) ?? $0.defaultOn) })
         excluded = excludedBundleIDs(guardDirs: dirs.map { $0 + "/guard" }) {
             (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
         }
     }
 
     func set(_ key: String, _ on: Bool) {
-        setPref("GGApp." + key, on)
+        let prefKey = allEffects.first(where: { $0.key == key })?.prefKey ?? ("GGApp." + key)
+        setPref(prefKey, on)
         values[key] = on
+        pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: key))
+        if notifiesIslandSettings(key: key) { notify_post(islandSettingsNotificationName) }
+    }
+
+    func restartSystemInterfaces() {
+        let requested = pendingSystemRestarts.isEmpty ? Set(systemInterfaceRestarts(key: "disable")) : pendingSystemRestarts
+        pendingSystemRestarts = applySystemInterfaceRestarts(requested) { service in
+            run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
+        }
+        restartFailure = pendingSystemRestarts.isEmpty ? nil : "Some system interfaces could not restart. Try again, or log out and back in."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
     }
 
     func turnOff() {
         FileManager.default.createFile(atPath: Self.disableFile, contents: nil)
         setPref("GGApp.disable", true)
+        pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: "disable"))
         glassChanged = true
         refresh()
     }
@@ -68,6 +85,7 @@ final class Store {
     func turnOn() {
         for f in [Self.disableFile, Self.bootsFile, Self.logsDir + "/guard"] { try? FileManager.default.removeItem(atPath: f) }
         setPref("GGApp.disable", nil)
+        pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: "disable"))
         glassChanged = true
         refresh()
     }

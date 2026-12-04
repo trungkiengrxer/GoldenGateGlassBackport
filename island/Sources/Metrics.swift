@@ -120,6 +120,7 @@ enum KeyLine {
     static let lightenGray: CGFloat = 0.149   // kit DROP_SHADOW #262626, blend LIGHTEN, alpha 1
     static let appearSpring = (damping: 1.0, response: 0.75)        // centerHUD.keyLine.appearForSwoopSpring
     static let disappearSpring = (damping: 1.0, response: 1.2)      // centerHUD.keyLine.disappearToInertSpring
+    static let mitosisRestorationProgress = 0.7
 }
 
 /// Key line visibility (the group's opacity): 1 with content, 0 in inert.
@@ -145,6 +146,11 @@ enum IdleHide {
     }
 }
 func showsIdlePill(_ d: UserDefaults = .standard) -> Bool { d.bool(forKey: "GGIsland.showWhenIdle") }
+let islandSettingsNotification = "com.goldengate.island.settings"
+
+func shouldShowIdlePill(showWhenIdle: Bool, privacyDiameter: CGFloat, hasHiddenActivity: Bool) -> Bool {
+    showWhenIdle || privacyDiameter > 0 || hasHiddenActivity
+}
 
 /// Springs (FluidSpringParameters dampingRatio / response).
 enum Springs {
@@ -155,14 +161,6 @@ enum Springs {
     /// centerHUD.settling.collisionProgress: throughInert starts its fromInert leg once the toInert leg passes this
     /// (Begin.afterProgress, written at 0x100186b60).
     static let collisionProgress = 0.9668
-    /// Contents going dark as two containers merge (throughInert's toInert leg, recombination): off within about 50 ms of
-    /// contact (FOOTAGE-MAC-PROLED 5c.1) / 0.08 s (5c.2) [I footage; the 27.3 opacity spring of this step is not read].
-    static let mergeContentFade = (damping: 1.0, response: 0.08)
-}
-
-/// Share of a collapse toward the inert pill already done, measured on the width (CenterHUDTransitionProgress [I axis]).
-func collapseProgress(start: CGFloat, current: CGFloat, inert: CGFloat) -> Double {
-    start == inert ? 1 : Double((start - current) / (start - inert))
 }
 
 /// centerHUD.shadow.<type> (opacity, radius, offsetY; offsetX is 0). nil = compact/minimal, which have no own entry [I].
@@ -289,6 +287,18 @@ struct IslandGeometry {
         privacyIndicatorDiameter > 0 ? CGPoint(x: sensor.maxX + centerFromSensor, y: sensor.midY) : nil
     }
 
+    /// Local client obstruction, top-left coordinates anchored at the physical sensor's top centre.
+    /// HostedSceneInitialMetricsBundle has a separate obstructionFrameIncludingPrivacyIndicator [V].
+    /// Its union with the host's existing dot bounds is the local-client adaptation [I]; do not move the dot.
+    var clientObstruction: CGRect {
+        var rect = sensor
+        if let center = privacyIndicatorCenter {
+            let d = privacyIndicatorDiameter
+            rect = rect.union(CGRect(x: center.x - d / 2, y: center.y - d / 2, width: d, height: d))
+        }
+        return CGRect(x: rect.minX - sensor.midX, y: sensor.maxY - rect.maxY, width: rect.width, height: rect.height)
+    }
+
     private var centerFromSensor: CGFloat { PrivacyIndicatorMetrics.centerHUDRectExpansion + PrivacyIndicatorMetrics.centerOffset }
 
     /// sub_100201a9c: distance from the sensor edge to the indicator's outer edge (Side.outerEdgeX - maxX). Outer edge =
@@ -330,15 +340,18 @@ struct IslandGeometry {
     /// sub_1001f87e4. Returns the shape and the x of each content view.
     /// Trailing privacy indicator (0x1001f8a1c-0x1001f8a74): the trailing side adds privacyIndicatorPadding (+0x848) +
     /// the outer edge distance, kept >= 0, with or without a trailing view, before balancing [V].
-    func compact(leading: CGFloat, trailing: CGFloat?) -> (shape: IslandShape, leadingX: CGFloat, trailingX: CGFloat?) {
+    func compact(leading: CGFloat, trailing: CGFloat?, isRTL: Bool = false) -> (shape: IslandShape, leadingX: CGFloat, trailingX: CGFloat?) {
         let sideMax = floorPx((K.compactWidthPercentage * screen.width - sensor.width) / 2)
         let wl = min(sideMax, leading), pl = pad(wl)
         let wr = trailing.map { min(sideMax, $0) }, pr = wr.map(pad)
-        let (l, r) = symmetric(wl + pl, (wr.map { $0 + pr! } ?? 0) + indicatorPast)
+        let leadingExtent = wl + pl, trailingExtent = wr.map { $0 + pr! } ?? 0
+        // Semantic wings mirror, but WindowServer's privacy indicator stays on its physical side.
+        let (l, r) = symmetric(isRTL ? trailingExtent : leadingExtent,
+                              (isRTL ? leadingExtent : trailingExtent) + indicatorPast)
         let s = pill(l, r)
-        // Content at the outer edge + concentric padding (sub_1001f87e4, 0x1001f8e4c-0x1001f8e70); balancing slack lies
-        // on the sensor side (RE-27-BEHAVIOR s18).
-        return (s, s.frame.minX + pl, wr.map { s.frame.maxX - pr! - $0 })
+        // Outer-edge concentric padding (0x1001f8e4c-0x1001f8e70); balancing slack lies on the sensor side.
+        return (s, isRTL ? s.frame.maxX - pl - wl : s.frame.minX + pl,
+                wr.map { isRTL ? s.frame.minX + pr! : s.frame.maxX - pr! - $0 })
     }
 
     /// sub_1001fa96c: one content view, width capped at 45, extended on `edge` (CenterHUDHorizontalEdge, input byte
@@ -362,7 +375,7 @@ struct IslandGeometry {
     func adjunct(after primary: IslandShape, content: CGSize) -> IslandShape {
         let h = sensor.height, aspect = content.height > 0 ? content.width / content.height : 1
         let w = roundPx(max(h, aspect * h - 2 * K.adjunctAspectWidthInset))
-        return IslandShape(frame: CGRect(x: primary.frame.maxX + K.interContainerPadding, y: sensor.minY, width: w, height: h),
+        return IslandShape(frame: CGRect(x: primary.frame.maxX + K.interContainerPadding, y: primary.frame.maxY - h, width: w, height: h),
                            cornerRadius: min(min(w, h) / 2, maximumCornerRadius))
     }
 
@@ -635,6 +648,16 @@ struct CenterHUDDisplayMetrics: Equatable {
     let defaultMaximumCornerRadius: CGFloat
     let scale: CGFloat
     let millimeters: CGSize
+
+    /// Proposed legacy-query envelope: display-local top-origin points, including the gap above the physical sensor.
+    /// Server part construction: 27.3 SkyLight 0x18286fa5c..fab4. Legacy propagation/Retina units need hardware validation.
+    var legacyObstructionRect: CGRect? {
+        let f = displayFrame, sensor = physicalSensorFrame
+        guard style != .none, f.width.isFinite, f.height.isFinite, f.minX.isFinite, f.minY.isFinite,
+              sensor.minX.isFinite, sensor.minY.isFinite, sensor.width.isFinite, sensor.height.isFinite,
+              !f.isEmpty, !sensor.isEmpty, f.contains(sensor) else { return nil }
+        return CGRect(x: sensor.minX - f.minX, y: 0, width: sensor.width, height: f.maxY - sensor.minY)
+    }
 
     var geometry: IslandGeometry {
         IslandGeometry(screen: displayFrame, scale: scale,

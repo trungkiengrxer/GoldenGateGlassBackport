@@ -1,5 +1,5 @@
 // Window-free tests for the system activity views (island/Sources/SystemActivities.swift): screen recording
-// (27.3 screencaptureui), Voice Memos (27.3 VoiceMemos.app platter views) and the camera / microphone AV module
+// (27.3 screencaptureui) and the camera / microphone AV module
 // (27.3 ControlCenter AudioVideoLAMinimalView). Expected values come from docs/RE-27-BEHAVIOR.md section 22.
 // Own executable (own @main) so it needs no hook in tests.swift.
 import AppKit
@@ -10,14 +10,33 @@ private var failures = 0
 private func ok(_ c: Bool, _ name: String) { print(c ? "OK   activities.\(name)" : "FAIL activities.\(name)"); if !c { failures += 1 } }
 private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) <= eps }
 
+private final class AttributedApp: NSObject {
+    @objc var bundleIdentifier: NSString? = "test.call"
+    @objc var bundlePath: NSString? = "/Applications/Test Call.app"
+    @objc var localizedDisplayName: NSString? = "Localized Call"
+    @objc var localizedExecutableDisplayName: NSString? = "Executable Call"
+}
+private final class ActivityAttribution: NSObject {
+    @objc let attributedEntity: AttributedApp
+    init(_ entity: AttributedApp) { attributedEntity = entity }
+}
+private final class SensorAttribution: NSObject {
+    @objc let activityAttribution: ActivityAttribution
+    init(_ entity: AttributedApp) { activityAttribution = ActivityAttribution(entity) }
+}
+private final class AttributionSnapshot: NSObject {
+    @objc var cameraAttributions: NSObject = NSArray()
+}
+
 @main enum ActivitiesTests {
     static func main() {
         screenRecording()
-        voiceMemos()
         avModule()
+        avAttribution()
+        attributionSnapshot()
         privacyIndicator()
         metaball()
-        MainActor.assumeIsolated { renders(); privacyDotLayer(); keepsContent() }
+        MainActor.assumeIsolated { renders(); privacyDotLayer(); keepsContent(); splitTransitions() }
         exit(failures == 0 ? 0 : 1)
     }
 
@@ -47,53 +66,6 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(expandedType(height: 60, preference: .liveActivity) == .shortPill, "recording.expandedType")
     }
 
-    /// RCRecorderStyleProvider, isIOSMac branch: 16 compact / 10 minimal slices, slice 1.2 wide, padding 1.0,
-    /// width n * (w + p) (_platterWaveformWidthCompact: 0x10000eb14); minimal 35 x 15; compact height x 0.53.
-    static func voiceMemos() {
-        typealias M = VoiceMemosMetrics
-        ok(M.compactSlices == 16 && M.minimalSlices == 10, "voice.sliceCounts")
-        ok(near(Double(M.waveformWidth(slices: 16)), 35.2) && near(Double(M.waveformWidth(slices: 10)), 22), "voice.waveformWidth")
-        ok(M.minimalSize == CGSize(width: 35, height: 15), "voice.minimalSize")
-        ok(near(Double(M.compactWaveformHeight(sensorHeight: 34)), 18.02), "voice.compactHeight")
-        // Slice height follows the level, never below the slice width (a dot when silent) [I].
-        ok(M.sliceHeight(level: 0, maxHeight: 18) == M.sliceWidth && M.sliceHeight(level: 1, maxHeight: 18) == 18
-           && M.sliceHeight(level: 2, maxHeight: 18) == 18, "voice.sliceHeight")
-        ok(M.timeText(5) == "0:05" && M.timeText(65) == "1:05" && M.timeText(3725) == "1:02:05", "voice.timeText")
-        voiceMemosExpanded()
-    }
-
-    /// VoiceMemos.ExpandedView (body 0x10013bf08): HStack { RCPlatterLeadingWaveformView, RCPlatterTimeView }
-    /// .padding(.horizontal, platterCustomLeadingViewLeadingPadding) .frame(width: 0x10013c9a8, height: bannerSize.h).
-    /// Mac: bannerSize 292 x 86, stop button 44 (0x10000e9cc), padding round((86 - 44) / 2) = 21 (0x10000ebbc).
-    static func voiceMemosExpanded() {
-        typealias M = VoiceMemosMetrics
-        ok(M.expandedSize == CGSize(width: 292, height: 86) && M.expandedPadding == 21 && M.stopButtonSize == 44, "voice.expandedSizes")
-        // Expanded style: slice width and padding x 2.3 (_sliceScale 0x100052dac), 16 active slices (makeUIView
-        // 0x100102cb4). The representable's sizeThatFits (sub_100103240) takes the proposed width and 0.53 x the proposed
-        // height, so the waveform and the flexible time view split the 250 pt content: (250 - 8) / 2 = 121, 45.58 high.
-        ok(M.expandedWaveformWidth == 121 && near(Double(M.expandedWaveformHeight), 86 * 0.53), "voice.expandedWaveformFrame")
-        // _activeSliceFrame (0x100051e44) = n * (w + p) = 80.96 from the leading edge (the playhead); numberOfInactiveSlices
-        // (0x100052678) = floor((bounds.w - active.maxX) / (w + p)) = 7 grey dots after it.
-        ok(near(Double(M.expandedActiveWidth), 80.96) && M.expandedInactiveSlices == 7, "voice.expandedPlayhead")
-        // Slice height = min + level * (max - min), min = slice width (0x100052038, 0x1000529f0), max = view height.
-        ok(near(Double(M.sliceHeight(level: 0, maxHeight: 86, scale: 2.3)), 2.76)
-           && near(Double(M.sliceHeight(level: 0.5, maxHeight: 86, scale: 2.3)), 2.76 + 0.5 * (86 - 2.76)), "voice.expandedSliceHeight")
-        // RCPlatterTimeView: stop button pinned to the trailing edge, centred vertically, 44 x 44 (0x1000916d8).
-        ok(M.stopButtonFrame(in: M.expandedSize) == CGRect(x: 227, y: 21, width: 44, height: 44), "voice.stopButtonFrame")
-        // PlatterStopButton.ca "zoom" state (same file on 26.6): Oval 239 x 0.246, line 16.6; stop 25.35 x 1.149,
-        // radius 6.6; container scale 1/3. The 23 x 23 root layer is scaled to fit the 44 x 44 package view
-        // (BSUICAPackageView layoutSubviews 0x1d7a03a24: min(bounds / package size); RCPlatterStopButton 0x100030d50).
-        let k = 44.0 / 23
-        ok(near(Double(M.stopRingDiameter), 19.598 * k) && near(Double(M.stopRingLine), 1.3612 * k)
-           && near(Double(M.stopSquareSize), 9.708 * k) && near(Double(M.stopSquareRadius), 2.5278 * k), "voice.stopGlyph")
-        ok(expandedType(height: M.expandedSize.height, preference: .liveActivity) == .pill, "voice.expandedType")
-        // _maxHeightForSliceAtIndex (0x10005207c), active slices only: inside the leading / trailing rounded frames
-        // (width max(5, active width x 0.3 / 2), 0x1000521f0) the max height is x sqrt(1 - (1 - d / r)^2).
-        ok(M.edgeTaper(index: 0, slices: 16, scale: 2.3) == 0 && near(Double(M.edgeTaper(index: 1, slices: 16, scale: 2.3)), 0.81223)
-           && M.edgeTaper(index: 8, slices: 16, scale: 2.3) == 1 && near(Double(M.edgeTaper(index: 15, slices: 16, scale: 2.3)), 0.58559),
-           "voice.edgeTaper")
-    }
-
     /// AudioVideoLAActivityIcon: camera video.fill green, mic mic.fill orange (0x10035c864, 0x10035c9d8, inits
     /// 0x1003b0ab0 / 0x1003b0b54 / 0x1003b0ae8 / 0x1003b0b88); the shown icon has opacity 1, the others 0 (0x1003a872c).
     static func avModule() {
@@ -110,6 +82,57 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         split(g)
     }
 
+    static func avAttribution() {
+        let booth = MediaAttribution(bundleID: "com.apple.PhotoBooth", displayName: "Photo Booth", bundlePath: "/System/Applications/Photo Booth.app")
+        let call = MediaAttribution(bundleID: "test.call", displayName: "Test Call", bundlePath: nil)
+        let apps = avApplications(camera: [booth, booth], microphone: [call, booth])
+        ok(apps.count == 2 && apps[0].attribution == booth && apps[0].camera && apps[0].microphone,
+           "av.attributionDeduplicatesSensors")
+        ok(apps[1].attribution == call && !apps[1].camera && apps[1].microphone, "av.attributionKeepsOtherApp")
+        ok(avApplications(camera: [], microphone: [call]).map(\.attribution.bundleID) == ["test.call"], "av.attributionRemovesStoppedApp")
+        ok(avApplications(camera: [], microphone: []).isEmpty, "av.attributionClears")
+        ok(visibleMicrophoneModes(supported: [0, 1, 2], hidden: [1, 2]) == [0], "av.micStandardVisible")
+        ok(visibleMicrophoneModes(supported: [], hidden: []).isEmpty, "av.micUnsupportedDotOnly")
+        ok(visibleMicrophoneModes(supported: [0, 1], hidden: [0, 1, 2]).isEmpty, "av.micHiddenDotOnly")
+        ok(visibleMicrophoneModes(supported: [0], hidden: [0]) == [1, 2], "av.micVisibleUnsupportedModes")
+        ok(visibleMicrophoneModes(supported: [0, 1, 2], hidden: [], voiceProcessingBypassed: true).isEmpty,
+           "av.micBypassedDotOnly")
+        ok(visibleMicrophoneModes(supported: [0, 1, 2], hidden: [], modulesAllowed: false).isEmpty,
+           "av.micExcludedAppDotOnly")
+        ok(visibleMicrophoneModes(supported: [99], hidden: []).isEmpty, "av.micUnknownModeIgnored")
+        ok(privacyKinds(camera: [], mic: [call.bundleID], screen: [], systemAudio: []) == [.microphone],
+           "av.dotIndependentOfMicModes")
+        ok(mediaExpansionAfterUpdate(.av(.camera), activities: [.av(.mic)]) == .av(.mic), "av.expansionSurvivesCameraStop")
+        ok(mediaExpansionAfterUpdate(.av(.mic), activities: []) == nil, "av.expansionClosesWhenStopped")
+        ok(mediaExpansionAfterUpdate(.screenRecording, activities: [.av(.camera)]) == nil, "av.recordingDoesNotSwitchToAV")
+        ok(mediaActivities(camera: [], mic: [], screen: ["test.capture"], sharing: true) == [.av(.sharingContent)],
+           "av.sharingHasExpandableModuleWithoutSensors")
+        ok(mediaActivities(camera: [], mic: [], screen: ["test.capture"]).isEmpty,
+           "av.rawPrivacyAttributionDoesNotInventSharingStream")
+        ok(effectiveMediaActivities([.screenRecording, .av(.sharingContent)], clientBundles: ["com.apple.screencaptureui"])
+           == [.av(.sharingContent)], "av.nativeRecordingClientReplacesFallbackOnly")
+    }
+
+    static func attributionSnapshot() {
+        let app = AttributedApp(), snapshot = AttributionSnapshot()
+        snapshot.cameraAttributions = NSArray(object: SensorAttribution(app))
+        func read() -> [MediaAttribution] { MediaStatusMonitor.attributions(snapshot, "cameraAttributions") }
+        ok(read().first?.displayName == "Localized Call", "av.localizedApplicationName")
+        app.localizedDisplayName = ""
+        ok(read().first?.displayName == "Executable Call", "av.executableNameFallback")
+        app.localizedExecutableDisplayName = nil
+        ok(read().first?.displayName == "Test Call", "av.bundleNameFallback")
+        app.bundlePath = nil
+        ok(read().first?.displayName == "test.call", "av.bundleIDFallback")
+        app.bundleIdentifier = nil
+        ok(read().count == 1 && read().first?.displayName == "Unknown application", "av.missingIdentityStillHasPrivacyAttribution")
+        app.bundleIdentifier = "test.call"
+        snapshot.cameraAttributions = NSSet(object: SensorAttribution(app))
+        ok(read().first?.bundleID == "test.call", "av.setAttributions")
+        snapshot.cameraAttributions = NSString(string: "unsupported")
+        ok(read().isEmpty && MediaStatusMonitor.attributions(NSObject(), "cameraAttributions").isEmpty, "av.invalidSnapshotFailsClosed")
+    }
+
     /// Two containers (mitosis). Primary = minimal with hasAdjunctZone: leading minimal drops its trailing extension
     /// (sub_1001fa96c `movi v3, #0` at 0x1001fabf8). Adjunct (sub_1001f7570): height = sensor, width =
     /// max(sensorH, aspect * sensorH - 2 * adjunctAspectWidthInset 8), radius h/2; placed interContainerPadding 8 past the
@@ -122,27 +145,24 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(g.adjunct(after: p, content: CGSize(width: 60, height: 20)).frame.width == 86, "split.adjunctWide")
         let h = g.adjunctHidden(a)
         ok(h.frame == CGRect(x: 972.5, y: 1047.5, width: 17, height: 17) && h.cornerRadius == 8.5, "split.adjunctHidden \(h.frame)")
-        // FOOTAGE-MAC-PROLED 5b: tapping the primary of a split, the expanded body covers the adjunct (NP 286.5 x 147, VM
-        // 292 x 86, top edges equal), so it is swallowed in place; the split primary does not cover it.
+        // Expanded coverage is independent of the adjunct's hidden-to-visible motion.
         let body = IslandShape(frame: CGRect(x: 960 - 143.25, y: 1073 - 147, width: 286.5, height: 147), cornerRadius: 32)
         let vm = g.expanded(content: CGSize(width: 292, height: 86), type: nil, preference: .systemBanner).shape
         ok(body.covers(a) && vm.covers(a) && !p.covers(a), "split.covers \(vm.frame)")
         splitTimeline(g)
         // throughInert (CenterHUDPrimaryThroughInertZoneModelComponent): toInert, then fromInert once the collapse passes
-        // settling.collisionProgress 0.9668 (0x100186b60). Progress = share of the width already collapsed.
+        // settling.collisionProgress 0.9668 (0x100186b60); the boundary uses a normalized spring timeline.
         ok(Springs.collisionProgress == 0.9668, "through.collisionProgress")
-        ok(near(collapseProgress(start: 134, current: 60, inert: 58), 74.0 / 76) && collapseProgress(start: 58, current: 58, inert: 58) == 1,
-           "through.progress")
-        ok(collapseProgress(start: 134, current: 61, inert: 58) < Springs.collisionProgress
-           && collapseProgress(start: 134, current: 60, inert: 58) >= Springs.collisionProgress, "through.boundary")
+        var boundary = Tween(0)
+        boundary.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
+        _ = boundary.step(0.19)
+        ok(boundary.value < Springs.collisionProgress, "through.progressBeforeBoundary")
+        _ = boundary.step(0.01)
+        ok(boundary.value >= Springs.collisionProgress, "through.boundary")
     }
 
-    /// Privacy indicator dot (RE-27-BEHAVIOR 22.11, 22.14). SkyLight 27.3 MediaLayer colours (0x182bfec0c-0x182bfee58)
-    /// by menu bar appearance; density table sub_182c08990; position PKGPrivacyIndicatorWindowContainer; MenuBarAgent
-    /// inert sub_1001fa708 and minimal sub_1001fa96c.
-    /// Merge and split timelines against FOOTAGE-MAC-PROLED 5c (frame by frame, docs/footage-frames/merge-mac-*), 60 fps
-    /// steps like IslandPanel.tick. Gap = adjunct minX - primary maxX; the metaball (blur 6.667, threshold 0.5) joins a
-    /// gap under about 4 pt, so "contact" is gap <= 4 and "break" is gap >= 4.
+    /// Binary hidden/visible endpoints and spring continuity (RE 22.29), sampled at 60 fps like IslandPanel.tick.
+    /// A 4 pt gap is a geometric milestone, not an Apple timing measurement or a filter-disable condition.
     static func splitTimeline(_ g: IslandGeometry) {
         typealias Frame = (t: Double, p: IslandShape, a: IslandShape, apart: Bool)
         let r = Springs.transition.response, c = CGSize(width: 17, height: 17)
@@ -154,72 +174,112 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
             for i in 1...48 {
                 let s = p.step(1.0 / 60)
                 _ = a.step(1.0 / 60, primary: s, in: g)
-                out.append((Double(i) / 60, s, a.shape(primary: s, in: g), a.isApart))
+                out.append((Double(i) / 60, s, a.shape(primary: s, in: g), a.reveal.value >= 1))
             }
             return out
         }
         func gap(_ f: Frame) -> CGFloat { f.a.frame.minX - f.p.frame.maxX }
         var steady = AdjunctMotion(dividing: nil, content: c, target: split, current: split, in: g, response: r)
         for _ in 0..<240 { _ = steady.step(1.0 / 60, primary: split, in: g) }
-        ok(steady.shape(primary: split, in: g) == final && steady.anchor == .follows, "timeline.steady")
+        ok(steady.shape(primary: split, in: g) == final, "timeline.steady")
 
-        // 5c.1 tap on the adjunct, leg 1 (throughInert to inert): the circle slides into the still primary and touches
-        // within a frame or two at full size; the body shrinks to the neutral (inert) pill and the knob is absorbed; the
-        // expansion leg starts about 0.20 s after contact (collisionProgress).
+        // Recombination follows the moving guide and shrinks while approaching the primary.
         var merging = steady
         merging.recombine(target: g.inert, current: split, in: g, response: r)
         let leg1 = run(split, g.inert, merging)
         let contact = leg1.first { gap($0) <= 4 }
-        ok(contact.map { $0.t > 0.017 && $0.t <= 0.07 && $0.a.frame.width >= 0.85 * 34 && abs($0.p.frame.maxX - split.frame.maxX) <= 1 } == true,
+        ok(contact.map { $0.a.frame.width < final.frame.width && $0.a.frame.width > final.frame.width / 2 } == true,
            "timeline.tapAdjunctContact \(String(describing: contact.map { ($0.t, $0.a.frame.width) }))")
-        let leg2At = leg1.first { collapseProgress(start: split.frame.width, current: $0.p.frame.width, inert: g.inert.frame.width) >= Springs.collisionProgress }
-        ok(leg2At.map { $0.t >= 0.17 && $0.t <= 0.23 && $0.a.frame.maxX - $0.p.frame.maxX <= 6 } == true,
+        var boundary = Tween(0)
+        boundary.set(1, response: r, damping: Springs.transition.damping)
+        let boundaryIndex = leg1.indices.first { _ in
+            _ = boundary.step(1.0 / 60)
+            return boundary.value >= Springs.collisionProgress
+        }
+        let leg2At = boundaryIndex.map { leg1[$0] }
+        ok(leg2At.map { $0.a.frame.maxX < $0.p.frame.maxX } == true,
            "timeline.tapAdjunctNeutral \(String(describing: leg2At.map { ($0.t, $0.a.frame.maxX - $0.p.frame.maxX) }))")
 
-        // Leg 2 (expanded + adjunct): the displaced activity buds from the centre of the right end and rides the growing body
-        // out of its top-right corner, breaking off about 0.17 s after the expansion starts; final gap 8.
+        // Mitosis starts behind the edge, then reaches the visible top-aligned capsule with final gap 8.
         let leg2 = run(g.inert, body, AdjunctMotion(dividing: nil, content: c, target: body, current: g.inert, in: g, response: r))
         let off = leg2.first { gap($0) >= 4 }
         let bud = leg2[0]
-        // First frame (17 ms): flush with the right end at t = 0, out by 42 x reveal (about 1.4 pt) one frame later.
         ok(abs(bud.a.frame.midY - g.sensor.midY) <= 1 && bud.a.frame.maxX - bud.p.frame.maxX <= 2,
            "timeline.budCentreRightEnd midY \(bud.a.frame.midY - g.sensor.midY) past \(bud.a.frame.maxX - bud.p.frame.maxX)")
-        ok(off.map { $0.t >= 0.12 && $0.t <= 0.21 && $0.a.frame.width >= 0.85 * 34 && abs($0.a.frame.maxY - $0.p.frame.maxY) <= 2 } == true,
+        ok(off.map { $0.a.frame.width > final.frame.width / 2 && abs($0.a.frame.maxY - $0.p.frame.maxY) <= 2 } == true,
            "timeline.pinchTopRight \(String(describing: off.map { ($0.t, $0.a.frame.width, $0.p.frame.maxY - $0.a.frame.maxY) }))")
         ok(abs(gap(leg2.last!) - 8) < 0.05, "timeline.expandedAdjunctGap \(gap(leg2.last!))")
-        // The metaball stops once the circle is out (gap 8, past bridging): its blur would shrink both ends by about
-        // sigma^2 / 2R = 1.3 pt each for the rest of the settle (ControlCenter 2026-11-23: gap 15, circle 28-30).
+        // The local spring reaches the visible endpoint before settling; primary motion cannot change that milestone.
         let out = leg2.first { $0.apart }
         ok(out.map { gap($0) >= 7.9 && $0.t < 0.4 } == true && leg2.prefix { !$0.apart }.allSatisfy { gap($0) < 8 },
-           "timeline.metaballOffWhenApart \(String(describing: out.map { ($0.t, gap($0)) }))")
+           "timeline.visibleEndpoint \(String(describing: out.map { ($0.t, gap($0)) }))")
 
-        // 5c.2 split 1 -> 2, leg 2 from the neutral pill: knob to break about 0.13 s.
+        // Both minimal and expanded targets use the same local hidden-to-visible spring.
         let budding = run(g.inert, split, AdjunctMotion(dividing: nil, content: c, target: split, current: g.inert, in: g, response: r))
         let broke = budding.first { gap($0) >= 4 }
-        ok(broke.map { $0.t >= 0.10 && $0.t <= 0.20 } == true, "timeline.splitBreak \(String(describing: broke?.t))")
+        ok(broke != nil && budding[0].a.frame.width < budding.last!.a.frame.width,
+           "timeline.splitBreak \(String(describing: broke?.t))")
 
-        // 5c.3 tap on the primary, in place: the circle does not move; the growing body covers it.
+        // Binary 0x10010d65c: recombination targets the hidden layout even when expanded will cover the old capsule.
         var swallowed = steady
         swallowed.recombine(target: body, current: split, in: g, response: r)
         let grow = run(split, body, swallowed)
-        ok(grow.allSatisfy { $0.a == final } && !grow[0].p.covers(final) && grow.first { $0.t >= 0.25 }!.p.covers(final),
-           "timeline.tapPrimarySwallow")
-        // Collapse back: the circle is at full size at once, emerges from the shrinking body and breaks off about 0.2 s in.
+        ok(grow[0].a.frame.width < final.frame.width && grow[0].a.frame != final.frame,
+           "timeline.tapPrimaryRecombines")
+        ok(abs(grow.last!.a.frame.width - final.frame.width * 0.5) < 0.01,
+           "timeline.recombinationHiddenScale")
+        // Binary 0x100106704: a fresh mitosis starts hidden, independently of primary's current coverage.
         let emerging = AdjunctMotion(dividing: nil, content: c, target: split, current: body, in: g, response: r)
+        let rawHidden = g.adjunctHidden(g.adjunct(after: body, content: c))
+        let hiddenInset = CGFloat(cornerInset(8.5, radius: Double(split.cornerRadius)))
+        ok(abs(emerging.shape(primary: body, in: g).frame.minX - (rawHidden.frame.minX - hiddenInset)) < 0.001,
+           "timeline.hiddenContainerCornerTranslation")
         let shrink = run(body, split, emerging)
         let apart = shrink.first { gap($0) >= 4 }
-        ok(shrink[0].a == final && apart.map { $0.t >= 0.15 && $0.t <= 0.25 } == true, "timeline.collapseEmerge \(String(describing: apart?.t))")
-        // Then it follows the primary's right end through the undershoot (5c.3 703.867-704.0: both move left 6 px, gap
-        // 9-10 px) instead of waiting in place while the gap opens to 12.5 (ControlCenter 2026-11-23).
+        ok(emerging.shape(primary: body, in: g).frame == rawHidden.frame.offsetBy(dx: -hiddenInset, dy: 0),
+           "timeline.collapseStartsHidden")
+        ok(shrink[0].a.frame.width > final.frame.width * 0.5 && shrink[0].a.frame.width < final.frame.width,
+           "timeline.collapseGrowsFromHalfScale")
+        ok(apart != nil && apart!.p.frame.width > split.frame.width,
+           "timeline.budsBeforePrimaryArrives")
+        for f in shrink.prefix(10) {
+            let visible = g.adjunct(after: f.p, content: c)
+            let progress = (f.a.frame.width / visible.frame.width - 0.5) / 0.5
+            let expectedGap = -visible.frame.width * 0.5 + (8 + visible.frame.width * 0.5) * progress - hiddenInset * (1 - progress)
+            ok(abs(gap(f) - expectedGap) < 0.001, "timeline.animatedGuide.\(f.t)")
+            ok(abs(f.a.frame.midY - (f.p.frame.maxY - visible.frame.height / 2)) < 0.001,
+               "timeline.topAlignment.\(f.t)")
+        }
+        var interrupted = emerging
+        _ = interrupted.step(0.05, primary: body, in: g)
+        interrupted.recombine(target: body, current: body, in: g, response: r)
+        let before = interrupted.reveal.spring
+        let reversed = AdjunctMotion(dividing: interrupted, content: c, target: split, current: body, in: g, response: r)
+        ok(reversed.reveal.value == before.value && reversed.reveal.spring.velocity == before.velocity,
+           "timeline.interruptedMitosisPreservesVelocity")
+        ok(reversed.shape(primary: body, in: g) == interrupted.shape(primary: body, in: g),
+           "timeline.interruptedMitosisPreservesTranslation")
+        ok(interrupted.recombinationProgress == 0, "timeline.recombinationStartsNewBoundary")
+        _ = interrupted.step(0.05, primary: body, in: g)
+        var clock = Tween(0)
+        clock.set(1, response: r, damping: Springs.transition.damping)
+        _ = clock.step(0.05)
+        ok(interrupted.recombinationProgress == clock.value, "timeline.boundaryIndependentOfGeometry")
+        let square = g.expanded(content: CGSize(width: 152, height: 153), type: .square, preference: .systemBanner).shape
+        ok(g.adjunct(after: square, content: c).frame.maxY == square.frame.maxY,
+           "timeline.squareAdjunctUsesPrimaryTop")
+        // Local spring overshoot is allowed. Moving the guide translates both endpoints without changing size or gap.
         let reached = shrink.firstIndex { gap($0) >= 7.99 }
-        ok(reached.map { i in shrink[i...].allSatisfy { abs(gap($0) - 8) < 0.5 && $0.apart } } == true,
-           "timeline.collapseDriftsWithPrimary \(shrink.map { gap($0) }.max() ?? 0)")
+        let shifted = IslandShape(frame: body.frame.offsetBy(dx: -6, dy: 3), cornerRadius: body.cornerRadius)
+        let original = interrupted.shape(primary: body, in: g), translated = interrupted.shape(primary: shifted, in: g)
+        ok(reached != nil && translated.frame == original.frame.offsetBy(dx: -6, dy: 3),
+           "timeline.collapseDriftsWithPrimary")
 
-        // Contents go dark within about 50 ms of contact (5c.1) / 0.08 s (5c.2): merge fade spring.
+        // Binary contentSpring has the transition parameters, not the old footage-derived 0.08 response.
         var fade = Tween(1)
-        fade.set(0, response: Springs.mergeContentFade.response, damping: Springs.mergeContentFade.damping)
+        fade.set(0, response: r, damping: Springs.transition.damping)
         for _ in 0..<6 { _ = fade.step(0.01) }
-        ok(fade.value <= 0.06, "timeline.mergeContentFade \(fade.value)")
+        ok(abs(fade.value - 0.7100851195) < 0.000001, "timeline.mergeContentFade \(fade.value)")
     }
 
     /// Mitosis background (CenterHUDMultiZoneMitosisBackgroundViewsComponent, sub_1001a85c8): gaussian blur
@@ -228,6 +288,12 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
     /// edge stays where it was.
     static func metaball() {
         ok(Metaball.blurRadius == 6.6667 && Metaball.threshold == 0.5, "split.metaballConstants")
+        let capsule = IslandShape(frame: CGRect(x: 10, y: 13, width: 50, height: 34), cornerRadius: 17)
+        ok(Metaball.source(capsule, scale: 2) == IslandShape(frame: CGRect(x: 10.5, y: 13.5, width: 49, height: 33), cornerRadius: 16.5),
+           "split.metaballSourceInsetOnePixel")
+        let tiny = IslandShape(frame: CGRect(x: 0, y: 0, width: 0.4, height: 1), cornerRadius: 0.2)
+        ok(Metaball.source(tiny, scale: 1).frame.width == 0 && Metaball.source(tiny, scale: 1).cornerRadius == 0,
+           "split.metaballSourceInsetClamped")
         func alpha(gap: CGFloat, _ x: CGFloat, _ y: CGFloat) -> Double {
             let w = Int(10 + 50 + gap + 34 + 10)
             let ctx = CGContext(data: nil, width: w, height: 60, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -311,6 +377,91 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            && !keepsPresentedContent([v], shown: []), "content.otherViewCrossfades")
     }
 
+    /// Exercise the panel's real ownership and scheduling, including interrupted replacement transitions.
+    @MainActor static func splitTransitions() {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main else { ok(false, "transition.noScreen"); return }
+        func view(_ width: CGFloat = 20) -> NSView { NSView(frame: CGRect(x: 0, y: 0, width: width, height: 20)) }
+        func advance(_ panel: IslandPanel, _ frames: Int = 180) {
+            for _ in 0..<frames { panel.advance(dt: 1.0 / 120) }
+        }
+        func blob(_ panel: IslandPanel) -> CAShapeLayer? {
+            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first { $0.filters != nil }
+        }
+        for expandAdjunct in [false, true] {
+            for keepOther in [false, true] {
+                let panel = IslandPanel(screen: screen), a = view(30), b = view(), expanded = view(286)
+                let label = "transition.\(expandAdjunct ? "B" : "A").\(keepOther ? "kept" : "swallowed")"
+                panel.show(.split(primary: a, adjunct: b))
+                advance(panel)
+                let other = expandAdjunct ? a : b
+                panel.show(.expanded(expanded, size: CGSize(width: 286, height: 152), type: nil,
+                                     adjunct: keepOther ? other : nil), throughInert: expandAdjunct)
+                advance(panel)
+                if keepOther {
+                    ok(other.superview === panel.contentView && other.alphaValue > 0.99, label + ".expandedAdjunct")
+                } else { ok(b.superview == nil, label + ".absorbed") }
+                panel.show(.split(primary: a, adjunct: b), throughInert: expandAdjunct)
+                if expandAdjunct { ok(panel.zone == .inert, label + ".throughInert") }
+                else { ok(panel.zone == .minimal, label + ".direct") }
+                advance(panel)
+                ok(a.superview != nil && b.superview === panel.contentView && b.alphaValue > 0.99,
+                   label + ".splitRestored")
+                panel.close()
+            }
+        }
+
+        let panel = IslandPanel(screen: screen), a = view(30), b = view(), c = view(), expanded = view(286)
+        panel.show(.split(primary: a, adjunct: b)); advance(panel)
+        panel.show(.expanded(expanded, size: CGSize(width: 286, height: 152), type: nil, adjunct: c))
+        ok(b.superview === panel.contentView && c.superview == nil, "transition.replacementRetainsOldBeforeCollision")
+        advance(panel, 12)
+        ok(b.superview === panel.contentView && c.superview == nil, "transition.replacementWaitsForCollision")
+        advance(panel, 18)
+        ok(b.superview == nil && c.superview === panel.contentView, "transition.replacementStartsNewAfterCollision")
+        advance(panel)
+        panel.show(.split(primary: a, adjunct: c)); advance(panel, 1)
+        ok(c.alphaValue > 0.99 && blob(panel)?.path?.boundingBox.width == 1,
+           "transition.steadyAdjunctDoesNotRestartMitosis")
+        advance(panel)
+        let d = view()
+        panel.show(.split(primary: a, adjunct: d)); advance(panel, 6)
+        panel.show(.split(primary: a, adjunct: c)); advance(panel)
+        ok(c.superview === panel.contentView && d.superview == nil, "transition.cancelReplacementKeepsCurrent")
+        panel.show(.split(primary: a, adjunct: d)); advance(panel, 6)
+        panel.show(.minimal(a)); advance(panel)
+        ok(c.superview == nil && d.superview == nil, "transition.hideCancelsQueuedMitosis")
+        panel.close()
+
+        let restoring = IslandPanel(screen: screen), primary = view(30), adjunct = view()
+        restoring.show(.split(primary: primary, adjunct: adjunct))
+        advance(restoring, 1)
+        let contentBlur = (adjunct.layer?.filters?.first as? CIFilter)?.value(forKey: "inputRadius") as? Double
+        ok(contentBlur.map { $0 > 15 && $0 < 16.666 } == true,
+           "transition.adjunctUsesContentBlurRadius")
+        let shape = restoring.currentShape.frame.offsetBy(dx: -restoring.frame.minX, dy: -restoring.frame.minY)
+        let sharpFill = restoring.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }
+            .first { $0.filters == nil && $0.fillColor?.alpha == 1 }
+        ok(sharpFill?.path?.contains(CGPoint(x: shape.midX, y: shape.maxY - 0.25)) == true,
+           "transition.metaballKeepsUnfilteredSilhouette")
+        advance(restoring, 17)
+        let keyLine = restoring.contentView?.layer?.sublayers?.first { $0.mask is CAShapeLayer }
+        ok(keyLine.map { $0.opacity > 0 } == true, "transition.keyLineRestoredBeforeSpringSettles")
+        advance(restoring, 14)
+        ok(blob(restoring)?.path.map { $0.boundingBox.width > 1 } == true,
+           "transition.metaballPersistsPastFirstSpringOvershoot")
+        ok(adjunct.layer.map { abs($0.affineTransform().a - 1) > 0.0001 } == true,
+           "transition.adjunctContentScalesWithContainer")
+        advance(restoring)
+        restoring.show(.expanded(view(286), size: CGSize(width: 286, height: 152), type: nil))
+        advance(restoring, 6)
+        ok(abs(adjunct.alphaValue - 0.7805410188) < 0.000001,
+           "transition.recombinationUsesContentSpring")
+        restoring.show(.minimal(adjunct))
+        ok(adjunct.layer?.affineTransform() == .identity, "transition.adjunctToPrimaryClearsTransform")
+        restoring.close()
+    }
+
     @MainActor static func privacyDotLayer() {
         let l = CALayer()
         PrivacyIndicatorMetrics.style(l, kind: .microphone, diameter: 7, dark: true, differentiateWithoutColor: false)
@@ -360,11 +511,6 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(centre.map { $0.0 > 0.9 && $0.1 < 0.4 && $0.3 > 0.9 } ?? false, "render.dotRed \(String(describing: centre))")
         ok(corner.map { $0.3 < 0.05 } ?? false, "render.dotClearOutside \(String(describing: corner))")
 
-        let minimal = image(VoiceMemosMinimal(levels: Array(repeating: 1, count: 10)), scale: 4)
-        ok(size(minimal) == "140x60", "render.voiceMinimal (\(size(minimal)))")
-        let slice = pixel(minimal, (6.5 + 5) * 4, 30)   // third slice: the first two sit in the tapered edge
-        ok(slice.map { $0.0 > 0.9 && $0.1 < 0.5 && $0.3 > 0.9 } ?? false, "render.voiceSliceRed \(String(describing: slice))")
-
         let av = image(AVModuleMinimal(current: .mic).background(Color.black), scale: 4)
         let hasOrange = av.map { img -> Bool in
             for y in stride(from: 0, to: img.height, by: 2) { for x in stride(from: 0, to: img.width, by: 2) {
@@ -374,23 +520,19 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         } ?? false
         ok(hasOrange, "render.avMicOrange")
 
-        // Voice Memos expanded: 292 x 86; red stop square at the button centre, white ring 18.75 from it.
-        let vm = image(VoiceMemosExpanded(levels: Array(repeating: 1, count: 16), seconds: 65).background(Color.black), scale: 2)
-        ok(size(vm) == "584x172", "render.voiceExpanded (\(size(vm)))")
-        let stop = pixel(vm, 249 * 2, 43 * 2), ring = pixel(vm, 249 * 2, (43 - 18.75) * 2)
-        ok(stop.map { $0.0 > 0.9 && $0.1 < 0.5 } ?? false, "render.voiceStopRed \(String(describing: stop))")
-        ok(ring.map { $0.0 > 0.8 && $0.1 > 0.8 && $0.2 > 0.8 } ?? false, "render.voiceStopRing \(String(describing: ring))")
-        let bar = pixel(vm, (21 + 4 * 5.06 + 1.38) * 2, 43 * 2)   // fifth slice (past the taper), level 1
-        ok(bar.map { $0.0 > 0.9 && $0.1 < 0.5 } ?? false, "render.voiceExpandedSlice \(String(describing: bar))")
-        // Level 1 reaches the 45.58 waveform height, centred: red 20 above the middle, black 25 above it.
-        let barX: Double = (21 + 4 * 5.06 + 1.38) * 2
-        let top = pixel(vm, barX, 23 * 2), above = pixel(vm, barX, 18 * 2)
-        let topRed = top.map { $0.0 > 0.9 && $0.1 < 0.5 } ?? false, aboveBlack = above.map { $0.0 < 0.1 } ?? false
-        ok(topRed && aboveBlack, "render.voiceExpandedHeight \(String(describing: top)) \(String(describing: above))")
-        // First grey dot after the playhead at x = 21 + 80.96 (+ half a slice).
-        let waiting = pixel(vm, (21 + 80.96 + 1.38) * 2, 43 * 2)
-        let grey = waiting.map { $0.0 > 0.15 && $0.0 < 0.5 && abs($0.0 - $0.1) < 0.05 } ?? false
-        ok(grey, "render.voiceExpandedInactive \(String(describing: waiting))")
+        let model = AVPanelModel()
+        model.previewsEnabled = false
+        let app = AVAppState(id: "test.camera", name: "Camera Test", cameras: [],
+                             microphone: AVMicrophoneState(modes: [.standard, .voiceIsolation, .wideSpectrum], unsupported: [.wideSpectrum], selected: .standard), usesMicrophone: true)
+        model.update([app])
+        let expanded = image(AVModuleExpanded(model: model, obstructionHeight: 34).background(Color.black), scale: 2)
+        ok(expanded?.width == Int(AVModuleMetrics.width * 2) && (expanded?.height ?? 0) > 68, "render.avExpandedSize")
+        ok(AVModuleMetrics.width >= 285 && AVModuleMetrics.width <= 408, "av.expandedFitsObstruction")
+        model.update([app, AVAppState(id: "test.second", name: "Second App", cameras: [], microphone: nil, usesMicrophone: true)])
+        ok(model.presentation.applications.count == 2 && model.presentation.selectedAppID == app.id, "av.expandedSwitchesApps")
+        if let path = ProcessInfo.processInfo.environment["GG_AV_PREVIEW"], let expanded {
+            try? NSBitmapImageRep(cgImage: expanded).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        }
 
         // Screen recording expanded: 260 x 60 with a 34 pt obstruction; red square in the ring centre, white ring.
         let sr = image(ScreenRecordingExpanded(startDate: Date(), obstructionHeight: 34).background(Color.black), scale: 2)

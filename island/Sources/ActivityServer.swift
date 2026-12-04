@@ -21,21 +21,26 @@ private func activityServerCallback(
 final class ActivityServer {
     static let appGroupsDefaultsKey = "activityAppGroups"
     static let globalAppGroupsDefaultsKey = "GGIsland.activityAppGroups"
+    static var systemAppGroups: [String] {
+        CFPreferencesCopyValue(appGroupsDefaultsKey as CFString, "com.goldengate.island" as CFString,
+                               kCFPreferencesAnyUser, kCFPreferencesAnyHost) as? [String] ?? []
+    }
 
-    /// Names the island registers: generic name + shared sandbox group + Voice Memos + configured app groups.
+    /// Names the island registers: generic name + shared sandbox group + configured app groups.
     static var defaultNames: [String] { defaultNames() }
 
     static func defaultNames(
         suiteDefaults: UserDefaults? = UserDefaults(suiteName: "com.goldengate.island"),
-        globalDefaults: UserDefaults = .standard
+        globalDefaults: UserDefaults = .standard,
+        systemAppGroups: [String] = ActivityServer.systemAppGroups
     ) -> [String] {
         let base = [
             activityPortName,
             activityAliasPortName(group: activitySharedAppGroup),
-            activityAliasPortName(group: "group.com.apple.VoiceMemos.shared"),
         ]
         let extra = (suiteDefaults?.stringArray(forKey: appGroupsDefaultsKey) ?? [])
             + (globalDefaults.stringArray(forKey: globalAppGroupsDefaultsKey) ?? [])
+            + systemAppGroups
         var seen: Set<String> = []
         var out: [String] = []
         for name in base + activityAliasPortNames(groups: extra) where seen.insert(name).inserted {
