@@ -486,5 +486,42 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         var o = FluidSpring(value: 0, velocity: 0), mono = true, prev = 0.0
         for _ in 0..<120 { o.step(to: 1, response: 0.5, damping: 1.5, dt: 1.0 / 60); mono = mono && o.value >= prev && o.value <= 1; prev = o.value }
         expect(mono && o.value > 0.9, "springOverdamped")
+
+        // 27.3 long-press spring constants & artwork/client click action routing.
+        expect(near(Springs.longPressDuration, 0.2) && near(Springs.longPressExpansionResponseScale, 0.78), "longPressConstants")
+        expect(NowPlayingMetrics.artworkFrame == CGRect(x: 16, y: 16, width: 50, height: 50), "nowPlayingArtworkFrame")
+        let expandableClient = ClientActivity(
+            token: 1, pid: 100, bundleID: "com.example.timer", activityID: "a1", kind: "live", priority: .standard,
+            surfaces: [.compactLeading: ActivitySurface(contextID: 1, width: 20, height: 34),
+                       .expanded: ActivitySurface(contextID: 2, width: 280, height: 100)],
+            order: 0, showsOnLockScreen: false, allowsLockScreenExpansion: false,
+            hidesAttachedAVModule: false, replacesMicrophoneActivity: false,
+            interactiveRects: [:], expandedLayout: .automatic)
+        let compactOnlyClient = ClientActivity(
+            token: 2, pid: 101, bundleID: "com.example.badge", activityID: "a2", kind: "live", priority: .standard,
+            surfaces: [.compactLeading: ActivitySurface(contextID: 3, width: 20, height: 34)],
+            order: 1, showsOnLockScreen: false, allowsLockScreenExpansion: false,
+            hidesAttachedAVModule: false, replacesMicrophoneActivity: false,
+            interactiveRects: [:], expandedLayout: .automatic)
+        let zeroExpandedClient = ClientActivity(
+            token: 3, pid: 102, bundleID: "com.example.zero", activityID: "a3", kind: "live", priority: .standard,
+            surfaces: [.compactLeading: ActivitySurface(contextID: 4, width: 20, height: 34),
+                       .expanded: ActivitySurface(contextID: 0, width: 280, height: 100)],
+            order: 2, showsOnLockScreen: false, allowsLockScreenExpansion: false,
+            hidesAttachedAVModule: false, replacesMicrophoneActivity: false,
+            interactiveRects: [:], expandedLayout: .automatic)
+        expect(clientHasExpandedSurface(expandableClient, isLocal: false)
+               && !clientHasExpandedSurface(compactOnlyClient, isLocal: false)
+               && !clientHasExpandedSurface(zeroExpandedClient, isLocal: false)
+               && clientHasExpandedSurface(zeroExpandedClient, isLocal: true),
+               "clientHasExpandedSurface")
+        expect(passiveClickAction(element: .client(expandableClient.id), activity: expandableClient, isLocal: false, lockMode: .unlocked) == .expand
+               && passiveClickAction(element: .client(compactOnlyClient.id), activity: compactOnlyClient, isLocal: false, lockMode: .unlocked) == .openApp("com.example.badge")
+               && passiveClickAction(element: .client(compactOnlyClient.id), activity: compactOnlyClient, isLocal: false, lockMode: .lockedLogin) == .none,
+               "passiveClickActionExpandVsOpenApp")
+        expect(NowPlayingMetrics.expandedTapAction(at: CGPoint(x: 30, y: 30), bundleID: "com.apple.Music", lockMode: .unlocked) == .openApp("com.apple.Music")
+               && NowPlayingMetrics.expandedTapAction(at: CGPoint(x: 30, y: 30), bundleID: "com.apple.Music", lockMode: .lockedLogin) == .ignore
+               && NowPlayingMetrics.expandedTapAction(at: CGPoint(x: 150, y: 30), bundleID: "com.apple.Music", lockMode: .unlocked) == .collapse,
+               "nowPlayingExpandedArtworkTapVsCollapse")
     }
 }

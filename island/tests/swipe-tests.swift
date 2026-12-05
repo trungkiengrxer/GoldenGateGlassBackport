@@ -18,6 +18,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
             hiddenStackAndPanCapabilities()
             swipeStateTransitionsCompactSplitLockAndDisambiguation()
             panelPanTrackingSettleAndHiddenIdleHitTest()
+            longPressClickReleaseSplitAndOutsideDismissal()
         }
         exit(failures == 0 ? 0 : 1)
     }
@@ -361,5 +362,158 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         panel.hasHiddenActivity = false
         for _ in 0..<60 { panel.advance(dt: 1.0 / 60) }
         ok(hitWhileHidden, "panel.inertRemainsReachableWhenHiddenActivityExists")
+    }
+
+    @MainActor static func longPressClickReleaseSplitAndOutsideDismissal() {
+        // 1. 27.3 long-press timing & response scale (centerhud-defaults).
+        ok(near(Springs.longPressDuration, 0.2) && near(Springs.longPressExpansionResponseScale, 0.78),
+           "longPress.defaults")
+
+        // 2. PressHoldState: 0.2s hold expands & suppresses click on release; pan/exit cancels hold.
+        var hold = PressHoldState<PassiveElement>()
+        let gen1 = hold.begin(target: .nowPlaying, at: CGPoint(x: 50, y: 15))
+        let firedTarget = gen1.flatMap { hold.fire(generation: $0) }
+        let suppressedRelease = hold.end()
+        ok(firedTarget == .nowPlaying && suppressedRelease, "longPress.firesAndSuppressesClick")
+
+        let gen2 = hold.begin(target: .airDrop, at: CGPoint(x: 50, y: 15))
+        hold.updateMove(to: CGPoint(x: 50 + PanMetrics.startSideDeadZone, y: 15), inside: true)
+        let afterPanFire = gen2.flatMap { hold.fire(generation: $0) }
+        ok(afterPanFire == nil && !hold.end(), "longPress.cancelledByPanDeadZone")
+
+        let gen3 = hold.begin(target: .airDrop, at: CGPoint(x: 50, y: 15))
+        hold.updateMove(to: CGPoint(x: 50, y: 15), inside: false)
+        let afterExitFire = gen3.flatMap { hold.fire(generation: $0) }
+        ok(afterExitFire == nil && !hold.end(), "longPress.cancelledWhenPointerLeaves")
+
+        let gen4 = hold.begin(target: .client("timer"), at: CGPoint(x: 50, y: 15))
+        let gen5 = hold.begin(target: .nowPlaying, at: CGPoint(x: 50, y: 15))
+        let staleFire = gen4.flatMap { hold.fire(generation: $0) }
+        let freshFire = gen5.flatMap { hold.fire(generation: $0) }
+        ok(staleFire == nil && freshFire == .nowPlaying && hold.end(), "longPress.staleTimerIgnored")
+
+        // 3. SwipeInteractionState: cancelDirect clears pending tap/pan after longPress fires.
+        var session = SwipeInteractionState<PassiveElement>()
+        let compactCtx = SwipeContext<PassiveElement>(
+            zone: .compact, primary: .nowPlaying, isInteractiveControlHit: false,
+            eligibleRaw: Set([.nowPlaying]), lockEligible: Set([.nowPlaying]), isRTL: false)
+        _ = session.handleDirect(phase: .began, pointX: 50, pointY: 15, timestamp: 1.0, context: compactCtx)
+        session.cancelDirect()
+        let postLongPressMove = session.handleDirect(phase: .changed, pointX: 10, pointY: 15, timestamp: 1.25, context: compactCtx)
+        let postLongPressEnd = session.handleDirect(phase: .ended, pointX: 10, pointY: 15, timestamp: 1.30, context: compactCtx)
+        ok(postLongPressMove == .none && postLongPressEnd == .none && session.hidden.isEmpty,
+           "longPress.cancelDirectPreventsPostHoldPanOrTap")
+
+        // 4. Swipe in .split latches began target (primary vs adjunct) across drag even if pointer leaves adjunct bounds.
+        let splitAdjunctCtx = SwipeContext<PassiveElement>(
+            zone: .split, primary: .airDrop, isInteractiveControlHit: false,
+            eligibleRaw: Set([.nowPlaying, .airDrop]), lockEligible: Set([.nowPlaying, .airDrop]), isRTL: false)
+        let splitPrimaryCtx = SwipeContext<PassiveElement>(
+            zone: .split, primary: .nowPlaying, isInteractiveControlHit: false,
+            eligibleRaw: Set([.nowPlaying, .airDrop]), lockEligible: Set([.nowPlaying, .airDrop]), isRTL: false)
+        _ = session.handleDirect(phase: .began, pointX: 200, pointY: 15, timestamp: 2.0, context: splitAdjunctCtx)
+        _ = session.handleDirect(phase: .changed, pointX: 160, pointY: 15, timestamp: 2.03, context: splitPrimaryCtx)
+        let hidAdjunct = session.handleDirect(phase: .ended, pointX: 160, pointY: 15, timestamp: 2.05, context: splitPrimaryCtx)
+        ok(hidAdjunct == .hide(.airDrop) && session.hidden.contains(.airDrop) && !session.hidden.contains(.nowPlaying),
+           "split.swipeLeftOnAdjunctHidesAdjunctOnly")
+
+        // Unhideable AV adjunct in .split never hides primary nor self via indirect trackpad swipe.
+        session.hidden = HiddenLiveActivityStack<PassiveElement>()
+        let splitAVCtx = SwipeContext<PassiveElement>(
+            zone: .split, primary: .media(.av(.mic)), isInteractiveControlHit: false,
+            eligibleRaw: Set([.nowPlaying, .media(.av(.mic)), .airDrop]),
+            lockEligible: Set([.nowPlaying, .media(.av(.mic)), .airDrop]), isRTL: false)
+        _ = session.handleScroll(isBegan: true, isChanged: false, isEnded: false, dx: 0, dy: 0, timestamp: 3.0, context: splitAVCtx)
+        _ = session.handleScroll(isBegan: false, isChanged: true, isEnded: false, dx: -25, dy: 0, timestamp: 3.02, context: splitPrimaryCtx)
+        let avScrollNoHidden = session.handleScroll(isBegan: false, isChanged: false, isEnded: true, dx: 0, dy: 0, timestamp: 3.04, context: splitPrimaryCtx)
+        session.hidden.hide(.airDrop)
+        _ = session.handleScroll(isBegan: true, isChanged: false, isEnded: false, dx: 0, dy: 0, timestamp: 3.1, context: splitAVCtx)
+        _ = session.handleScroll(isBegan: false, isChanged: true, isEnded: false, dx: -25, dy: 0, timestamp: 3.12, context: splitPrimaryCtx)
+        let avScrollWithHidden = session.handleScroll(isBegan: false, isChanged: false, isEnded: true, dx: 0, dy: 0, timestamp: 3.14, context: splitPrimaryCtx)
+        ok(avScrollNoHidden == .none && avScrollWithHidden == .cancelPan
+           && session.hidden.contains(.airDrop) && !session.hidden.contains(.nowPlaying),
+           "split.scrollOnAVAdjunctCannotHide")
+        session.hidden = HiddenLiveActivityStack<PassiveElement>()
+
+        // 5. Releasing outside target after vertical move inside deadzone does not emit .tap.
+        let outsideTapCtx = SwipeContext<PassiveElement>(
+            zone: .compact, primary: .nowPlaying, isInteractiveControlHit: false,
+            eligibleRaw: Set([.nowPlaying]), lockEligible: Set([.nowPlaying]), isRTL: false,
+            isPointInsideTarget: false)
+        _ = session.handleDirect(phase: .began, pointX: 50, pointY: 15, timestamp: 4.0, context: compactCtx)
+        let releaseOutside = session.handleDirect(phase: .ended, pointX: 50, pointY: 45, timestamp: 4.05, context: outsideTapCtx)
+        ok(releaseOutside == .none, "click.releaseOutsideDoesNotTap")
+
+        // 6. Outside-click dismissal arms only when expanded content or expanded Focus is visible.
+        ok(OutsideClickDismissal.shouldArm(isPassiveOrLiveExpanded: true, isFocusExpanded: false)
+           && OutsideClickDismissal.shouldArm(isPassiveOrLiveExpanded: false, isFocusExpanded: true)
+           && !OutsideClickDismissal.shouldArm(isPassiveOrLiveExpanded: false, isFocusExpanded: false),
+           "outsideClick.armPolicy")
+
+        // 7. IslandPanel mouseDown never fires onClick; mouseUp inside hitPath fires onClick; pan/exit skips it.
+        guard let screen = NSScreen.main, let content = IslandPanel(screen: screen).contentView as NSView? else {
+            ok(false, "panel.noScreenForClickTest")
+            return
+        }
+        _ = content
+        let panel = IslandPanel(screen: screen)
+        let compactView = NSView(frame: CGRect(x: 0, y: 0, width: 160, height: 34))
+        panel.show(.compact(leading: compactView, trailing: nil))
+        for _ in 0..<60 { panel.advance(dt: 1.0 / 60) }
+        var clickCount = 0
+        panel.onClick = { clickCount += 1 }
+        if let cv = panel.contentView {
+            let insideWinPt = compactView.convert(CGPoint(x: 20, y: 15), to: nil)
+            let movedPanWinPt = CGPoint(x: insideWinPt.x + PanMetrics.startSideDeadZone + 4, y: insideWinPt.y)
+            let outsideWinPt = CGPoint(x: 2, y: 2)
+            if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: insideWinPt, modifierFlags: [],
+                                             timestamp: 10, windowNumber: panel.windowNumber, context: nil,
+                                             eventNumber: 10, clickCount: 1, pressure: 1),
+               let upInside = NSEvent.mouseEvent(with: .leftMouseUp, location: insideWinPt, modifierFlags: [],
+                                                 timestamp: 10.05, windowNumber: panel.windowNumber, context: nil,
+                                                 eventNumber: 11, clickCount: 1, pressure: 0) {
+                cv.mouseDown(with: down)
+                let downCount = clickCount
+                cv.mouseUp(with: upInside)
+                ok(downCount == 0 && clickCount == 1, "panel.onClickFiresOnMouseUpOnly (down=\(downCount), up=\(clickCount))")
+            }
+            if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: insideWinPt, modifierFlags: [],
+                                             timestamp: 11, windowNumber: panel.windowNumber, context: nil,
+                                             eventNumber: 12, clickCount: 1, pressure: 1),
+               let upPan = NSEvent.mouseEvent(with: .leftMouseUp, location: movedPanWinPt, modifierFlags: [],
+                                              timestamp: 11.05, windowNumber: panel.windowNumber, context: nil,
+                                              eventNumber: 13, clickCount: 1, pressure: 0) {
+                let before = clickCount
+                cv.mouseDown(with: down)
+                cv.mouseUp(with: upPan)
+                ok(clickCount == before, "panel.onClickSkippedAfterDrag")
+            }
+            if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: insideWinPt, modifierFlags: [],
+                                             timestamp: 12, windowNumber: panel.windowNumber, context: nil,
+                                             eventNumber: 14, clickCount: 1, pressure: 1),
+               let upOut = NSEvent.mouseEvent(with: .leftMouseUp, location: outsideWinPt, modifierFlags: [],
+                                              timestamp: 12.05, windowNumber: panel.windowNumber, context: nil,
+                                              eventNumber: 15, clickCount: 1, pressure: 0) {
+                let before = clickCount
+                cv.mouseDown(with: down)
+                cv.mouseUp(with: upOut)
+                ok(clickCount == before, "panel.onClickSkippedWhenReleasedOutside")
+            }
+        }
+
+        // 8. Long-press responseScale (0.78) expands faster than default click scale (1.0).
+        let fastPanel = IslandPanel(screen: screen)
+        let slowPanel = IslandPanel(screen: screen)
+        let expSize = CGSize(width: 286, height: 151)
+        let expView1 = NSView(frame: CGRect(origin: .zero, size: expSize))
+        let expView2 = NSView(frame: CGRect(origin: .zero, size: expSize))
+        fastPanel.show(.expanded(expView1, size: expSize, type: .standard), responseScale: Springs.longPressExpansionResponseScale)
+        slowPanel.show(.expanded(expView2, size: expSize, type: .standard))
+        for _ in 0..<8 {
+            fastPanel.advance(dt: 1.0 / 60)
+            slowPanel.advance(dt: 1.0 / 60)
+        }
+        ok(fastPanel.currentShape.frame.width > slowPanel.currentShape.frame.width + 1,
+           "panel.longPressResponseScaleFaster (\(fastPanel.currentShape.frame.width) vs \(slowPanel.currentShape.frame.width))")
     }
 }

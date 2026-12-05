@@ -36,7 +36,7 @@ private final class AttributionSnapshot: NSObject {
         attributionSnapshot()
         privacyIndicator()
         metaball()
-        MainActor.assumeIsolated { renders(); privacyDotLayer(); keepsContent(); splitTransitions() }
+        MainActor.assumeIsolated { renders(); privacyDotLayer(); keepsContent(); splitTransitions(); splitHoverMetaball() }
         exit(failures == 0 ? 0 : 1)
     }
 
@@ -460,6 +460,105 @@ private final class AttributionSnapshot: NSObject {
         restoring.show(.minimal(adjunct))
         ok(adjunct.layer?.affineTransform() == .identity, "transition.adjunctToPrimaryClearsTransform")
         restoring.close()
+    }
+
+    @MainActor static func splitHoverMetaball() {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main else { ok(false, "transition.hoverNoScreen"); return }
+        func view(_ width: CGFloat = 20) -> NSView { NSView(frame: CGRect(x: 0, y: 0, width: width, height: 20)) }
+        func sharpFill(_ panel: IslandPanel) -> CAShapeLayer? {
+            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }
+                .first { $0.filters == nil && $0.fillColor?.alpha == 1 }
+        }
+        func blob(_ panel: IslandPanel) -> CAShapeLayer? {
+            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first { $0.filters != nil }
+        }
+        func subRects(_ path: CGPath?) -> [CGRect] {
+            guard let path else { return [] }
+            var rects: [CGRect] = [], cur = CGMutablePath()
+            path.applyWithBlock { el in
+                switch el.pointee.type {
+                case .moveToPoint:
+                    if !cur.isEmpty { rects.append(cur.boundingBoxOfPath); cur = CGMutablePath() }
+                    cur.move(to: el.pointee.points[0])
+                case .addLineToPoint: cur.addLine(to: el.pointee.points[0])
+                case .addQuadCurveToPoint: cur.addQuadCurve(to: el.pointee.points[1], control: el.pointee.points[0])
+                case .addCurveToPoint: cur.addCurve(to: el.pointee.points[2], control1: el.pointee.points[0], control2: el.pointee.points[1])
+                case .closeSubpath: cur.closeSubpath(); rects.append(cur.boundingBoxOfPath); cur = CGMutablePath()
+                @unknown default: break
+                }
+            }
+            if !cur.isEmpty { rects.append(cur.boundingBoxOfPath) }
+            return rects
+        }
+        func movePointer(_ panel: IslandPanel, localPoint: CGPoint) {
+            guard let ev = NSEvent.mouseEvent(with: .mouseMoved, location: localPoint, modifierFlags: [],
+                                              timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                              eventNumber: 0, clickCount: 0, pressure: 0) else { return }
+            panel.contentView?.mouseMoved(with: ev)
+        }
+
+        let panel = IslandPanel(screen: screen), primary = view(30), adjunct = view(), expanded = view(286)
+        panel.show(.split(primary: primary, adjunct: adjunct))
+        for _ in 0..<180 { panel.advance(dt: 1.0 / 60) }
+        let restRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        guard restRects.count == 2 else { ok(false, "transition.hoverRestRects"); panel.close(); return }
+        let restPrimary = restRects[0], restAdj = restRects[1]
+
+        // Cycle 1: expanded -> split while hovering primary must keep >= 8 pt settled clearance and not re-bridge.
+        panel.show(.expanded(expanded, size: CGSize(width: 286, height: 152), type: nil))
+        for _ in 0..<120 { panel.advance(dt: 1.0 / 60) }
+        movePointer(panel, localPoint: CGPoint(x: restPrimary.midX + 18, y: restPrimary.midY))
+        panel.show(.split(primary: primary, adjunct: adjunct))
+        var cleared = false, rebridged = false, gapAtLastBlob: CGFloat = 0
+        for _ in 0..<60 {
+            panel.advance(dt: 1.0 / 60)
+            let fr = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+            let br = subRects(blob(panel)?.path)
+            guard fr.count == 2 else { continue }
+            let gap = fr[1].minX - fr[0].maxX
+            if gap >= 5.5 { cleared = true } else if cleared && br.count == 2 { rebridged = true }
+            if br.count == 2 { gapAtLastBlob = gap }
+        }
+        let pRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        ok(cleared && !rebridged && gapAtLastBlob >= 7.5 && pRects.count == 2 && pRects[0].width > restPrimary.width + 2,
+           "transition.hoverPrimaryKeepsClearGap (gapLastBlob=\(gapAtLastBlob), w=\(pRects.first?.width ?? 0))")
+
+        // Cycle 2: throughInert expanded -> split while hovering adjunct must hover adjunct only, without primary bridging into it.
+        panel.show(.expanded(expanded, size: CGSize(width: 286, height: 152), type: nil), throughInert: true)
+        for _ in 0..<120 { panel.advance(dt: 1.0 / 60) }
+        movePointer(panel, localPoint: CGPoint(x: restAdj.midX, y: restAdj.midY))
+        panel.show(.split(primary: primary, adjunct: adjunct), throughInert: true)
+        var inertHovered = false, adjCleared = false, adjRebridged = false, adjGapAtLastBlob: CGFloat = 0
+        for _ in 0..<75 {
+            panel.advance(dt: 1.0 / 60)
+            if panel.zone == .inert && panel.displayedShape.frame.width > panel.currentShape.frame.width + 0.01 {
+                inertHovered = true
+            }
+            let fr = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+            let br = subRects(blob(panel)?.path)
+            guard panel.zone == .minimal, fr.count == 2 else { continue }
+            let gap = fr[1].minX - fr[0].maxX
+            if gap >= 5.5 { adjCleared = true } else if adjCleared && br.count == 2 { adjRebridged = true }
+            if br.count == 2 { adjGapAtLastBlob = gap }
+        }
+        let aRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        ok(!inertHovered && adjCleared && !adjRebridged && adjGapAtLastBlob >= 6.5
+           && aRects.count == 2 && near(Double(aRects[0].width), Double(restPrimary.width), 0.2)
+           && aRects[1].width > restAdj.width + 0.5,
+           "transition.hoverAdjunctIsolatedAndClear (gapLastBlob=\(adjGapAtLastBlob), pW=\(aRects.first?.width ?? 0), aW=\(aRects.last?.width ?? 0))")
+
+        // Stationary pointer left outside both split capsules clears hover after collapse.
+        panel.show(.expanded(expanded, size: CGSize(width: 286, height: 152), type: nil))
+        for _ in 0..<120 { panel.advance(dt: 1.0 / 60) }
+        movePointer(panel, localPoint: CGPoint(x: restAdj.maxX + 25, y: restAdj.midY))
+        panel.show(.split(primary: primary, adjunct: adjunct))
+        for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
+        let outRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        ok(outRects.count == 2 && near(Double(outRects[0].width), Double(restPrimary.width), 0.1)
+           && near(Double(outRects[1].width), Double(restAdj.width), 0.1),
+           "transition.outsidePointerClearsHoverOnSplit")
+        panel.close()
     }
 
     @MainActor static func privacyDotLayer() {

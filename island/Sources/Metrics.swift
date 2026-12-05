@@ -158,6 +158,8 @@ enum Springs {
     static let contentInteraction = (damping: 1.0, response: 0.3974)     // centerHUD.interaction.contentInteractionSpring
     static let momentaryArrivalResponseScale = 0.6                       // centerHUD.transitionPolicy
     static let momentaryDepartureResponseScale = 1.0
+    static let longPressDuration = 0.2                                   // centerHUD.interaction.longPressDuration
+    static let longPressExpansionResponseScale = 0.78                    // 27.3 longPress expansion responseScale (0.30 s)
     /// centerHUD.settling.collisionProgress: throughInert starts its fromInert leg once the toInert leg passes this
     /// (Begin.afterProgress, written at 0x100186b60).
     static let collisionProgress = 0.9668

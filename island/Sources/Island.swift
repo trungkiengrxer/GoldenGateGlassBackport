@@ -108,7 +108,7 @@ struct Tween {
 struct IslandAnimator {
     private var springs: [FluidSpring]
     private var target: [Double]
-    private var targetShape: IslandShape
+    private(set) var targetShape: IslandShape
     private(set) var current: IslandShape
     private(set) var isSettled = true
     var sensorHeight: CGFloat
@@ -236,6 +236,38 @@ enum IslandState {
     }
 }
 
+/// Per-capsule hover spring (27.3 CenterHUDZoneInteractionComponent: primary and adjunct hover independently).
+private struct HoverSpring {
+    var scale = Tween(1), x = Tween(0), y = Tween(0)
+    private(set) var active = false
+
+    mutating func update(active: Bool, frame: CGRect, pointer: CGPoint?, metrics: HoverMetrics) {
+        self.active = active && metrics.scale > 1
+        let c = Springs.contentInteraction
+        let o = (active ? pointer.map { lean(pointer: $0, in: frame, maximum: metrics.lean) } : nil) ?? .zero
+        scale.set(active ? Double(metrics.scale) : 1, response: c.response, damping: c.damping)
+        x.set(Double(o.x), response: c.response, damping: c.damping)
+        y.set(Double(o.y), response: c.response, damping: c.damping)
+    }
+
+    mutating func step(_ dt: Double) -> Bool {
+        let s = scale.step(dt), dx = x.step(dt), dy = y.step(dt)
+        return s && dx && dy
+    }
+
+    func apply(to shape: IslandShape) -> IslandShape {
+        hovered(shape, scale: CGFloat(scale.value), offset: CGPoint(x: x.value, y: y.value))
+    }
+
+    func contains(_ p: CGPoint, shape: IslandShape, metrics: HoverMetrics, allowRim: Bool) -> Bool {
+        let rim = allowRim && active
+        let dx = rim ? (metrics.scale - 1) * shape.frame.width / 2 + metrics.lean.x : 0
+        let dy = rim ? (metrics.scale - 1) * shape.frame.height / 2 + metrics.lean.y : 0
+        let bounds = IslandShape(frame: shape.frame.insetBy(dx: -dx, dy: -dy), cornerRadius: shape.cornerRadius + max(dx, dy))
+        return islandPath(bounds).contains(p)
+    }
+}
+
 /// Non-activating panel at the top center of a screen, above the menu bar and below menus. The inert state is the
 /// sensor-sized idle pill (like the PROLED hardware island), hidden with IdleHide once settled there
 /// unless GGIsland.showWhenIdle is set.
@@ -287,7 +319,7 @@ final class IslandPanel: NSPanel {
     private var front = ContentLayer(), back = ContentLayer()   // front: incoming, back: outgoing
     private var animator: IslandAnimator
     private var fade = Tween(1)
-    private var hoverScale = Tween(1), leanX = Tween(0), leanY = Tween(0)
+    private var primaryHover = HoverSpring(), adjHover = HoverSpring()
     private var panX = Tween(0), panY = Tween(0)
     private var keyLineAlpha = Tween(0), shadowAlpha = Tween(0)
     /// User hide when idle (IdleHide): whether the black fill is hidden or hiding, and the time since that last changed.
@@ -310,7 +342,7 @@ final class IslandPanel: NSPanel {
     private var mitosis = false
     private var mitosisProgress = Tween(1)
     /// throughInert second leg: boundary timeline, independent of the primary's interrupted geometry.
-    private var pending: (state: IslandState, momentary: Bool, boundary: Tween)?
+    private var pending: (state: IslandState, momentary: Bool, responseScale: Double?, boundary: Tween)?
     private var shown: IslandState = .inert   // last state passed to show, re-laid out when the privacy indicator changes
     /// Privacy indicator dot, fixed on screen at the sensor's maxX + 6 (WindowServer draws it there on 27.3).
     private let privacyDot = CALayer()
@@ -327,8 +359,7 @@ final class IslandPanel: NSPanel {
     var currentShape: IslandShape { animator.current }
     /// What is on screen: the current shape with pan rubberbanding, hover scale, and lean applied.
     var displayedShape: IslandShape {
-        let base = panned(animator.current, sensor: geometry.sensor).shape
-        return hovered(base, scale: CGFloat(hoverScale.value), offset: CGPoint(x: leanX.value, y: leanY.value))
+        primaryHover.apply(to: panned(animator.current, sensor: geometry.sensor).shape)
     }
 
     convenience init(screen: NSScreen) {
@@ -475,12 +506,12 @@ final class IslandPanel: NSPanel {
     /// `throughInert`: another element replaces the shown one (CenterHUDPrimaryZoneTransitionConfiguration.throughInert
     /// { from, to, waypoint }): collapse to the inert pill, then grow into `state` once the collapse passes
     /// Springs.collisionProgress [V mode and value, I when the resolver picks it: a different primary element].
-    func show(_ state: IslandState, momentary: Bool = false, throughInert: Bool) {
-        guard throughInert, zone != .inert else { return show(state, momentary: momentary) }
-        present(.inert, momentary: false)
+    func show(_ state: IslandState, momentary: Bool = false, throughInert: Bool, responseScale: Double? = nil) {
+        guard throughInert, zone != .inert else { return show(state, momentary: momentary, responseScale: responseScale) }
+        present(.inert, momentary: false, responseScale: nil)
         var boundary = Tween(0)
         boundary.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
-        pending = (state, momentary, boundary)
+        pending = (state, momentary, responseScale, boundary)
     }
 
     /// Shape, anchored views and zone of a state. Anchors are edge-relative, so they hold when only the shape changes.
@@ -511,16 +542,19 @@ final class IslandPanel: NSPanel {
         }
     }
 
-    func show(_ state: IslandState, momentary: Bool = false) { present(state, momentary: momentary) }
+    func show(_ state: IslandState, momentary: Bool = false, responseScale: Double? = nil) {
+        present(state, momentary: momentary, responseScale: responseScale)
+    }
 
-    private func present(_ state: IslandState, momentary: Bool) {
+    private func present(_ state: IslandState, momentary: Bool, responseScale: Double?) {
         pending = nil
         shown = state
         let (target, views, z) = layout(state)
         zone = z
         if case .expanded(let t) = zone { expandedType = t } else { expandedType = nil }
         let t = Springs.transition
-        let response = t.response * (momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale)
+        let scale = responseScale ?? (momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale)
+        let response = t.response * scale
         panX.set(0, response: response, damping: t.damping)
         panY.set(0, response: response, damping: t.damping)
         let s = zone.shadow
@@ -556,14 +590,14 @@ final class IslandPanel: NSPanel {
             fade = Tween(0)
             fade.set(1, response: response, damping: t.damping)
         }
-        let current = animator.current
+        let current = animator.current, targetChanged = target.frame != animator.targetFrame
         animator.setTarget(target, response: response, damping: t.damping)
         if let view = state.adjunctView { divide(view, primary: target, current: current, response: response) }
         else {
             pendingAdjunct = nil
             recombine(primary: target, current: current, response: response)
         }
-        updateHover()
+        updateHover(allowRim: !targetChanged)
         wake()
     }
 
@@ -677,9 +711,11 @@ final class IslandPanel: NSPanel {
     private func relayout() {
         if case .expanded = zone { return }
         let target = layout(shown).target, t = Springs.transition, current = animator.current
+        let targetChanged = target.frame != animator.targetFrame
         animator.setTarget(target, response: t.response, damping: t.damping)
         if let view = shown.adjunctView { divide(view, primary: target, current: current, response: t.response) }
         setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
+        updateHover(allowRim: !targetChanged)
         wake()
     }
 
@@ -718,13 +754,24 @@ final class IslandPanel: NSPanel {
         link.isPaused = false
     }
 
-    /// Hover scale and lean toward the pointer (centerHUD.interaction, contentInteractionSpring).
-    private func updateHover() {
-        let m = hoverMetrics(zone), c = Springs.contentInteraction
-        let o = pointer.map { lean(pointer: $0, in: animator.targetFrame, maximum: m.lean) } ?? .zero
-        hoverScale.set(pointer == nil ? 1 : Double(m.scale), response: c.response, damping: c.damping)
-        leanX.set(Double(o.x), response: c.response, damping: c.damping)
-        leanY.set(Double(o.y), response: c.response, damping: c.damping)
+    /// Hover scale and lean toward the pointer per capsule (centerHUD.interaction, contentInteractionSpring).
+    private func updateHover(allowRim: Bool = true) {
+        let target = animator.targetShape, m = hoverMetrics(zone)
+        let primaryActive = pointer.map { primaryHover.contains($0, shape: target, metrics: m, allowRim: allowRim) } ?? false
+        primaryHover.update(active: primaryActive, frame: target.frame, pointer: pointer, metrics: m)
+
+        let adjTarget: IslandShape? = adjunct.flatMap { a in
+            guard !a.leaving else { return nil }
+            let base = geometry.adjunct(after: target, content: a.motion.content)
+            let shift = primaryHover.apply(to: target).frame.maxX - target.frame.maxX
+            return IslandShape(frame: base.frame.offsetBy(dx: shift, dy: 0), cornerRadius: base.cornerRadius)
+        }
+        // Adjunct uses compact/minimal interaction metrics (adjunctHoverScale 1.05, adjunctHoverLean (2, 1)).
+        let adjMetrics = hoverMetrics(.minimal)
+        let adjActive = !primaryActive && (pointer.flatMap { p in
+            adjTarget.map { adjHover.contains(p, shape: $0, metrics: adjMetrics, allowRim: allowRim) }
+        } ?? false)
+        adjHover.update(active: adjActive, frame: adjTarget?.frame ?? .zero, pointer: pointer, metrics: adjMetrics)
     }
 
     @objc private func tick(_ l: CADisplayLink) {
@@ -740,11 +787,13 @@ final class IslandPanel: NSPanel {
         if var p = pending {
             _ = p.boundary.step(dt)
             pending = p
-            if p.boundary.value >= Springs.collisionProgress { show(p.state, momentary: p.momentary) }
+            if p.boundary.value >= Springs.collisionProgress {
+                show(p.state, momentary: p.momentary, responseScale: p.responseScale)
+            }
         }
         setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
         hideTime = min(hideTime + dt, IdleHide.duration)
-        let tweens = [fade.step(dt), hoverScale.step(dt), leanX.step(dt), leanY.step(dt),
+        let tweens = [fade.step(dt), primaryHover.step(dt), adjHover.step(dt),
                       panX.step(dt), panY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
                       front.scale.step(dt), back.scale.step(dt), mitosisProgress.step(dt), hideTime >= IdleHide.duration]
         var adjunctSettled = true
@@ -762,6 +811,7 @@ final class IslandPanel: NSPanel {
                 if let next = pendingAdjunct {
                     divide(next.view, primary: layout(shown).target,
                            current: shape, response: next.response)
+                    updateHover(allowRim: false)
                     adjunctSettled = false
                 }
             }
@@ -781,8 +831,8 @@ final class IslandPanel: NSPanel {
         CATransaction.setDisableActions(true)
         let local = IslandShape(frame: shape.frame.offsetBy(dx: -frame.minX, dy: -frame.minY), cornerRadius: shape.cornerRadius)
         let (panLocal, panBlur) = panned(local, sensor: geometry.sensor.offsetBy(dx: -frame.minX, dy: -frame.minY))
-        let k = CGFloat(hoverScale.value), offset = CGPoint(x: leanX.value, y: leanY.value)
-        let shown = hovered(panLocal, scale: k, offset: offset)
+        let k = CGFloat(primaryHover.scale.value), offset = CGPoint(x: primaryHover.x.value, y: primaryHover.y.value)
+        let shown = primaryHover.apply(to: panLocal)
         let path = islandPath(shown)
         // IdleHide shrinks the black fill only: the key line and shadow are already 0 when idle, and the 1 pt capture
         // view must stay as it is to keep the key line backdrop alive.
@@ -790,12 +840,13 @@ final class IslandPanel: NSPanel {
         let w = sf.width * f.w, h = sf.height * f.h
         var fill = f == (1, 1) ? path
             : islandPath(IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2))
-        // Adjunct capsule: drawn in the same black fill and key line, no hover transform of its own [I].
+        // Adjunct capsule: keeps interContainerPadding past primary's hovered trailing edge, with its own hover transform.
+        let primaryHoverShiftX = shown.frame.maxX - panLocal.frame.maxX
         let adj = adjunct.map { a -> IslandShape in
-            let s = a.motion.shape(primary: shape, in: geometry)   // follows the unhovered primary
-            var af = s.frame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            let s = a.motion.shape(primary: shape, in: geometry)
+            var af = s.frame.offsetBy(dx: -frame.minX + primaryHoverShiftX, dy: -frame.minY)
             if abs(panX.value) > 0.01 { af = PanLayout.adjunct(resting: af, deltaX: panX.value) }
-            return IslandShape(frame: af, cornerRadius: s.cornerRadius)
+            return adjHover.apply(to: IslandShape(frame: af, cornerRadius: s.cornerRadius))
         }
         var hit = path
         if let adj {
@@ -838,7 +889,7 @@ final class IslandPanel: NSPanel {
             a.view.setFrameOrigin(CGPoint(x: adj.frame.midX - s.width / 2, y: adj.frame.midY - s.height / 2))
             a.view.alphaValue = p
             a.view.wantsLayer = true
-            let scale = a.motion.contentScale
+            let scale = a.motion.contentScale * CGFloat(adjHover.scale.value)
             a.view.layer?.setAffineTransform(CGAffineTransform(translationX: s.width * (1 - scale) / 2,
                                                               y: s.height * (1 - scale) / 2).scaledBy(x: scale, y: scale))
             let blur = (1 - p) * contentBlurRadius
@@ -881,6 +932,13 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    func containsHit(windowPoint: NSPoint) -> Bool {
+        island.hitPath?.contains(island.convert(windowPoint, from: nil)) == true
+    }
+    func containsHit(screenPoint: NSPoint) -> Bool {
+        containsHit(windowPoint: convertPoint(fromScreen: screenPoint))
+    }
+
     fileprivate func clicked() { onClick?() }
     fileprivate func pointerMoved(_ inside: Bool, at windowPoint: NSPoint) {
         let wasInside = pointer != nil
@@ -913,6 +971,7 @@ private final class IslandView: NSView {
     weak var panel: IslandPanel?
     var hitPath: CGPath?
     private var inside = false
+    private var pressOrigin: NSPoint?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -933,9 +992,19 @@ private final class IslandView: NSView {
     override func mouseExited(with event: NSEvent) {
         if inside { inside = false; panel?.pointerMoved(false, at: event.locationInWindow) }
     }
-    override func mouseDown(with event: NSEvent) { panel?.clicked(); panel?.dragged(event.locationInWindow, .began, timestamp: event.timestamp) }
+    override func mouseDown(with event: NSEvent) {
+        pressOrigin = event.locationInWindow
+        panel?.dragged(event.locationInWindow, .began, timestamp: event.timestamp)
+    }
     override func mouseDragged(with event: NSEvent) { panel?.dragged(event.locationInWindow, .changed, timestamp: event.timestamp) }
-    override func mouseUp(with event: NSEvent) { panel?.dragged(event.locationInWindow, .ended, timestamp: event.timestamp) }
+    override func mouseUp(with event: NSEvent) {
+        let origin = pressOrigin
+        pressOrigin = nil
+        let moved = origin.map { hypot(event.locationInWindow.x - $0.x, event.locationInWindow.y - $0.y) } ?? 0
+        let insideHit = hitPath?.contains(convert(event.locationInWindow, from: nil)) == true
+        panel?.dragged(event.locationInWindow, .ended, timestamp: event.timestamp)
+        if moved < PanMetrics.startSideDeadZone, insideHit { panel?.clicked() }
+    }
     override func scrollWheel(with event: NSEvent) {
         panel?.scrolled(event)
     }

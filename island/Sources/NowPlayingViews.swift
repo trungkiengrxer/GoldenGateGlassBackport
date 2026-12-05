@@ -22,6 +22,8 @@ func colorMatrixFailure(symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
 
 private let colorMatrixAvailable = colorMatrixFailure() == nil
 
+enum NowPlayingExpandedTapAction: Equatable { case openApp(String?), collapse, ignore }
+
 enum NowPlayingMetrics {
     // Compact leading: NowPlayingLeadingActivitySurface.body 0x2a166ac4c (values for a non-zero obstruction).
     static let compactArtwork: CGFloat = 20, compactArtworkPadding: CGFloat = 4, compactArtworkRadius: CGFloat = 5
@@ -78,6 +80,13 @@ enum NowPlayingMetrics {
     // 40 = 0.8 x 50 about the same centre (41, 41); XWXKHTb6o3w 703.47 s 50.7; Apple's image 50.7. [?] The solo frame
     // literal is 55 (first / multiple 42, radius 12 / 7) at 0x2a166e378; what turns it into 50 is not read.
     static let artwork: CGFloat = 50, artworkRadius: CGFloat = 12
+    static let artworkFrame = CGRect(x: margin, y: margin, width: artwork, height: artwork)
+    static func expandedTapAction(at point: CGPoint, bundleID: String?, lockMode: LockScreenMode) -> NowPlayingExpandedTapAction {
+        if artworkFrame.contains(point) {
+            return LockScreenPolicy.allowsAction(.openApp, mode: lockMode) ? .openApp(bundleID) : .ignore
+        }
+        return .collapse
+    }
     static let appIcon: CGFloat = 16, appIconOffset: CGFloat = 2         // 0x2a166f074 (16, 16), (2, 2) [I placement]
     /// AppIcon(AppIconViewModel(appBundleIdentifier:)) overlays the artwork, but no footage of Apple Music shows it
     /// (drlYGnbWurM, XWXKHTb6o3w, Apple's image). [?] The condition is not read: hidden for Music only.
@@ -440,6 +449,7 @@ final class NowPlayingModel: ObservableObject {
     @Published private(set) var skipCount: [NowPlayingCommand: Int] = [:]
 
     func press(_ c: NowPlayingCommand) { pressed = c }
+    func cancelPress() { pressed = nil }
 
     /// Ends a press; returns the command to send (LongPressingButton fires the tap on release).
     func release(now: Date = Date()) -> NowPlayingCommand? {

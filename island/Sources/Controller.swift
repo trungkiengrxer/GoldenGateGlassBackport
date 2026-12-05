@@ -253,6 +253,56 @@ enum SwipePolicy {
     }
 }
 
+/// Disambiguates 0.2s press-and-hold expansion from quick click release and horizontal pan drags.
+struct PressHoldState<Target: Equatable> {
+    private(set) var target: Target?
+    private(set) var hasFired = false
+    private var startPoint: CGPoint = .zero
+    private var generation: UInt64 = 0
+
+    mutating func begin(target: Target?, at point: CGPoint) -> UInt64? {
+        cancel()
+        guard let target else { return nil }
+        generation &+= 1
+        self.target = target
+        self.startPoint = point
+        return generation
+    }
+
+    mutating func updateMove(to point: CGPoint, inside: Bool, deadZone: Double = PanMetrics.startSideDeadZone) {
+        guard target != nil, !hasFired else { return }
+        if !inside || hypot(Double(point.x - startPoint.x), Double(point.y - startPoint.y)) >= deadZone {
+            cancel()
+        }
+    }
+
+    mutating func fire(generation: UInt64) -> Target? {
+        guard self.generation == generation, let target, !hasFired else { return nil }
+        hasFired = true
+        return target
+    }
+
+    mutating func end() -> Bool {
+        let fired = hasFired
+        cancel()
+        return fired
+    }
+
+    mutating func cancel() {
+        target = nil
+        hasFired = false
+        startPoint = .zero
+        generation &+= 1
+    }
+}
+
+/// 27.3 CenterHUDRootStateMachineComponent.Output.armsOutsideClickDismissal: expanded content collapses on outside clicks.
+enum OutsideClickDismissal {
+    static func shouldArm(isPassiveOrLiveExpanded: Bool, isFocusExpanded: Bool) -> Bool {
+        isPassiveOrLiveExpanded || isFocusExpanded
+    }
+}
+
 struct SwipeContext<Element: SwipeHideable> {
     let zone: SwipeZone
     let primary: Element?
@@ -260,6 +310,19 @@ struct SwipeContext<Element: SwipeHideable> {
     let eligibleRaw: Set<Element>
     let lockEligible: Set<Element>
     let isRTL: Bool
+    let isPointInsideTarget: Bool
+
+    init(zone: SwipeZone, primary: Element?, isInteractiveControlHit: Bool,
+         eligibleRaw: Set<Element>, lockEligible: Set<Element>, isRTL: Bool,
+         isPointInsideTarget: Bool = true) {
+        self.zone = zone
+        self.primary = primary
+        self.isInteractiveControlHit = isInteractiveControlHit
+        self.eligibleRaw = eligibleRaw
+        self.lockEligible = lockEligible
+        self.isRTL = isRTL
+        self.isPointInsideTarget = isPointInsideTarget
+    }
 }
 
 enum SwipeOutcome<Element: Hashable>: Equatable {
@@ -283,11 +346,25 @@ struct SwipeInteractionState<Element: SwipeHideable> {
     private var lastTime: Double = 0
     private var owningInteractive = false
     private var engagedPan = false
+    private var latchedPrimary: Element?
+    private var latchedZone: SwipeZone?
 
     private var scrollTracker: PanTracker?
     private var scrollDelta: CGPoint = .zero
     private var scrollLastTime: Double = 0
     private var scrollActive = false
+    private var scrollLatchedPrimary: Element?
+    private var scrollLatchedZone: SwipeZone?
+
+    mutating func cancelDirect() {
+        startPoint = nil
+        lastPoint = nil
+        tracker = nil
+        owningInteractive = false
+        engagedPan = false
+        latchedPrimary = nil
+        latchedZone = nil
+    }
 
     mutating func handleDirect(phase: Phase, pointX: Double, pointY: Double, timestamp: Double,
                                context: SwipeContext<Element>) -> SwipeOutcome<Element> {
@@ -299,6 +376,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             startPoint = CGPoint(x: pointX, y: pointY)
             lastPoint = startPoint
             lastTime = timestamp
+            latchedPrimary = context.primary
+            latchedZone = context.zone
             guard !owningInteractive else { return .interactive }
             let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
             tracker = cap == .none ? nil : PanTracker(source: .direct, isRTL: context.isRTL)
@@ -321,11 +400,21 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             return .panning(t.visualTranslation)
 
         case .ended:
-            defer { startPoint = nil; lastPoint = nil; tracker = nil; owningInteractive = false; engagedPan = false }
+            let activeZone = latchedZone ?? context.zone
+            let activePrimary = latchedPrimary ?? context.primary
+            defer { cancelDirect() }
             if owningInteractive { return .interactive }
-            guard engagedPan, let t = tracker else { return .tap }
-            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
-            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: context)
+            // Suppress tap when cursor left the pill vertically without engaging a pan; inert cannot tap either.
+            guard engagedPan, let t = tracker else {
+                guard startPoint != nil, context.isPointInsideTarget else { return .none }
+                return .tap
+            }
+            let cap = SwipePolicy.capability(for: activeZone, element: activePrimary, hasHidden: !hidden.isEmpty)
+            let latchedContext = SwipeContext(zone: activeZone, primary: activePrimary,
+                                              isInteractiveControlHit: context.isInteractiveControlHit,
+                                              eligibleRaw: context.eligibleRaw, lockEligible: context.lockEligible,
+                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget)
+            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: latchedContext)
         }
     }
 
@@ -337,6 +426,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             scrollActive = false
             scrollDelta = .zero
             scrollLastTime = timestamp
+            scrollLatchedPrimary = context.primary
+            scrollLatchedZone = context.zone
             let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
             scrollTracker = cap == .none ? nil : PanTracker(source: .indirect, isRTL: context.isRTL)
             return .none
@@ -358,10 +449,16 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             return .panning(t.visualTranslation)
         }
         if isEnded {
-            defer { scrollActive = false; scrollDelta = .zero; scrollTracker = nil }
+            let activeZone = scrollLatchedZone ?? context.zone
+            let activePrimary = scrollLatchedPrimary ?? context.primary
+            defer { scrollActive = false; scrollDelta = .zero; scrollTracker = nil; scrollLatchedPrimary = nil; scrollLatchedZone = nil }
             guard scrollActive, let t = scrollTracker else { return .none }
-            let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
-            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: context)
+            let cap = SwipePolicy.capability(for: activeZone, element: activePrimary, hasHidden: !hidden.isEmpty)
+            let latchedContext = SwipeContext(zone: activeZone, primary: activePrimary,
+                                              isInteractiveControlHit: context.isInteractiveControlHit,
+                                              eligibleRaw: context.eligibleRaw, lockEligible: context.lockEligible,
+                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget)
+            return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: latchedContext)
         }
         return .none
     }
