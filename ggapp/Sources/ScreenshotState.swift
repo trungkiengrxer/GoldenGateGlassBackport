@@ -92,11 +92,78 @@ enum ScreenshotNativeState {
               method(session, "stopRecording", "v16@0:8") else { return nil }
         return session
     }
+    static func statusItem(_ session: NSObject) -> NSObject? {
+        field(session, "statusItem") as? NSObject
+    }
+
+    static func statusItemCompatibilityFailure(classes: (String) -> AnyClass? = NSClassFromString) -> String? {
+        guard let cls = classes("NSStatusItem") else { return "missing class NSStatusItem" }
+        for (sel, enc) in [("_setHidden:", "v20@0:8c16"), ("_isHidden", "c16@0:8")] {
+            guard let m = class_getInstanceMethod(cls, NSSelectorFromString(sel)),
+                  let actual = method_getTypeEncoding(m), String(cString: actual) == enc else {
+                return "missing or wrong encoding NSStatusItem.\(sel)"
+            }
+        }
+        return nil
+    }
+
     static func read(_ delegate: Any) -> ScreenshotState? {
         if let session = session(delegate), let time = session.value(forKey: "recordedTime") as? Double {
             let creation = field(session, "screenRecording").flatMap { field($0, "creationDate") as? Double }
             return recording(elapsed: time, creationDate: creation, now: Date.timeIntervalSinceReferenceDate)
         }
         return countdown(delegate)
+    }
+}
+
+/// Hides ScreenRecordingSession's legacy Menu Bar status item while the Island displays Screen Recording,
+/// using AppKit's transient _setHidden: flag without touching persistent defaults.
+@MainActor
+final class ScreenshotStatusItemHider {
+    private typealias SetHiddenFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+    private typealias IsHiddenFn = @convention(c) (AnyObject, Selector) -> ObjCBool
+
+    private let supported: Bool
+    private weak var hiddenItem: NSObject?
+
+    init(statusItemClass: AnyClass? = NSClassFromString("NSStatusItem")) {
+        self.supported = ScreenshotNativeState.statusItemCompatibilityFailure(classes: { _ in statusItemClass }) == nil
+    }
+
+    func update(session: NSObject?, active: Bool) {
+        guard supported else { return }
+        guard active else {
+            restore()
+            return
+        }
+        guard let item = session.flatMap(ScreenshotNativeState.statusItem),
+              ScreenshotNativeState.method(item, "_setHidden:", "v20@0:8c16"),
+              ScreenshotNativeState.method(item, "_isHidden", "c16@0:8") else { return }
+        if hiddenItem !== item {
+            restore()
+            if isHidden(item) { return }   // already hidden before Island took over; preserve state
+            hiddenItem = item
+            setHidden(item, true)
+        } else if !isHidden(item) {
+            setHidden(item, true)
+        }
+    }
+
+    private func restore() {
+        guard let item = hiddenItem else { return }
+        hiddenItem = nil
+        setHidden(item, false)
+    }
+
+    private func isHidden(_ item: AnyObject) -> Bool {
+        let sel = NSSelectorFromString("_isHidden")
+        guard let cls = object_getClass(item), let m = class_getInstanceMethod(cls, sel) else { return true }
+        return unsafeBitCast(method_getImplementation(m), to: IsHiddenFn.self)(item, sel).boolValue
+    }
+
+    private func setHidden(_ item: AnyObject, _ hidden: Bool) {
+        let sel = NSSelectorFromString("_setHidden:")
+        guard let cls = object_getClass(item), let m = class_getInstanceMethod(cls, sel) else { return }
+        unsafeBitCast(method_getImplementation(m), to: SetHiddenFn.self)(item, sel, ObjCBool(hidden))
     }
 }

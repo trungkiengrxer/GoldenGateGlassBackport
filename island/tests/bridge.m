@@ -48,6 +48,25 @@ static void rec(NSArray *a) { [originals addObject:a]; }
 - (void)showLowBattery:(double)b;
 @end
 
+extern BOOL gg_island_suppress_user_notification(id request) __attribute__((weak_import));
+extern void gg_island_hook_user_notifications_class(Class cls) __attribute__((weak_import));
+
+@interface FakeUNRequest : NSObject
+@property (copy) NSString *identifier;
+@end
+@implementation FakeUNRequest
+@end
+static int unForwarded, unCompleted;
+@interface FakeUNUserNotificationCenter : NSObject
+- (void)addNotificationRequest:(id)request withCompletionHandler:(void (^)(NSError *error))completionHandler;
+@end
+@implementation FakeUNUserNotificationCenter
+- (void)addNotificationRequest:(id)request withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    unForwarded++;
+    if (completionHandler) completionHandler(nil);
+}
+@end
+
 @implementation _TtC16ControlCenterApp19SystemBannerService
 - (void)showImage:(long long)i onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f { rec(@[@(i), @(d), @(p), @(f)]); }
 - (void)showImage:(long long)i onDisplayID:(unsigned int)d priority:(unsigned int)p msecUntilFade:(unsigned int)f withText:(id)t { rec(@[@(i), @(d), @(p), @(f), t]); }
@@ -193,6 +212,31 @@ int main(void) {
             suppressOn = NO;
             [banner orderFrontRegardless];
             expect(blocked && bannerFronts == 1, @"bannerWindowSuppressed");
+
+            // displayBrightness and volume must respect gg_island_should_forward just like keyboard/chiclets.
+            gg_island_should_forward = forwardNothing;
+            [originals removeAllObjects]; [events removeAllObjects];
+            [s showDisplayBrightness:1 value:0.5 max:1 isEnabled:YES];
+            expect(originals.count == 0 && events.count == 1, @"displayBrightnessNotForwardedWhenConsumed");
+            [originals removeAllObjects]; [events removeAllObjects];
+            [s showVolume:0.5 max:1 isEnabled:YES];
+            expect(originals.count == 0 && events.count == 1, @"volumeNotForwardedWhenConsumed");
+            gg_island_should_forward = NULL;
+
+            // ControlCenter low-battery UNUserNotification must be suppressed while invoking completionHandler.
+            if (gg_island_hook_user_notifications_class) {
+                gg_island_hook_user_notifications_class([FakeUNUserNotificationCenter class]);
+            }
+            FakeUNUserNotificationCenter *unCenter = [FakeUNUserNotificationCenter new];
+            FakeUNRequest *lowBatReq = [FakeUNRequest new];
+            lowBatReq.identifier = @"com.apple.controlcenter.notifications.low-battery";
+            FakeUNRequest *otherReq = [FakeUNRequest new];
+            otherReq.identifier = @"com.apple.controlcenter.notifications.other";
+            unForwarded = 0; unCompleted = 0;
+            [unCenter addNotificationRequest:lowBatReq withCompletionHandler:^(NSError *err) { (void)err; unCompleted++; }];
+            expect(unForwarded == 0 && unCompleted == 1, @"lowBatteryUserNotificationSuppressed");
+            [unCenter addNotificationRequest:otherReq withCompletionHandler:^(NSError *err) { (void)err; unCompleted++; }];
+            expect(unForwarded == 1 && unCompleted == 2, @"otherUserNotificationForwarded");
         }
 
         // Focus: the bridge registers an observer on the main queue after launch (26.6 Focus banners are internal Swift

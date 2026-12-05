@@ -1,5 +1,22 @@
 import AppKit
 
+@MainActor
+private final class FakeStatusItem: NSObject {
+    var hidden = false
+    var setHiddenCalls: [Bool] = []
+    @objc func _setHidden(_ flag: Bool) {
+        setHiddenCalls.append(flag)
+        hidden = flag
+    }
+    @objc func _isHidden() -> Bool { hidden }
+}
+@MainActor
+private final class FakeRecordingSession: NSObject {
+    @objc var recordedTime = 12.0
+    @objc var canStopRecording = true
+    @objc var statusItem: FakeStatusItem? = FakeStatusItem()
+    @objc func stopRecording() {}
+}
 private struct Style { var forVideo = true }
 private struct ToolbarModel {
     var _style = Style()
@@ -68,6 +85,21 @@ private final class ToolbarAXNode: NSObject {
         content.setAccessibilityChildren([cancel])
         delegate.interactiveSession?.toolbar?.viewModel._showTimerCountdown = false
         check(ScreenshotNativeState.cancelButton(delegate) == nil, "cancelCannotActivateConfiguredTimer")
+
+        let session = FakeRecordingSession()
+        check(ScreenshotNativeState.statusItem(session) === session.statusItem, "readsStatusItemFromSession")
+        let hider = ScreenshotStatusItemHider(statusItemClass: FakeStatusItem.self)
+        hider.update(session: session, active: true)
+        check(session.statusItem?.hidden == true, "hidesMenuBarStatusItemWhileRecording")
+        hider.update(session: session, active: false)
+        check(session.statusItem?.hidden == false, "restoresMenuBarStatusItemAfterRecording")
+        let preHidden = FakeStatusItem()
+        preHidden.hidden = true
+        session.statusItem = preHidden
+        hider.update(session: session, active: true)
+        hider.update(session: session, active: false)
+        check(preHidden.hidden == true, "preservesPreHiddenStatusItem")
+        check(ScreenshotNativeState.statusItemCompatibilityFailure() == nil, "hostNSStatusItemABIValid")
         exit(failures == 0 ? 0 : 1)
     }
 }

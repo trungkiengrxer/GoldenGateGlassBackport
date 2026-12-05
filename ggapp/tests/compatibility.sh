@@ -138,4 +138,23 @@ env GG_PREFS=$t/prefs.plist GG_HOME=$t/disabled DYLD_INSERT_LIBRARIES=$b/GGApp.d
 grep -q '^GGAPP:inactive:disabled$' $t/out && ok 'global disable stays inactive' || bad 'global disable'
 grep -q ' feature ' $t/disabled/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \
     && bad 'global disable emitted feature rows' || ok 'global disable omits feature rows'
+defaults delete $t/prefs.plist GGApp.disable
+# Log level modes: standard omits verbose hook chatter, verbose includes it, errors logs only failures.
+grep -q 'traffic lights: hooked' $t/25G72/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \
+    && bad 'standard log level leaked verbose hook chatter' || ok 'standard log level omits verbose hook chatter'
+defaults write $t/prefs.plist GGApp.logLevel -string verbose
+env GG_PREFS=$t/prefs.plist GG_HOME=$t/verbose DYLD_INSERT_LIBRARIES=$b/GGApp.dylib \
+    $t/Host.app/Contents/MacOS/host > $t/out 2>$t/err
+grep -q 'traffic lights: hooked' $t/verbose/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \
+    && ok 'verbose log level records hook diagnostics' || bad 'verbose log level missing hook diagnostics'
+defaults write $t/prefs.plist GGApp.logLevel -string errors
+env GG_PREFS=$t/prefs.plist GG_HOME=$t/errors-ok DYLD_INSERT_LIBRARIES=$b/GGApp.dylib \
+    $t/Host.app/Contents/MacOS/host > $t/out 2>$t/err
+[[ ! -s $t/errors-ok/Library/Logs/GoldenGate/ggapp.log ]] \
+    && ok 'errors log level stays silent on healthy launch' || bad 'errors log level logged healthy launch'
+env GG_PREFS=$t/prefs.plist GG_HOME=$t/errors-fail GG_FAIL_CLASS=NSToolbarPlatterView \
+    DYLD_INSERT_LIBRARIES=$t/fault.dylib:$b/GGApp.dylib $t/Host.app/Contents/MacOS/host > $t/out 2>$t/err
+grep -q ' feature toolbarPress=off (' $t/errors-fail/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \
+    && ! grep -q '=on ' $t/errors-fail/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \
+    && ok 'errors log level records failures without ok rows' || bad 'errors log level failure filtering'
 exit $fail

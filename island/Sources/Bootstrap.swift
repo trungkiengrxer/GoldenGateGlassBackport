@@ -7,19 +7,52 @@ import SwiftUI
 import notify
 import os
 
+private let ggLogLock = NSLock()
+private var ggLastFeatureLog: [String: String] = [:]
+
+private func ggIslandErrorsOnlyLog() -> Bool {
+    if let path = ProcessInfo.processInfo.environment["GG_PREFS"],
+       let raw = (NSDictionary(contentsOfFile: path) as? [String: Any])?["GGApp.logLevel"] as? String {
+        return raw.lowercased() == "errors"
+    }
+    if let raw = CFPreferencesCopyValue("GGApp.logLevel" as CFString, kCFPreferencesAnyApplication,
+                                        kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? String {
+        return raw.lowercased() == "errors"
+    }
+    return false
+}
+
 /// One status file shared by the ObjC bridge and Swift host; diagnostics keep their existing os_log paths.
 @_cdecl("gg_island_log_feature")
 public func ggIslandLogFeature(_ name: UnsafePointer<CChar>, _ failure: UnsafePointer<CChar>?) {
+    let key = String(cString: name)
+    let reason = failure.map { String(cString: $0) } ?? "checks passed"
+    if ggIslandErrorsOnlyLog() && (failure == nil || reason.contains("disabled in settings")) { return }
     let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
     let directory = home + "/Library/Logs/GoldenGate"
+    let path = directory + "/ggisland.log"
+    let state = "\(failure == nil ? "on" : "off") (\(reason))"
+    let cacheKey = "\(path)|\(key)"
+    ggLogLock.lock()
+    defer { ggLogLock.unlock() }
+    var st = stat()
+    if stat(path, &st) != 0 {
+        ggLastFeatureLog = ggLastFeatureLog.filter { !$0.key.hasPrefix(path + "|") }
+    } else {
+        if ggLastFeatureLog[cacheKey] == state { return }
+        if st.st_size >= 512 * 1024 {
+            _ = rename(path, path + ".1")
+            ggLastFeatureLog = ggLastFeatureLog.filter { !$0.key.hasPrefix(path + "|") }
+        }
+    }
     try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-    let fd = open(directory + "/ggisland.log", O_WRONLY | O_CREAT | O_APPEND, 0o600)
+    let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
     guard fd >= 0 else { return }
     defer { close(fd) }
     let date = (Date() as NSDate).description
-    let reason = failure.map { String(cString: $0) } ?? "checks passed"
-    let row = "\(date) [\(getpid())] feature \(String(cString: name))=\(failure == nil ? "on" : "off") (\(reason))\n"
+    let row = "\(date) [\(getpid())] feature \(key)=\(state)\n"
     row.withCString { _ = write(fd, $0, row.utf8.count) }
+    ggLastFeatureLog[cacheKey] = state
 }
 
 func ggFeatureLog(_ name: String, _ failure: String?) {
@@ -96,7 +129,9 @@ public func ggIslandStart() {
     sink.pointee = { e, a in
         previousSink?(e, a)
         let event = e as String, args = a as? [Any] ?? []
-        DispatchQueue.main.async { IslandHost.shared?.receive(event, args) }
+        IslandHost.deliverOSD(event: event, args: args) { ev, ar in
+            IslandHost.shared?.receive(ev, ar)
+        }
     }
     // Called on the bridge's XPC thread: decide from event + active display targets cleanly under lock.
     forward.pointee = { e, a in
@@ -257,7 +292,10 @@ final class IslandHost {
     private var airDropTrailing: NSHostingView<AirDropCompactTrailing>?
     private var airDropLeading: NSView?   // drag points arrive in this view's coordinates (first content view)
     private var airDropExpandedView: NSHostingView<AirDropExpandedProgress>?
+    private var airDropExpandedObstruction = CGRect.zero
+    private var airDropExpandedContentHeight: CGFloat?
     private var airDropExpanded = false   // the user clicked the compact activity
+    private var airDropReadyView: NSHostingView<AirDropExpandedReadyForOpen>?
     private var airDropReadySize = CGSize.zero
     private var airDropClear: DispatchWorkItem?
     // Screen recording / camera-mic (MediaStatus.swift / SystemActivities.swift): passive, below AirDrop,
@@ -280,6 +318,16 @@ final class IslandHost {
     private var nowPlayingExpandedView: NSView?   // drag points arrive in primary's coordinates
     private var pendingThrough: Bool?       // throughInert for the next passive show, set by the transition that knows it
     private var swipe = SwipeInteractionState<Passive>()
+    private lazy var menuBarCoordinator: MenuBarCoordinator = {
+        let failure = MenuBarCoordinator.compatibilityFailure()
+        ggFeatureLog("menu-bar-suppression", failure)
+        return MenuBarCoordinator(enabled: failure == nil)
+    }()
+
+    static func deliverOSD(event: String, args: [Any], handler: @escaping (String, [Any]) -> Void) {
+        if Thread.isMainThread { handler(event, args) }
+        else { DispatchQueue.main.async { handler(event, args) } }
+    }
 
     static func descriptors(from screens: [NSScreen], mainDisplayID: CGDirectDisplayID = CGMainDisplayID(),
                             treatSingleAsMain: Bool = false) -> [DisplayDescriptor] {
@@ -426,8 +474,10 @@ final class IslandHost {
         avPanel.onChange = { [weak self] in DispatchQueue.main.async { self?.render() } }
         avPanel.onRefresh = { [weak self] in self?.refreshNativeAV() }
         nativeAVTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
-            self?.faceTimeClient?.refresh()
-            guard let self, self.media.contains(where: { if case .av = $0 { return true }; return false })
+            guard let self else { return }
+            self.faceTimeClient?.refresh()
+            self.syncMenuBar()
+            guard self.media.contains(where: { if case .av = $0 { return true }; return false })
                 || self.mediaMonitor?.screenBundles.isEmpty == false else { return }
             self.refreshNativeAV()
         }
@@ -512,7 +562,7 @@ final class IslandHost {
         render()
     }
 
-    // ponytail: [I] done stays compact 4 s; 27.3 expands with Open (ModernReadyForOpenView), not built yet.
+    /// BannerManager waitingForOpenResponse timeout is 7.0 s (AirDropUI 0x10009d4a0).
     private func airDropChanged(_ p: AirDropProgress?) {
         airDropClear?.cancel()
         if (airDrop == nil) != (p == nil) || p?.isFinished == true {
@@ -523,7 +573,7 @@ final class IslandHost {
         if p?.isFinished == true {
             let c = DispatchWorkItem { [weak self] in self?.airDrop = nil; self?.render() }
             airDropClear = c
-            DispatchQueue.main.asyncAfter(deadline: .now() + IslandController.bannerDuration, execute: c)
+            DispatchQueue.main.asyncAfter(deadline: .now() + AirDropMetrics.readyForOpenDuration, execute: c)
         }
         render()
     }
@@ -534,23 +584,35 @@ final class IslandHost {
     private func renderAirDrop(_ a: AirDropProgress) {
         slider = nil
         if a.isFinished && !inExpose {
-            guard shown != .airDropReady else { return }
+            guard shown != .airDropReady || expandedAdjunctChanged(beside: .airDrop) else { return }
             let text = airDropReadyText(fileName: airDropMonitor?.lastFile?.lastPathComponent, sender: nil, language: BannerMetrics.language)
+            let view = AirDropExpandedReadyForOpen(title: text.title, subtitle: text.subtitle, onOpen: { [weak self] in self?.openAirDropFile() })
             let size = MainActor.assumeIsolated { AirDropMetrics.expandedReadyForOpenSize(title: text.title, subtitle: text.subtitle) }
             airDropReadySize = size
-            showPassive(.expanded(hosted(AirDropExpandedReadyForOpen(title: text.title, subtitle: text.subtitle, onOpen: { [weak self] in self?.openAirDropFile() }),
-                                         size: size), size: size, type: nil, shape: .liveActivity), primary: .airDrop)
+            let v = (shown == .airDropReady ? airDropReadyView : nil) ?? NSHostingView(rootView: view)
+            v.rootView = view
+            v.frame = CGRect(origin: .zero, size: size)
+            airDropReadyView = v
+            showPassive(.expanded(v, size: size, type: nil, shape: .liveActivity, adjunct: expandedAdjunctView(beside: .airDrop)), primary: .airDrop)
             shown = .airDropReady
             return
         }
         if airDropExpanded && !inExpose {
             // RE s21.2.1: without sharingd's progress string the subtitle is "From %@" with the default sender.
             let from = airDropReadyText(fileName: nil, sender: nil, language: BannerMetrics.language).subtitle
-            if shown == .airDropExpanded, !expandedAdjunctChanged(beside: .airDrop), let v = airDropExpandedView { v.rootView = AirDropExpandedProgress(progress: a, subtitle: from); return }
-            let size = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: from) }   // main queue
-            // Only the adjunct changed: keep the same content view so the body stays steady (mitosis / recombination only).
-            let v = (shown == .airDropExpanded ? airDropExpandedView : nil) ?? NSHostingView(rootView: AirDropExpandedProgress(progress: a, subtitle: from))
-            v.rootView = AirDropExpandedProgress(progress: a, subtitle: from)
+            let obstruction = panel.geometry.clientObstruction
+            if shown == .airDropExpanded, !expandedAdjunctChanged(beside: .airDrop),
+               airDropExpandedObstruction == obstruction, let v = airDropExpandedView {
+                v.rootView = AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction)
+                return
+            }
+            let baseSize = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: from, obstruction: .zero) }
+            let size = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: from, obstruction: obstruction) }   // main queue
+            airDropExpandedObstruction = obstruction
+            airDropExpandedContentHeight = baseSize.height
+            // Only the adjunct or obstruction changed: keep the same content view so the body stays steady.
+            let v = (shown == .airDropExpanded ? airDropExpandedView : nil) ?? NSHostingView(rootView: AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction))
+            v.rootView = AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction)
             v.frame = CGRect(origin: .zero, size: size)
             airDropExpandedView = v
             showPassive(.expanded(v, size: size, type: nil, shape: .liveActivity, adjunct: expandedAdjunctView(beside: .airDrop)), primary: .airDrop)
@@ -699,7 +761,22 @@ final class IslandHost {
         render()
     }
 
+    private func syncMenuBar() {
+        let visibleClients = activities.activities.filter { !swipe.hidden.contains(.client($0.id)) }
+        let hasTimer = visibleClients.contains {
+            $0.id == timerClient?.activityID || ($0.bundleID == "com.apple.ClockAngel" && $0.kind == "timer")
+        }
+        let hasFaceTime = visibleClients.contains { $0.id == faceTimeClient?.activityID }
+        let hasMedia = !effectiveMedia.filter { !swipe.hidden.contains(.media($0)) }.isEmpty
+            || visibleClients.contains { $0.replacesMicrophoneActivity || $0.bundleID == "com.apple.screencaptureui" }
+        let hasNowPlaying = !swipe.hidden.contains(.nowPlaying) && presence.mode != nil
+        menuBarCoordinator.sync(suppressedNames: MenuBarCoordinator.suppressedAutosaveNames(
+            hasTimer: hasTimer, hasFaceTime: hasFaceTime, hasMedia: hasMedia, hasNowPlaying: hasNowPlaying
+        ))
+    }
+
     private func render() {
+        syncMenuBar()
         alarmClient?.updateExpandedGeometry(panel.geometry)
         for id in panels.keys {
             if case .focus? = displayController.controller(for: id)?.presentation { continue }
@@ -1614,6 +1691,7 @@ final class IslandHost {
             let expandedPrimary: NSView?
             switch shown {
             case .airDropExpanded: expandedPrimary = airDropExpandedView
+            case .airDropReady: expandedPrimary = airDropReadyView
             case .nowPlaying(.expanded): expandedPrimary = nowPlayingExpandedView
             case .clientExpanded: expandedPrimary = clientExpandedView
             case .mediaExpanded(.screenRecording): expandedPrimary = recordingExpandedView
@@ -1648,17 +1726,27 @@ final class IslandHost {
                 return
             }
             switch shown {
-            case .airDrop, .airDropExpanded:   // ring = cancel (RE s21.4); elsewhere toggles compact <-> expanded [I]
-                let onRing = shown == .airDrop
-                    ? airDropTrailing.flatMap { t in airDropLeading.map { AirDropMetrics.compactRingFrame(trailingSize: t.frame.size).contains(t.convert(p, from: $0)) } }
-                    : airDropExpandedView.map { AirDropMetrics.expandedRingFrame(in: $0.frame.size).contains(p) }
-                if onRing == true {
-                    if LockScreenPolicy.allowsAction(.openFile, mode: lockMode) { airDropMonitor?.cancel() }
-                    return
+            case .airDrop, .airDropExpanded:   // compact expands (0x1000a0164 has no Button); only expanded ring cancels (0x10009fe2c)
+                let onExpandedRing = shown == .airDropExpanded && (airDropExpandedView.map {
+                    AirDropMetrics.expandedRingFrame(in: $0.frame.size, contentHeight: airDropExpandedContentHeight).contains(p)
+                } ?? false)
+                switch airDropClickAction(
+                    expanded: shown == .airDropExpanded,
+                    onExpandedRing: onExpandedRing,
+                    allowsExpansion: LockScreenPolicy.allowsUserExpansion(.airDrop, bundleID: nil, mode: lockMode),
+                    allowsCancel: LockScreenPolicy.allowsAction(.openFile, mode: lockMode)
+                ) {
+                case .cancel:
+                    airDropMonitor?.cancel()
+                case .expand:
+                    airDropExpanded = true
+                    render()
+                case .collapse:
+                    airDropExpanded = false
+                    render()
+                case .none:
+                    break
                 }
-                guard airDropExpanded || LockScreenPolicy.allowsUserExpansion(.airDrop, bundleID: nil, mode: lockMode) else { return }
-                airDropExpanded.toggle()
-                render()
                 return
             case .airDropReady:
                 if AirDropMetrics.openButtonFrame(in: airDropReadySize).contains(p) { openAirDropFile() }

@@ -39,8 +39,8 @@ enum ModelTests {
         check(isIslandSubtoggleDisabled(key: "island", appOff: true, islandOn: true), "island master disabled when app is off")
         check(allEffects.allSatisfy { systemInterfaceRestarts(key: $0.key).contains("com.apple.controlcenter") == ["island", "systemUI"].contains($0.key) },
               "only island and system glass settings require Control Center restart")
-        check(systemInterfaceRestarts(key: "island") == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"],
-              "island changes reload geometry, producer and presentation hosts")
+        check(systemInterfaceRestarts(key: "island") == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"],
+              "island changes reload geometry, producer, notification and presentation hosts")
         check(systemInterfaceRestarts(key: "systemUI") == ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"],
               "system glass changes reload every glass host without WindowManager")
         check(Set(systemInterfaceRestarts(key: "disable")) == Set(systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")),
@@ -50,8 +50,8 @@ enum ModelTests {
             restarted.append(service)
             return service != "com.apple.WindowManager.agent"
         }
-        check(restarted == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"],
-              "apply restarts Dock before Control Center")
+        check(restarted == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"],
+              "apply restarts Dock before Control Center and Notification Center")
         check(remaining == ["com.apple.WindowManager.agent"], "failed restart remains pending")
         restarted.removeAll()
         let retried = applySystemInterfaceRestarts(remaining) { restarted.append($0); return true }
@@ -78,7 +78,18 @@ enum ModelTests {
         check(featureDisplayName("voiceMemosWaveform") == "Voice Memos Live Activity", "recording status has a readable name without a toggle")
         check(featureDisplayName("screenRecording") == "Screen Recording Live Activity", "Screenshot status has a readable name")
         check(featureDisplayName("media-status") == "Camera, Microphone and Screen Sharing", "media status includes supported screen sharing")
+        check(featureDisplayName("menu-bar-suppression") == "Menu Bar Duplicate Suppression", "menu bar suppression has a readable name")
+        check(featureDisplayName("low-battery-notification") == "Low Battery Notification Suppression", "low battery suppression has a readable name")
+        check(featureDisplayName("notification-suppression") == "Notification Center Suppression", "notification suppression has a readable name")
+        check(featureDisplayName("notification-suppression-dnd") == "AirDrop Notification Matching", "AirDrop notification matching has a readable name")
+        check(featureDisplayName("keyboard-brightness") == "Keyboard Brightness", "keyboard brightness has a readable name")
+        check(featureDisplayName("clock-alarm") == "Clock Alarms", "clock alarm has a readable name")
+        check(featureDisplayName("facetime-call") == "FaceTime Calls", "FaceTime call has a readable name")
+        check(featureDisplayName("focus-controls") == "Focus Controls", "focus controls has a readable name")
         check(featureDisplayName("futureFeature") == "Additional Feature", "unknown features never expose internal identifiers")
+        check(logLevelPrefKey == "GGApp.logLevel", "log level uses global GGApp.logLevel key")
+        check(LogLevel.parse(nil) == .standard && LogLevel.parse("unknown") == .standard, "log level defaults to standard")
+        check(LogLevel.parse("errors") == .errors && LogLevel.parse("VERBOSE") == .verbose, "log level parses case-insensitively")
         check(parseFeatureStatuses(log: featureLine(name: "legacy-client-stop-test", state: "off (wrong encoding LNAction.init)" )).isEmpty,
               "test-only failures are not user feature status")
         let unavailable = FeatureStatus(name: "timers", active: false, reason: "wrong encoding SomePrivateAPI", pid: 10, reportedAt: reportedAt)

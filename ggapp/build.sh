@@ -39,7 +39,7 @@ clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall -dynamiclib -install_name
     -o $b/GGAppLoader.dylib $here/Stage1/Stage1.c
 # GGLegibility.dylib: 27 slider path, no AppKit/SwiftUI (can load into the Dock).
 legobjs=()
-for m in $here/Legibility/Legibility.m $here/Legibility/Recipe27.c $here/Legibility/Recipe.m $here/Legibility/CenterHUD.m $here/Legibility/MissionControl.m; do
+for m in $here/Legibility/Legibility.m $here/Legibility/Recipe27.c $here/Legibility/Recipe.m $here/Legibility/CenterHUD.m $here/Legibility/MissionControl.m $here/Legibility/NotificationSuppression.m; do
     o=$b/obj/leg-${m:t:r}.o
     clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -c -o $o $m
     legobjs+=$o

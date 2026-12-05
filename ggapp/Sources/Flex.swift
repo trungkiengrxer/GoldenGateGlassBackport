@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-@_silgen_name("gg_log_c") func ggLogC(_ s: UnsafePointer<CChar>)
+@_silgen_name("gg_debug_log_c") func ggLogC(_ s: UnsafePointer<CChar>)
 func ggLog(_ s: String) { s.withCString { ggLogC($0) } }
 @_silgen_name("gg_feature_log") func ggFeatureLog(_ name: UnsafePointer<CChar>, _ on: Bool, _ reason: UnsafePointer<CChar>)
 @_silgen_name("ggCheckMethod") func ggCheckMethod(_ feature: UnsafePointer<CChar>, _ cls: UnsafePointer<CChar>, _ selector: UnsafePointer<CChar>, _ encoding: UnsafePointer<CChar>, _ classMethod: Bool) -> Bool

@@ -12,17 +12,38 @@
 #import <dlfcn.h>
 #import <math.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #import "Legibility.h"
 #import "Recipe27.h"
 
+static BOOL ggLegibilityErrorsOnly(void) {
+    id raw = nil;
+    const char *alt = getenv("GG_PREFS");
+    if (alt) {
+        raw = [NSDictionary dictionaryWithContentsOfFile:@(alt)][@"GGApp.logLevel"];
+    } else {
+        raw = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("GGApp.logLevel"), kCFPreferencesAnyApplication,
+                                                       kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+    }
+    return [raw isKindOfClass:[NSString class]] && [[(NSString *)raw lowercaseString] isEqualToString:@"errors"];
+}
+
 void gg_legibility_feature(const char *name, BOOL on, const char *reason) {
+    if (ggLegibilityErrorsOnly() && (on || (reason && strstr(reason, "disabled in settings")))) return;
     const char *home = getenv("GG_HOME");
     NSString *dir = [(home ? @(home) : NSHomeDirectory()) stringByAppendingPathComponent:@"Library/Logs/GoldenGate"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"ggapp.log"];
+    const char *p = path.fileSystemRepresentation;
+    struct stat st;
+    if (stat(p, &st) == 0 && st.st_size >= 512 * 1024) {
+        char bak[PATH_MAX];
+        if (snprintf(bak, sizeof bak, "%s.1", p) < (int)sizeof bak) (void)rename(p, bak);
+    }
     NSString *line = [NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(), name,
                       on ? "on" : "off", on ? "checks passed" : reason];
-    int fd = open([dir stringByAppendingPathComponent:@"ggapp.log"].fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
 }
 
@@ -494,16 +515,19 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         BOOL disabled = [s[@"GGApp.disable"] boolValue];
         BOOL windowManager = strstr(exe, "/WindowManager.app/Contents/MacOS/") != NULL;
         BOOL dock = strstr(exe, "/Dock.app/Contents/MacOS/") != NULL;
+        BOOL notificationCenter = strstr(exe, "/NotificationCenter.app/Contents/MacOS/") != NULL;
         BOOL on = !windowManager && (systemUI ? [systemUI boolValue] : YES) && !disabled;
-        BOOL obstruction = (windowManager || dock) && (island ? [island boolValue] : YES) && !disabled;
+        BOOL islandOn = (island ? [island boolValue] : YES) && !disabled;
+        BOOL obstruction = (windowManager || dock) && islandOn;
+        BOOL suppressNotifications = notificationCenter && islandOn;
         // ControlCenter also runs the macOS 27 Dynamic Island (GGIsland.dylib, island/); GGIsland has its own kill switch.
-        BOOL loadIsland = strstr(exe, "/ControlCenter.app/Contents/MacOS/") && (island ? [island boolValue] : YES) && !disabled;
+        BOOL loadIsland = strstr(exe, "/ControlCenter.app/Contents/MacOS/") && islandOn;
         gLegState = on ? "installed" : "systemui:off";
         if (!on && !disabled && !windowManager) {
             gg_legibility_feature("systemUI", NO, "disabled in settings");
             gg_legibility_feature("appRecipes", NO, "systemUI disabled in settings");
         }
-        if (on || loadIsland || obstruction) {
+        if (on || loadIsland || obstruction || suppressNotifications) {
             // Crash guard (system processes do not go through GGApp): counts launches that did not live past 60 s; at 3
             // it stops installing. Same guard directory as GGApp, cleared by `ggapp on`.
             const char *home = getenv("GG_HOME");
@@ -533,6 +557,8 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         }
         // Install on the first run loop pass (do not call SkyLight in the constructor, before the process has a WindowServer connection).
         if (on) dispatch_async(dispatch_get_main_queue(), ^{ gg_legibility_install(); });
+        if (suppressNotifications) dispatch_async(dispatch_get_main_queue(), ^{ gg_notification_suppression_install(); });
+        else if (notificationCenter && !disabled) gg_legibility_feature("notification-suppression", NO, "disabled in settings");
     }
 }
 #endif

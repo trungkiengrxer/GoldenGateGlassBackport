@@ -42,6 +42,35 @@ let islandEffects = [
 
 var allEffects: [Effect] { effects + islandEffects }
 let islandSettingsNotificationName = "com.goldengate.island.settings"
+let logLevelPrefKey = "GGApp.logLevel"
+
+enum LogLevel: String, CaseIterable {
+    case errors
+    case standard
+    case verbose
+
+    var title: String {
+        switch self {
+        case .errors: return "Errors Only"
+        case .standard: return "Standard"
+        case .verbose: return "Verbose"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .errors: return "Log only errors and crash guard events. Keeps log files minimal."
+        case .standard: return "Log feature status and errors without verbose hook chatter (capped at 512 KB)."
+        case .verbose: return "Log detailed hook diagnostics for troubleshooting (capped at 512 KB)."
+        }
+    }
+
+    static func parse(_ raw: String?) -> LogLevel {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let level = LogLevel(rawValue: raw) else { return .standard }
+        return level
+    }
+}
 
 func isIslandSubtoggleDisabled(key: String, appOff: Bool, islandOn: Bool) -> Bool {
     appOff || (key != "island" && !islandOn)
@@ -57,7 +86,7 @@ func notifiesIslandSettings(key: String) -> Bool { key == "showWhenIdle" || key 
 func systemInterfaceRestarts(key: String) -> [String] {
     switch key {
     case "island":
-        return ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter"]
+        return ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"]
     case "systemUI":
         return ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"]
     case "disable":
@@ -118,13 +147,17 @@ func featureDisplayName(_ key: String) -> String {
     case "osd-hooks": return "Volume and Brightness Indicators"
     case "banner-window": return "Notification Banners"
     case "focus": return "Focus Notifications"
+    case "focus-controls": return "Focus Controls"
     case "media-status": return "Camera, Microphone and Screen Sharing"
     case "timers": return "Clock Timers"
+    case "clock-alarm": return "Clock Alarms"
+    case "facetime-call": return "FaceTime Calls"
     case "now-playing": return "Media Playback"
     case "now-playing-ca": return "Media Playback Animations"
     case "now-playing-colormatrix": return "Album Artwork Colors"
     case "private-symbols": return "Dynamic Island Support"
     case "display-brightness": return "Display Brightness"
+    case "keyboard-brightness": return "Keyboard Brightness"
     case "energy-mode": return "Low Power Mode"
     case "lock-screen": return "Lock Screen Support"
     case "centerhud-hosting": return "Island Desktop Hosting"
@@ -132,6 +165,10 @@ func featureDisplayName(_ key: String) -> String {
     case "mission-control-policy": return "Mission Control Presentation"
     case "keyline-backdrop": return "Dynamic Island Background"
     case "client-layer-host": return "Live Activity Display"
+    case "menu-bar-suppression": return "Menu Bar Duplicate Suppression"
+    case "low-battery-notification": return "Low Battery Notification Suppression"
+    case "notification-suppression": return "Notification Center Suppression"
+    case "notification-suppression-dnd": return "AirDrop Notification Matching"
     default: return "Additional Feature"
     }
 }

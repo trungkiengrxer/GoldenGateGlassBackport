@@ -49,17 +49,20 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
               let symbol = s[2], !symbol.isEmpty, let color = s[3], !color.isEmpty else { return nil }
         return .focus(FocusActivity(identifier: id, name: name, symbol: symbol, colorName: color))
     }
-    if event == "showKeyboardBrightness:max:isEnabled:" || event == "showMute:max:isEnabled:" {
+    if event == "showKeyboardBrightness:max:isEnabled:" || event == "showVolume:max:isEnabled:" || event == "showMute:max:isEnabled:" {
         guard let value = num(0), value.isFinite, let maximum = num(1), maximum.isFinite, maximum > 0,
               num(2) == 1,
               event != "showKeyboardBrightness:max:isEnabled:" || SystemControls.keyboardBrightnessFailure() == nil else { return nil }
-        return .level(event.hasPrefix("showMute") ? .volume : .keyboardBrightness,
+        return .level(event == "showKeyboardBrightness:max:isEnabled:" ? .keyboardBrightness : .volume,
                       value: min(max(value / maximum, 0), 1), fadeMs: 1000)
     }
     // SystemBannerService (RE-27-BEHAVIOR s20). The *WithUserInfo: and showAccessoryWithType: forms stay with 26.6:
     // their name key / type numbering is not known yet [?].
     let text = { (i: Int) in i < args.count ? args[i] as? String : nil }
     switch event {
+    case "showFocusMode:isOn:":
+        guard num(1) == 1, let name = text(0), !name.isEmpty else { return .focus(nil) }
+        return .focus(FocusActivity(identifier: name, name: name, symbol: "moon.fill", colorName: "systemIndigoColor"))
     case "showLowBattery:":
         return num(0).map { .lowBattery(level: $0) }
     case "showAccessory:text:", "showAccessory:text:batteryLevel:":

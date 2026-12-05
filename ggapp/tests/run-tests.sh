@@ -164,6 +164,12 @@ defaults delete $prefs GGApp.disable
 rm -rf $t/home-isl; for i in 1 2 3; do isl $t/sys/ControlCenter.app/Contents/MacOS/host >/dev/null; done
 s=$(isl $t/sys/ControlCenter.app/Contents/MacOS/host); [[ "$s" != *"ISLAND"* ]] && ok "ControlCenter: 3 early deaths -> guard, no GGIsland" || bad "island guard" "$s"
 defaults delete $prefs GGApp.systemUI
+mkapp $t/sys/NotificationCenter.app com.apple.notificationcenter
+defaults write $prefs GGApp.island -bool NO
+rm -rf $t/home-nc-off && env GG_PREFS=$prefs GG_HOME=$t/home-nc-off GG_FAKE_BUILD=25G72 DYLD_INSERT_LIBRARIES=$t/islib/GGAppLoader.dylib $t/sys/NotificationCenter.app/Contents/MacOS/host >/dev/null 2>&1 || true
+grep -q 'feature notification-suppression=off (disabled in settings)' $t/home-nc-off/Library/Logs/GoldenGate/ggapp.log \
+    && ok "NotificationCenter, GGApp.island NO -> notification-suppression off" || bad "NotificationCenter island off" "$(cat $t/home-nc-off/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
+defaults delete $prefs GGApp.island
 # The host app injects DYLD_INSERT_LIBRARIES (GGAppLoader in the same directory) into the extension launch configuration (AppexEnv.m).
 s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ax GG_FAKE_BUILD=25G72 HOST_APPEXENV=1 DYLD_INSERT_LIBRARIES=$dylib $H 2>/dev/null | sed -n 's/^APPEXENV://p')
 L=${dylib:h:A}/GGAppLoader.dylib
@@ -181,6 +187,12 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -framework CoreGraphics -I $
 # In-app glass 27 recipe and recipe codes: tests/recipe.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/recipe $here/recipe.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/recipe || { cat $t/err; fail=1; }
+# Notification Center duplicate suppression in GGLegibility.dylib (Foundation-only, no AppKit).
+clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
+    -o $t/nc_suppress $here/notification-suppression-tests.m 2>$t/err \
+    && env GG_HOME=$t/home-nc DYLD_LIBRARY_PATH=$bdir $t/nc_suppress || { cat $t/err; fail=1; }
+python3 $here/duplicate-suppression-offline.py || fail=1
+GG_APPLE_BIN=$t/nonexistent-apple-bin python3 $here/duplicate-suppression-offline.py || fail=1
 # WindowControlHook updateBezelConfiguration: 64-bit return ABI and side effects: tests/wc_hook.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }

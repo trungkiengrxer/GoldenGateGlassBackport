@@ -4,6 +4,7 @@
 // Inactive when the class is missing, when `defaults write com.goldengate.island disable -bool YES` is set, or with
 // GG_ISLAND_DISABLE in the environment (tests). One missing/mismatched OSD selector disables that hook feature.
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
 
@@ -190,6 +191,33 @@ static void gg_island_hook_banner_window(void) {
     o_bannerMakeKeyFront = (void *)override(w, k, ^(id me, id sender) { if (!gg_suppressed()) o_bannerMakeKeyFront(me, k, sender); });
 }
 
+static BOOL shouldSuppressUserNotification(id request) {
+    SEL sel = @selector(identifier);
+    if (!request || ![request respondsToSelector:sel]) return NO;
+    id ident = ((id (*)(id, SEL))objc_msgSend)(request, sel);
+    return [ident isKindOfClass:[NSString class]] && [ident hasSuffix:@".low-battery"];
+}
+
+__attribute__((visibility("default")))
+void gg_island_hook_user_notifications_class(Class c) {
+    static NSHashTable *hooked;
+    if (!hooked) hooked = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsObjectPersonality];
+    SEL sel = @selector(addNotificationRequest:withCompletionHandler:);
+    NSString *failure = methodFailure(c, sel, "v32@0:8@16@?24", NO);
+    if (c == objc_getClass("UNUserNotificationCenter")) feature(@"low-battery-notification", failure);
+    if (failure || [hooked containsObject:c]) return;
+    [hooked addObject:c];
+    __block void (*orig)(id, SEL, id, void (^)(NSError *)) = NULL;
+    orig = (void *)override(c, sel, ^(id me, id req, void (^done)(NSError *)) {
+        if (shouldSuppressUserNotification(req)) {
+            os_log(gg_log(), "26.6 Low Battery user notification suppressed");
+            if (done) done(nil);
+            return;
+        }
+        if (orig) orig(me, sel, req, done);
+    });
+}
+
 __attribute__((constructor)) static void gg_island_install(void) {
     Class c = objc_getClass("_TtC16ControlCenterApp19SystemBannerService");
     if (!c && !objc_getClass("_TtC16ControlCenterApp18SystemBannerWindow") &&
@@ -221,13 +249,13 @@ __attribute__((constructor)) static void gg_island_install(void) {
         emit(sFull, @[@(i), @(d), @(p), @(a)]); o_fullScreen(me, sFull, i, d, p, a); });
     SEL sDisp = @selector(showDisplayBrightness:value:max:isEnabled:);
     o_displayBrightness = (void *)swap(c, sDisp, ^(id me, unsigned b, double v, double m, signed char e) {
-        emit(sDisp, @[@(b), @(v), @(m), @(e)]); o_displayBrightness(me, sDisp, b, v, m, e); });
+        if (emit(sDisp, @[@(b), @(v), @(m), @(e)])) o_displayBrightness(me, sDisp, b, v, m, e); });
     SEL sKbd = @selector(showKeyboardBrightness:max:isEnabled:);
     o_keyboardBrightness = (void *)swap(c, sKbd, ^(id me, double b, double m, signed char e) {
         if (emit(sKbd, @[@(b), @(m), @(e)])) o_keyboardBrightness(me, sKbd, b, m, e); });
     SEL sVol = @selector(showVolume:max:isEnabled:);
     o_volume = (void *)swap(c, sVol, ^(id me, double v, double m, signed char e) {
-        emit(sVol, @[@(v), @(m), @(e)]); o_volume(me, sVol, v, m, e); });
+        if (emit(sVol, @[@(v), @(m), @(e)])) o_volume(me, sVol, v, m, e); });
     SEL sMute = @selector(showMute:max:isEnabled:);
     o_mute = (void *)swap(c, sMute, ^(id me, double v, double m, signed char e) {
         if (emit(sMute, @[@(v), @(m), @(e)])) o_mute(me, sMute, v, m, e); });
@@ -267,6 +295,7 @@ __attribute__((constructor)) static void gg_island_install(void) {
     os_log(gg_log(), "hooks installed: %d", hooks);
     }
     gg_island_hook_banner_window();
+    gg_island_hook_user_notifications_class(objc_getClass("UNUserNotificationCenter"));
     dispatch_async(dispatch_get_main_queue(), ^{   // after ControlCenter finishes launching
         gg_island_observe_focus();
         if (gg_island_start) gg_island_start();

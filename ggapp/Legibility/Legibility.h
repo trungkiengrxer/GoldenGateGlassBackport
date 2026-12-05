@@ -50,6 +50,9 @@ void GGGlassPreviewSystemLegibility(float a, bool reset);
 int GGGlassCommitSystemLegibility(void (^completion)(int err));
 /// Test only: delivers a payload the way SkyLight delivers it to the CGSNotificationType 0x528 receiver.
 void gg_legibility_test_receive(const void *data, uint32_t len);
+/// Suppresses Notification Center UI for notifications already shown on the Dynamic Island.
+void gg_notification_suppression_install(void);
+void gg_notification_suppression_install_classes(Class recordCls, Class settingsCls, Class dndDetailsCls);
 
 #ifdef __cplusplus
 }

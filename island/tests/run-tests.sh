@@ -77,6 +77,10 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -Xlinker -export_dyna
     -Xlinker -weak_framework -Xlinker SwiftUI -o $b/feature-tests \
     ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/feature-tests.swift
 $b/feature-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -Xlinker -export_dynamic \
+    -Xlinker -weak_framework -Xlinker SwiftUI -o $b/duplicate-suppression-tests \
+    ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/duplicate-suppression-tests.swift
+$b/duplicate-suppression-tests
 clang -arch x86_64 -dynamiclib -framework Foundation -Wl,-weak_framework,SwiftUI \
     -o $b/feature-fault.dylib $here/color-fault.c
 for fault in symbol layout; do

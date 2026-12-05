@@ -146,6 +146,7 @@ import os
     private var stopping = false
     private var retryAfter = Date.distantPast
     private var lastDiagnostic = ""
+    private let statusItemHider = ScreenshotStatusItemHider()
     private let log = Logger(subsystem: "com.goldengate.ggapp", category: "screen-recording")
     func install() {
         guard timer == nil else { return }
@@ -173,6 +174,7 @@ import os
             if activity != nil { log.notice("native recording activity ended") }
             activity?.end()
             activity = nil
+            statusItemHider.update(session: nil, active: false)
             views = []
             stopping = false
             return
@@ -201,6 +203,11 @@ import os
         }
         views.forEach { $0.update(state, pressed: stopping) }
         activity?.refreshSizes()
+        if case .recording = state, activity != nil {
+            statusItemHider.update(session: ScreenshotNativeState.session(delegate), active: true)
+        } else {
+            statusItemHider.update(session: nil, active: false)
+        }
     }
     private func stopNative() {
         guard !stopping, let delegate = NSApp.delegate else { return }

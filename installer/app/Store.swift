@@ -25,6 +25,7 @@ final class Store {
     var glassOff = false
     var appOff = false
     var values: [String: Bool] = [:]
+    var logLevel: LogLevel = .standard
     var excluded: [String] = []
     var glassChanged = false   // GGGlass kill-switch changed during this app run: WindowServer restart needed
     var pendingSystemRestarts: Set<String> = []
@@ -51,6 +52,7 @@ final class Store {
         glassOff = FileManager.default.fileExists(atPath: Self.disableFile)
         appOff = pref("GGApp.disable") ?? false
         values = Dictionary(uniqueKeysWithValues: allEffects.map { ($0.key, pref($0.prefKey) ?? $0.defaultOn) })
+        logLevel = LogLevel.parse(stringPref(logLevelPrefKey))
         excluded = excludedBundleIDs(guardDirs: dirs.map { $0 + "/guard" }) {
             (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
         }
@@ -62,6 +64,11 @@ final class Store {
         values[key] = on
         pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: key))
         if notifiesIslandSettings(key: key) { notify_post(islandSettingsNotificationName) }
+    }
+
+    func setLogLevel(_ level: LogLevel) {
+        setStringPref(logLevelPrefKey, level.rawValue)
+        logLevel = level
     }
 
     func restartSystemInterfaces() {
@@ -138,6 +145,15 @@ final class Store {
     }
 
     private func setPref(_ key: String, _ value: Bool?) {
+        CFPreferencesSetValue(key as CFString, value as CFPropertyList?, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    }
+
+    private func stringPref(_ key: String) -> String? {
+        CFPreferencesCopyValue(key as CFString, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? String
+    }
+
+    private func setStringPref(_ key: String, _ value: String?) {
         CFPreferencesSetValue(key as CFString, value as CFPropertyList?, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }

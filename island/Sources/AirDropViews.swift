@@ -80,63 +80,125 @@ enum AirDropMetrics {
     static let stopRGB = (0.04465, 0.6083, 1.002)
 
     /// AirDropProgressView in the island on macOS (isHostedInJindo): HStack spacing 8 (0x100036178), padding
-    /// EdgeInsets(11, 16, 11, 11) (0x1000360e8), frame(minHeight: 60) [I parameter], ring 38 (0x100036818) [V].
+    /// EdgeInsets(11, 16, 11, 11) (0x1000360e8), frame(minHeight: 60) (0x100038330), ring 38 (0x100036818),
+    /// wrapped in LowersBelowObstructionLayout (0x100047200..0x100047910) with ScaledMetric(14, .subheadline)
+    /// baseline clearance (0x100048fe0) [V].
     static let progressInsets = EdgeInsets(top: 11, leading: 16, bottom: 11, trailing: 11)
     static let progressSpacing: CGFloat = 8
     static let progressMinHeight: CGFloat = 60
+    static let progressObstructionClearance: CGFloat = 14
     static let expandedRingSize: CGFloat = 38
     static let progressTitle = "AirDrop"   // String(localized: "AIRDROP"), same in en and vi
 
-    /// AirDropModernReadyForOpenView, liveActivitiesUI branch: padding 16 (0x10004988c), HStack(.top) spacing 12
-    /// (0x10004b24c), icon frame 32 x 27 (0x10004bd24), text padding 4 (0x10004c0d0) [V].
+    /// AirDropModernReadyForOpenView, macOS liveActivitiesUI + isHostedInJindo branch:
+    /// VStack(.leading, spacing: 16).padding(16) (0x1000497d0..0x10004988c) ->
+    /// HStack(.top, spacing: 12) (0x10004b248) -> VStack(.leading, spacing: 8) (0x10004b988) with 32 x 27 icon
+    /// (0x10004c8f0) above AirDropDescriptionView, then ViewThatFits(.horizontal) button row (spacing 8 on macOS,
+    /// 0x100052d68..0x100052d74). BannerManager waitingForOpenResponse timeout is 7.0 s (0x10009d4a0) [V].
     static let readyPadding: CGFloat = 16
+    static let readyOuterSpacing: CGFloat = 16
     static let readySpacing: CGFloat = 12
+    static let readyContentSpacing: CGFloat = 8
+    static let readyButtonSpacing: CGFloat = 8
     static let readyIconSize = CGSize(width: 32, height: 27)
-    static let readyTextPadding: CGFloat = 4
+    static let readyForOpenDuration = 7.0
 
     /// AirDropUIOpenButtonTitle (AirDropUI Localizable.loctable); the 27.3 label comes from sharingd [I].
     static func openTitle(language: String = BannerMetrics.language) -> String { language.hasPrefix("vi") ? "Mở" : "Open" }
 
-    /// DeviceDiscoveryUI AirDropUIButtonStyle(.jindoDefault, .hugging) on macOS (RE-27-BEHAVIOR 21.2.5) [V]:
-    /// .font(.body) (0x222b38a18), lineLimit 1 + minimumScaleFactor 0.7 + padding (10, 16, 10, 16) (0x222b37de0),
-    /// Capsule(.continuous) of sRGB gray 0.302 (0x222b36c04), white label, both at opacity 0.8 while pressed (0x222b37050).
-    /// AirDropUI builds a .fillingFullSize and a .hugging button row inside a ViewThatFits; this build uses .hugging [I].
+    /// DeviceDiscoveryUI AirDropUIButtonStyle(.jindoDefault, .fillingFullSize | .hugging) on macOS (21.2.5) [V]:
+    /// .font(.body) (0x222b38a24), .fillingFullSize: HStack { Spacer(); label.fixedSize(); Spacer() }.padding(10)
+    /// (0x222b37b9c..0x222b37bd8), .hugging: lineLimit 1 + minimumScaleFactor 0.7 + padding (10, 16, 10, 16)
+    /// (0x222b37de0, 0x222b44820), Capsule(.continuous) sRGB gray 0.302 (0x222b36c04), white label, pressed 0.8 (0x222b37050).
     static let openButtonInsets = EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+    static let openButtonFillPadding: CGFloat = 10
     static let openButtonMinScale: CGFloat = 0.7
     static let openButtonGray = 0.302
     static let openButtonPressedOpacity = 0.8
     static var openButtonFont: NSFont { .preferredFont(forTextStyle: .body) }
-    /// No fixed size in 27.3: label plus padding, label rounded up to whole points as NSHostingView lays it out at 1x.
+    /// Natural hugging button size at 1x (label rounded up to whole points plus hugging padding).
     static func openButtonSize(language: String = BannerMetrics.language) -> CGSize {
         let t = (openTitle(language: language) as NSString).size(withAttributes: [.font: openButtonFont])
         let w = ceil(t.width), h = ceil(t.height)
         return CGSize(width: w + openButtonInsets.leading + openButtonInsets.trailing,
                       height: h + openButtonInsets.top + openButtonInsets.bottom)
     }
-    /// Top-left origin; the button is the last item of the HStack(.top) inside the 16 padding.
-    /// Cancel hit rects, top-left origin. 27.3's Button(action: cancel) wraps only the icon frame(s, s) (0x10009fb88) [V];
-    /// tapping the compact trailing ring cancels (0x1000a0ac4) [V]. Expanded: inside AirDropExpandedProgress content,
-    /// right inset 11, ring 38, centred by HStack(.center) [V numbers, I centring]. Compact: inside the trailing frame,
-    /// padding 2 outside the button (0x10008a590), ring 20 vertically centred [V].
-    static func expandedRingFrame(in size: CGSize) -> CGRect {
-        CGRect(x: size.width - progressInsets.trailing - expandedRingSize, y: (size.height - expandedRingSize) / 2,
-               width: expandedRingSize, height: expandedRingSize)
-    }
-    static func compactRingFrame(trailingSize s: CGSize) -> CGRect {
-        CGRect(x: s.width - padding - ringSize, y: (s.height - ringSize) / 2, width: ringSize, height: ringSize)
+    /// Cancel hit rect, top-left origin. Only expanded AirDropSystemApertureProgress wraps Button(action: cancel)
+    /// (0x10009fe2c); compact trailing (0x1000a0164) has no Button. When LowersBelowObstructionLayout lowers the
+    /// content row by shift = max(size.height - contentHeight, 0), the 38 pt ring moves down by the same shift.
+    static func expandedRingFrame(in size: CGSize, contentHeight: CGFloat? = nil) -> CGRect {
+        let baseHeight = contentHeight ?? size.height
+        let shift = max(size.height - baseHeight, 0)
+        return CGRect(x: size.width - progressInsets.trailing - expandedRingSize,
+                      y: shift + (baseHeight - expandedRingSize) / 2,
+                      width: expandedRingSize, height: expandedRingSize)
     }
 
+    /// Bottom action button rect, top-left origin. In 27.3 Jindo ReadyForOpen, ViewThatFits(.horizontal) prefers
+    /// .fillingFullSize spanning the inner width (size.width - 2 * readyPadding) at the bottom of VStack(16).padding(16).
     static func openButtonFrame(in size: CGSize, language: String = BannerMetrics.language) -> CGRect {
         let b = openButtonSize(language: language)
-        return CGRect(x: size.width - readyPadding - b.width, y: readyPadding, width: b.width, height: b.height)
+        let w = max(size.width - 2 * readyPadding, 0)
+        return CGRect(x: readyPadding, y: size.height - readyPadding - b.height, width: w, height: b.height)
     }
 
     /// Heights follow the content (27.3 sets no fixed height, 21.2): measured, width fixed at 274.
-    @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?) -> CGSize {
-        NSHostingView(rootView: AirDropExpandedProgress(progress: progress, subtitle: subtitle)).fittingSize
+    @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?, obstruction: CGRect = .zero) -> CGSize {
+        NSHostingView(rootView: AirDropExpandedProgress(progress: progress, subtitle: subtitle, obstruction: obstruction)).fittingSize
     }
     @MainActor static func expandedReadyForOpenSize(title: String, subtitle: String) -> CGSize {
         NSHostingView(rootView: AirDropExpandedReadyForOpen(title: title, subtitle: subtitle, onOpen: {})).fittingSize
+    }
+}
+
+enum AirDropClickAction: Equatable { case expand, collapse, cancel, none }
+
+/// Compact trailing has no cancel Button in 27.3 (0x1000a0164) and HIG specifies tapping compact expands;
+/// only expanded AirDropSystemApertureProgress wraps Button(action: cancel) (0x10009fe2c).
+func airDropClickAction(expanded: Bool, onExpandedRing: Bool, allowsExpansion: Bool, allowsCancel: Bool) -> AirDropClickAction {
+    if !expanded { return allowsExpansion ? .expand : .none }
+    if onExpandedRing { return allowsCancel ? .cancel : .none }
+    return .collapse
+}
+
+private enum AirDropObstructionTopID: AlignmentID {
+    static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.top] }
+}
+private enum AirDropObstructionBottomID: AlignmentID {
+    static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.bottom] }
+}
+private extension VerticalAlignment {
+    static let airDropObstructionTop = VerticalAlignment(AirDropObstructionTopID.self)
+    static let airDropObstructionBottom = VerticalAlignment(AirDropObstructionBottomID.self)
+}
+
+/// LowersBelowObstructionLayout (AirDropUI 0x100047200..0x100047910): shifts the child down so its explicit
+/// text-row alignment guide (firstTextBaseline - clearance, 0x100048fe0) clears obstructionMaxY.
+private struct AirDropLowersBelowObstructionLayout: Layout {
+    var obstructionMaxY: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let dims = subview.dimensions(in: proposal)
+        let shift: CGFloat
+        if obstructionMaxY > 0, let top = dims[explicit: .airDropObstructionTop] {
+            shift = max(obstructionMaxY - top, 0)
+        } else {
+            shift = 0
+        }
+        let bottom = dims[explicit: .airDropObstructionBottom] ?? dims.height
+        let bottomOverflow = max(bottom - dims.height, 0)
+        return CGSize(width: dims.width, height: dims.height + shift + min(bottomOverflow, shift))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        let dims = subview.dimensions(in: proposal)
+        let shift: CGFloat
+        if obstructionMaxY > 0, let top = dims[explicit: .airDropObstructionTop] {
+            shift = max(obstructionMaxY - top, 0)
+        } else {
+            shift = 0
+        }
+        subview.place(at: CGPoint(x: bounds.minX, y: bounds.minY + shift), anchor: .topLeading, proposal: proposal)
     }
 }
 
@@ -228,12 +290,11 @@ private struct AirDropProgressIcon: View {
     }
 }
 
+/// Compact trailing AirDropSystemApertureProgress (expanded == false, 0x1000a0164): passive ring + count, no Button.
 struct AirDropCompactTrailing: View {
     var progress: AirDropProgress
-    /// Tapping the ring cancels the transfer in 27.3; nil keeps the ring passive.
-    var onCancel: (() -> Void)? = nil
     var body: some View {
-        AirDropProgressIcon(progress: progress, size: AirDropMetrics.ringSize, expanded: false, onCancel: onCancel)
+        AirDropProgressIcon(progress: progress, size: AirDropMetrics.ringSize, expanded: false, onCancel: nil)
             .padding(.horizontal, AirDropMetrics.padding)
     }
 }
@@ -248,6 +309,8 @@ private struct AirDropDescription: View {
     var subtitle: String?
     var subtitleFont: Font
     var subtitleLineLimit: Int?
+    var clearsObstruction = false
+    @ScaledMetric(relativeTo: .subheadline) private var baselineClearance = AirDropMetrics.progressObstructionClearance
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
@@ -255,6 +318,7 @@ private struct AirDropDescription: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(.primary)
+                .modifier(ObstructionClearingTitleGuide(enabled: clearsObstruction, clearance: baselineClearance))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, subtitle == nil ? 3 : 0)
             if let subtitle {
@@ -268,69 +332,110 @@ private struct AirDropDescription: View {
     }
 }
 
+private struct ObstructionClearingTitleGuide: ViewModifier {
+    var enabled: Bool
+    var clearance: CGFloat
+    func body(content: Content) -> some View {
+        if enabled {
+            content.alignmentGuide(.airDropObstructionTop) { $0[.firstTextBaseline] - clearance }
+        } else {
+            content
+        }
+    }
+}
+
 /// AirDropProgressView hosted in the island (21.2.1): "AirDrop" in callout bold tight, the progress line in subheadline
-/// tight, the 38 pt ring in the zoom states.
+/// tight, the 38 pt ring in the zoom states, lowered below the camera obstruction via LowersBelowObstructionLayout.
 struct AirDropExpandedProgress: View {
     var progress: AirDropProgress
     var subtitle: String?
-    /// Tapping the ring (stop square while in flight) cancels in 27.3; nil keeps it passive.
+    /// Tapping the expanded ring (stop square while in flight) cancels in 27.3 (0x10009fe2c); nil keeps it passive.
     var onCancel: (() -> Void)? = nil
+    var obstruction: CGRect = .zero
     private typealias M = AirDropMetrics
     var body: some View {
-        HStack(alignment: .center, spacing: M.progressSpacing) {
-            AirDropDescription(title: M.progressTitle, titleFont: .callout.leading(.tight).bold(),
-                               subtitle: subtitle, subtitleFont: .subheadline.leading(.tight), subtitleLineLimit: 2)
-            AirDropProgressIcon(progress: progress, size: M.expandedRingSize, expanded: true, onCancel: onCancel)
+        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY) {
+            HStack(alignment: .center, spacing: M.progressSpacing) {
+                AirDropDescription(title: M.progressTitle, titleFont: .callout.leading(.tight).bold(),
+                                   subtitle: subtitle, subtitleFont: .subheadline.leading(.tight), subtitleLineLimit: 2,
+                                   clearsObstruction: true)
+                AirDropProgressIcon(progress: progress, size: M.expandedRingSize, expanded: true, onCancel: onCancel)
+            }
+            .padding(M.progressInsets)
+            .alignmentGuide(.airDropObstructionBottom) { $0[.bottom] }
+            .frame(minHeight: M.progressMinHeight)
         }
-        .padding(M.progressInsets)
-        .frame(minHeight: M.progressMinHeight)
         .frame(width: M.expandedWidth)
         .environment(\.colorScheme, .dark)
     }
 }
 
-/// AirDropModernReadyForOpenView, macOS liveActivitiesUI branch (21.2.2): zoom-done package in 32 x 27, title in
-/// headline tight, subtitle in body tight, then the Open button.
+/// AirDropModernReadyForOpenView, macOS liveActivitiesUI + isHostedInJindo branch (0x1000497d0..0x10004ca70):
+/// VStack(.leading, 16).padding(16) -> HStack(.top, 12) { VStack(.leading, 8) { icon(32x27); description } }
+/// -> ViewThatFits(.horizontal) { .fillingFullSize button row; .hugging button row }.
 struct AirDropExpandedReadyForOpen: View {
     var title: String
     var subtitle: String
     var onOpen: () -> Void
     private typealias M = AirDropMetrics
     var body: some View {
-        HStack(alignment: .top, spacing: M.readySpacing) {
-            // The package fits the 32 x 27 frame by its height [I].
-            AirDropRing(progress: AirDropProgress(fraction: 1, itemCount: 1, isFinished: true), size: M.readyIconSize.height, expanded: true)
-                .frame(width: M.readyIconSize.width, height: M.readyIconSize.height)
-            AirDropDescription(title: title, titleFont: .headline.leading(.tight), subtitle: subtitle, subtitleFont: .body.leading(.tight), subtitleLineLimit: nil)
-                .padding(M.readyTextPadding)
-            AirDropOpenButton(title: M.openTitle(), action: onOpen)
+        VStack(alignment: .leading, spacing: M.readyOuterSpacing) {
+            HStack(alignment: .top, spacing: M.readySpacing) {
+                VStack(alignment: .leading, spacing: M.readyContentSpacing) {
+                    // The package fits the 32 x 27 frame by its height (0x10003a6a4); sits left of the 59 x 34 sensor.
+                    AirDropRing(progress: AirDropProgress(fraction: 1, itemCount: 1, isFinished: true), size: M.readyIconSize.height, expanded: true)
+                        .frame(width: M.readyIconSize.width, height: M.readyIconSize.height)
+                    AirDropDescription(title: title, titleFont: .headline.leading(.tight), subtitle: subtitle, subtitleFont: .body.leading(.tight), subtitleLineLimit: nil)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                    AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+                }
+                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                    AirDropOpenButton(title: M.openTitle(), sizing: .hugging, action: onOpen)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(M.readyPadding)
         .frame(width: M.expandedWidth)
         .environment(\.colorScheme, .dark)
     }
 }
 
+enum AirDropButtonSizing { case fillingFullSize, hugging }
+
 struct AirDropOpenButton: View {
     var title: String
+    var sizing: AirDropButtonSizing = .hugging
     var action: () -> Void
-    var body: some View { Button(title, action: action).buttonStyle(AirDropOpenButtonStyle()) }
+    var body: some View { Button(title, action: action).buttonStyle(AirDropOpenButtonStyle(sizing: sizing)) }
 }
 
-/// DeviceDiscoveryUI AirDropUIButtonStyle(style: .jindoDefault, labelSizing: .hugging) on macOS (21.2.5), modifiers in
+/// DeviceDiscoveryUI AirDropUIButtonStyle(style: .jindoDefault, labelSizing:) on macOS (21.2.5), modifiers in
 /// the 27.3 order: FontStyleModifier, LabelSizingModifier, BackgroundStyleModifier, foregroundColor, Capsule clip.
 private struct AirDropOpenButtonStyle: ButtonStyle {
+    var sizing: AirDropButtonSizing
     private typealias M = AirDropMetrics
     func makeBody(configuration: Configuration) -> some View {
         let o = configuration.isPressed ? M.openButtonPressedOpacity : 1
-        configuration.label
-            .font(.body)
-            .lineLimit(1)
-            .minimumScaleFactor(M.openButtonMinScale)
-            .padding(M.openButtonInsets)
+        sizedLabel(configuration.label.font(.body))
             .background(Color(.sRGB, red: M.openButtonGray, green: M.openButtonGray, blue: M.openButtonGray).opacity(o))
             .foregroundColor(Color(.sRGB, red: 1, green: 1, blue: 1).opacity(o))
             .clipShape(Capsule(style: .continuous))
+    }
+    @ViewBuilder private func sizedLabel<V: View>(_ label: V) -> some View {
+        switch sizing {
+        case .fillingFullSize:
+            HStack { Spacer(); label.fixedSize(); Spacer() }
+                .padding(M.openButtonFillPadding)
+        case .hugging:
+            label
+                .lineLimit(1)
+                .minimumScaleFactor(M.openButtonMinScale)
+                .padding(M.openButtonInsets)
+        }
     }
 }

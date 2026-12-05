@@ -20,7 +20,8 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
     }
 
     /// airdrop-progress.ca state transitions: CASpringAnimation mass 2, stiffness 300, damping 50 (main.caml).
-    /// AirDropSystemApertureProgress is a Button(action: cancel) in 27.3: the views take the cancel closure.
+    /// AirDropSystemApertureProgress wraps Button(action: cancel) ONLY when expanded == true (0x10009fe2c);
+    /// compact trailing (expanded == false, 0x1000a0164) has no Button and clicking compact expands.
     @MainActor static func animation() {
         ok(M.stateSpring == .interpolatingSpring(mass: 2, stiffness: 300, damping: 50), "stateSpring")
         // To compact-done / zoom-done (main.caml): `saving` (#7) scale 1 -> 2.405 on a damping-20 spring; check (#6)
@@ -32,14 +33,24 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            && M.checkBlueRGB == (0.04465, 0.6083, 1.002), "checkStart")
         ok(near(M.stopBlurRatio, 25.0 / 3 / 50), "stopBlur")
         var tapped = 0
-        let t = AirDropCompactTrailing(progress: half, onCancel: { tapped += 1 })
-        t.onCancel?()
         let e = AirDropExpandedProgress(progress: half, subtitle: nil, onCancel: { tapped += 1 })
         e.onCancel?()
-        ok(tapped == 2 && AirDropCompactTrailing(progress: half).onCancel == nil, "cancelHook")
-        let r = ImageRenderer(content: AirDropCompactTrailing(progress: half, onCancel: {}).frame(height: 34))
+        ok(tapped == 1 && AirDropExpandedProgress(progress: half, subtitle: nil).onCancel == nil, "cancelHook")
+        // Compact click NEVER cancels (even if user clicks the trailing ring): expands when unlocked, ignores when locked.
+        ok(airDropClickAction(expanded: false, onExpandedRing: true, allowsExpansion: true, allowsCancel: true) == .expand,
+           "compactClickExpands")
+        ok(airDropClickAction(expanded: false, onExpandedRing: true, allowsExpansion: false, allowsCancel: true) == .none,
+           "compactClickBlockedOnLock")
+        // Expanded click: ring cancels when allowed; outside ring collapses.
+        ok(airDropClickAction(expanded: true, onExpandedRing: true, allowsExpansion: true, allowsCancel: true) == .cancel,
+           "expandedRingCancels")
+        ok(airDropClickAction(expanded: true, onExpandedRing: true, allowsExpansion: true, allowsCancel: false) == .none,
+           "expandedRingBlockedOnLock")
+        ok(airDropClickAction(expanded: true, onExpandedRing: false, allowsExpansion: true, allowsCancel: true) == .collapse,
+           "expandedOutsideCollapses")
+        let r = ImageRenderer(content: AirDropCompactTrailing(progress: half).frame(height: 34))
         r.scale = 1
-        ok(r.cgImage.map { $0.width == 24 && $0.height == 34 } ?? false, "cancelButtonKeepsSize")
+        ok(r.cgImage.map { $0.width == 24 && $0.height == 34 } ?? false, "compactTrailingSize")
     }
 
     typealias M = AirDropMetrics
@@ -135,7 +146,9 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(near(M.zoomLineRatio(done: false), 0.0959) && near(M.zoomLineRatio(done: true), 0.0564), "expanded.zoomLines")
         ok(near(M.zoomCheckLineRatio, 3.6475 / 50) && near(M.stopSideRatio, 16.8 / 50) && near(M.stopCornerRatio, 4.55 / 50),
            "expanded.zoomShapes")
-        ok(M.readyPadding == 16 && M.readyIconSize == CGSize(width: 32, height: 27) && M.readySpacing == 12 && M.readyTextPadding == 4,
+        ok(M.readyPadding == 16 && M.readyOuterSpacing == 16 && M.readyIconSize == CGSize(width: 32, height: 27)
+           && M.readySpacing == 12 && M.readyContentSpacing == 8 && M.readyButtonSpacing == 8
+           && M.readyForOpenDuration == 7.0,
            "expanded.readyMetrics")
         ok(M.progressTitle == "AirDrop", "expanded.title")
         ok(M.openTitle(language: "en") == "Open" && M.openTitle(language: "vi") == "Mở", "expanded.openTitle")
@@ -149,39 +162,70 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
             guard let i, let c = NSBitmapImageRep(cgImage: i).colorAt(x: Int(x), y: Int(y))?.usingColorSpace(.sRGB) else { return nil }
             return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent), Double(c.alphaComponent))
         }
+        func nonBlackPixels(_ i: CGImage?, in rect: CGRect, scale: CGFloat = 1) -> Int {
+            guard let i else { return -1 }
+            let rep = NSBitmapImageRep(cgImage: i)
+            let x0 = max(0, Int(floor(rect.minX * scale))), x1 = min(i.width, Int(ceil(rect.maxX * scale)))
+            let y0 = max(0, Int(floor(rect.minY * scale))), y1 = min(i.height, Int(ceil(rect.maxY * scale)))
+            var count = 0
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if c.redComponent > 0.02 || c.greenComponent > 0.02 || c.blueComponent > 0.02 { count += 1 }
+                }
+            }
+            return count
+        }
         func size(_ i: CGImage?) -> CGSize? { i.map { CGSize(width: $0.width, height: $0.height) } }
 
-        // Sizes: width 274, height from content; the rendered view matches the metrics.
+        // Sizes: width 274, height from content; without obstruction height >= 60, with 59x34 camera obstruction
+        // LowersBelowObstructionLayout (0x100047200..0x100047910) lowers the row below y = 34.
         let p = AirDropProgress(fraction: 0.25, itemCount: 1, isFinished: false)
-        let ps = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB")
+        let notch = CGRect(x: -29.5, y: 0, width: 59, height: 34)
+        let cameraInCard = CGRect(x: (274 - 59) / 2, y: 0, width: 59, height: 34)
+        let ps = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB", obstruction: .zero)
         ok(ps.width == 274 && ps.height >= 60, "expanded.progressSize (\(ps))")
-        let pr = size(image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB")))
+        let pr = size(image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: .zero)))
         ok(pr == CGSize(width: 274, height: ceil(ps.height)), "expanded.progressRenders (\(String(describing: pr)))")
+        let psNotch = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch)
+        ok(psNotch.width == 274 && psNotch.height > ps.height, "expanded.progressLowersForObstruction (\(ps.height) -> \(psNotch.height))")
+        let progressNotchShot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch).background(Color.black))
+        ok(nonBlackPixels(progressNotchShot, in: cameraInCard) == 0,
+           "expanded.progressClearsCamera (\(nonBlackPixels(progressNotchShot, in: cameraInCard)))")
+
         let rs = M.expandedReadyForOpenSize(title: "Received photo.jpg", subtitle: "From Kien")
-        ok(rs.width == 274 && rs.height >= 16 + 27 + 16, "expanded.readySize (\(rs))")
+        ok(rs.width == 274 && rs.height >= 16 + 27 + 8 + 16 + 16, "expanded.readySize (\(rs))")
         let rr = size(image(AirDropExpandedReadyForOpen(title: "Received photo.jpg", subtitle: "From Kien", onOpen: {})))
         ok(rr == CGSize(width: 274, height: ceil(rs.height)), "expanded.readyRenders (\(String(describing: rr)))")
+        let readyShot = image(AirDropExpandedReadyForOpen(title: "Received photo.jpg", subtitle: "From Kien", onOpen: {}).background(Color.black))
+        ok(nonBlackPixels(readyShot, in: cameraInCard) == 0,
+           "expanded.readyClearsCamera (\(nonBlackPixels(readyShot, in: cameraInCard)))")
 
         // Title: environment(\.lineLimit, 1) + truncationMode(.tail) (21.2.3), so a long received name stays on one line
-        // and the card keeps the one-line height: 16 + 4 + headline + body + 4 + 16, 80 on 26.6 where .leading(.tight)
-        // lines are 20 pt; <= 91, so a capsule (pill) under the automatic shape too.
+        // and the card keeps the one-line height.
         let short = M.expandedReadyForOpenSize(title: "Received", subtitle: "From Unknown")
         let long = M.expandedReadyForOpenSize(title: "Received GG 2.MOV", subtitle: "From Unknown")
         let longer = M.expandedReadyForOpenSize(title: "Received " + String(repeating: "Holiday video ", count: 6), subtitle: "From Unknown")
-        ok(long.height == short.height && longer.height == short.height && short.height <= 91,
+        ok(long.height == short.height && longer.height == short.height,
            "expanded.readyTitleOneLine (\(short.height), \(long.height), \(longer.height))")
         // The ReadyForOpen subtitle (.sender) has no line limit: it wraps.
         let wrap = M.expandedReadyForOpenSize(title: "Received", subtitle: "From " + String(repeating: "Somebody ", count: 8))
         ok(wrap.height > short.height, "expanded.readySubtitleWraps (\(wrap.height))")
         // ProgressView subtitle: LineConfiguration lineLimit 2 (21.2.3); title one line.
-        let one = M.expandedProgressSize(progress: p, subtitle: "12 MB")
-        let two = M.expandedProgressSize(progress: p, subtitle: String(repeating: "12 MB of 40 MB ", count: 4))
-        let many = M.expandedProgressSize(progress: p, subtitle: String(repeating: "12 MB of 40 MB ", count: 12))
+        let one = M.expandedProgressSize(progress: p, subtitle: "12 MB", obstruction: .zero)
+        let two = M.expandedProgressSize(progress: p, subtitle: String(repeating: "12 MB of 40 MB ", count: 4), obstruction: .zero)
+        let many = M.expandedProgressSize(progress: p, subtitle: String(repeating: "12 MB of 40 MB ", count: 12), obstruction: .zero)
         ok(two.height > one.height && many.height == two.height, "expanded.progressSubtitleTwoLines (\(one.height), \(two.height), \(many.height))")
 
-        // Open button: top-right inside the 16 padding, top-aligned in the HStack(.top).
+        // Open button in 27.3 Jindo ReadyForOpen: full-width (.fillingFullSize via ViewThatFits) at the bottom of the
+        // VStack(leading, 16).padding(16), spanning x: 16..258 and touching y = rs.height - 16.
         let b = M.openButtonFrame(in: rs)
-        ok(near(b.maxX, 274 - 16) && near(b.minY, 16) && b.size == M.openButtonSize(), "expanded.openButtonFrame (\(b))")
+        ok(near(b.minX, 16) && near(b.maxX, 274 - 16) && near(b.maxY, rs.height - 16) && near(b.height, M.openButtonSize().height),
+           "expanded.openButtonFrame (\(b))")
+        let readyBtnPx = readyShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(b.minX + 12), y: Int(b.midY)) }
+            .map { (Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent), Double($0.alphaComponent)) }
+        ok(readyBtnPx.map { near($0.0, 0.302, 0.03) && near($0.2, 0.302, 0.03) && $0.3 > 0.99 } ?? false,
+           "expanded.openButtonFrameHitsCapsule \(String(describing: readyBtnPx))")
 
         // AirDropUIButtonStyle(.jindoDefault, .hugging), RE-27-BEHAVIOR 21.2.5: body font, padding (10, 16, 10, 16),
         // lineLimit 1, minimumScaleFactor 0.7, Capsule sRGB gray 0.302, white label, pressed opacity 0.8.
@@ -192,7 +236,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         let tw = ceil(("Open" as NSString).size(withAttributes: [.font: body]).width)
         let os = M.openButtonSize(language: "en")
         ok(os.width == tw + 32 && os.height >= 20 + body.pointSize, "expanded.openButtonSize (\(os))")
-        // Natural size (no frame in 27.3) at 1x, as the island lays it out, matches the hit-test metrics.
+        // Natural hugging size at 1x matches openButtonSize; fillingFullSize spans the proposed width.
         let fit = NSHostingView(rootView: AirDropOpenButton(title: "Open", action: {})).fittingSize
         ok(fit == os, "expanded.openButtonRenders (\(fit))")
         let bs = 4.0
@@ -206,27 +250,26 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
 
         // Ring 38 at the right: blue fill at 1:30 for 25 %, blue stop square in the centre; zoom-done is white.
         let s = 4.0, cx = (274 - 11 - 19) * s, cy = ps.height / 2 * s, rad = 19 * M.diameterRatio * s
-        let shot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB").background(Color.black), scale: s)
+        let shot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: .zero).background(Color.black), scale: s)
         let fill = pixel(shot, cx + rad * sin(.pi / 4), cy - rad * cos(.pi / 4)), stop = pixel(shot, cx, cy)
         ok(fill.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFill \(String(describing: fill))")
         ok(stop.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.stopSquare \(String(describing: stop))")
         let done = AirDropProgress(fraction: 1, itemCount: 1, isFinished: true)
-        let dh = M.expandedProgressSize(progress: done, subtitle: nil).height
-        let dshot = image(AirDropExpandedProgress(progress: done, subtitle: nil).background(Color.black), scale: s)
+        let dh = M.expandedProgressSize(progress: done, subtitle: nil, obstruction: .zero).height
+        let dshot = image(AirDropExpandedProgress(progress: done, subtitle: nil, obstruction: .zero).background(Color.black), scale: s)
         let white = pixel(dshot, cx - rad, dh / 2 * s)
         ok(white.map { $0.0 > 0.9 && $0.1 > 0.9 && $0.2 > 0.9 } ?? false, "expanded.zoomDoneWhite \(String(describing: white))")
 
-        // Cancel hit rects (the Button wraps only the icon frame(s, s), 0x10009fb88; padding stays outside).
-        // Expanded: right inset 11, 38 x 38, centred in the HStack(.center); the stop square sits at its centre.
+        // Cancel hit rect (only expanded wraps Button(action: cancel), 0x10009fe2c).
         let er = M.expandedRingFrame(in: ps)
         ok(er == CGRect(x: 274 - 11 - 38, y: (ps.height - 38) / 2, width: 38, height: 38), "expanded.ringFrame (\(er))")
         let mid = pixel(shot, er.midX * s, er.midY * s)
         ok(mid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameOnStop \(String(describing: mid))")
-        // Compact trailing 2 + 20 + 2 (0x10008a3c4, 0x10008a590): ring 20 x 20 at x 2, vertically centred.
-        let cr = M.compactRingFrame(trailingSize: M.compactTrailingSize(sensorHeight: 34))
-        ok(cr == CGRect(x: 2, y: 7, width: 20, height: 20), "compact.ringFrame (\(cr))")
-        let cshot = image(AirDropCompactTrailing(progress: p).frame(height: 34).background(Color.black), scale: s)
-        let top = pixel(cshot, cr.midX * s, (cr.minY + 20 * (1 - M.diameterRatio) / 2 + 0.5) * s)
-        ok(top.map { $0.2 > 0.8 } ?? false, "compact.ringFrameOnRing \(String(describing: top))")
+        // Lowered expanded ring hit rect tracks the obstruction shift and lands on the stop square.
+        let erNotch = M.expandedRingFrame(in: psNotch, contentHeight: ps.height)
+        ok(erNotch.minY > er.minY, "expanded.ringFrameTracksObstruction (\(er.minY) -> \(erNotch.minY))")
+        let notchShot4x = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch).background(Color.black), scale: s)
+        let notchMid = pixel(notchShot4x, erNotch.midX * s, erNotch.midY * s)
+        ok(notchMid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameNotchOnStop \(String(describing: notchMid))")
     }
 }

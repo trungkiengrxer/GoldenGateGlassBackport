@@ -13,6 +13,7 @@ from pathlib import Path
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
@@ -280,6 +281,37 @@ METHODS = {
 }
 
 
+# AirDropViews.swift 27.3 obstruction/ReadyForOpen SwiftUI surfaces verified across retained 26.5-26.7.3 builds.
+AIRDROP_SWIFTUI_SYMBOLS = (
+    "_$s7SwiftUI11AlignmentIDMp",
+    "_$s7SwiftUI12ScaledMetricV12wrappedValue10relativeToACyxGx_AA4FontV9TextStyleOtcfC",
+    "_$s7SwiftUI12ScaledMetricV12wrappedValuexvg",
+    "_$s7SwiftUI12ViewThatFitsV2in7contentACyxGAA4AxisO3SetV_xyXEtcfC",
+    "_$s7SwiftUI13LayoutSubviewV10dimensions2inAA14ViewDimensionsVAA08ProposedG4SizeV_tF",
+    "_$s7SwiftUI13LayoutSubviewV5place2at6anchor8proposalySo7CGPointV_AA9UnitPointVAA16ProposedViewSizeVtF",
+    "_$s7SwiftUI14ViewDimensionsV8explicit12CoreGraphics7CGFloatVSgAA17VerticalAlignmentV_tcig",
+    "_$s7SwiftUI17VerticalAlignmentV17firstTextBaselineACvgZ",
+    "_$s7SwiftUI4FontV7LeadingO5tightyA2EmFWC",
+)
+
+
+def linked_swiftui_imports(dylib):
+    if not dylib.is_file():
+        return ()
+    out = subprocess.check_output(["nm", "-m", "-u", str(dylib)], text=True)
+    return tuple(sorted({
+        next(part for part in line.split() if part.startswith("_"))
+        for line in out.splitlines()
+        if "(from SwiftUI)" in line or "(from SwiftUICore)" in line
+    }))
+
+
+def verify_swiftui_exports(symbols, swiftui, swiftuicore):
+    missing = [s for s in symbols if s not in swiftui.exports and s not in swiftuicore.exports]
+    assert not missing, f"missing SwiftUI exports: {missing[:5]}"
+    return len(symbols)
+
+
 def verify_row(row, image, osd_encodings=None):
     address = int(row["addr_build"], 16)
     expected = row["bytes_checked"]
@@ -397,10 +429,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apple-bin", type=Path, default=Path(os.environ.get("GG_APPLE_BIN", repo / "apple-bin")))
     parser.add_argument("--evidence", type=Path, default=repo / "docs/multi-build/island.tsv")
+    parser.add_argument("--dylib", type=Path, default=Path(os.environ.get("ISLAND_BUILD", repo / "island/build")) / "GGIsland.dylib")
     args = parser.parse_args()
     if not args.apple_bin.is_dir():
         print("SKIP: apple-bin/ not present")
         return 0
+    dylib_swiftui_imports = linked_swiftui_imports(args.dylib)
+    required_swiftui = tuple(sorted(set(AIRDROP_SWIFTUI_SYMBOLS) | set(dylib_swiftui_imports)))
     with args.evidence.open() as source:
         rows = list(csv.DictReader(source, delimiter="\t"))
     # Reference rows 30-52 establish the 23 exact signatures. Every image is decoded independently below.
@@ -482,6 +517,23 @@ def main():
         except (AssertionError, ValueError, KeyError) as error:
             failures.append(f"{build} centerhud consumer: {error}")
         if seen != features: failures.append(f"{build}: missing feature checks {sorted(features - seen)}")
+        try:
+            swiftui = Image(actual_image(build_root, args.apple_bin, "SwiftUI"))
+            total += verify_swiftui_exports(required_swiftui, swiftui, images["SwiftUICore"])
+            # Negative check: removing a required AirDrop SwiftUI export must fail verification.
+            probe = AIRDROP_SWIFTUI_SYMBOLS[3]
+            saved_su = swiftui.exports.pop(probe, None)
+            saved_suc = images["SwiftUICore"].exports.pop(probe, None)
+            try:
+                verify_swiftui_exports(AIRDROP_SWIFTUI_SYMBOLS, swiftui, images["SwiftUICore"])
+                failures.append(f"{build}: missing AirDrop SwiftUI export accepted")
+            except AssertionError:
+                total += 1
+            if saved_su is not None: swiftui.exports[probe] = saved_su
+            if saved_suc is not None: images["SwiftUICore"].exports[probe] = saved_suc
+            print(f"OK   offline.{build}.airdrop-swiftui-imports ({len(required_swiftui)})")
+        except (AssertionError, ValueError, KeyError, OSError) as error:
+            failures.append(f"{build} airdrop-swiftui-imports: {error}")
         # Verify the real CoreGraphics export is a reexport; the provider bytes are checked separately above.
         graphics = Image(actual_image(build_root, args.apple_bin, "CoreGraphics"))
         if not isinstance(graphics.exports.get("_CGSessionCopyCurrentDictionary"), str):

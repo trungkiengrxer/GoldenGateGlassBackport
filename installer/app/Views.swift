@@ -43,7 +43,7 @@ struct ContentView: View {
                 Text("Includes camera and microphone controls, screen sharing and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately.").foregroundStyle(.secondary)
             }
             Section("Apply System Changes") {
-                    Text("Dock, Mission Control and the affected menu bar interfaces will briefly close and reopen.")
+                    Text("Dock, Mission Control, Notification Center and the affected menu bar interfaces will briefly close and reopen.")
                         .font(.callout).foregroundStyle(.secondary)
                     Button("Restart System Interfaces") { store.restartSystemInterfaces() }.buttonStyle(.glass)
                     if let failure = store.restartFailure {
@@ -77,6 +77,10 @@ struct ContentView: View {
                 }
             }
             Section {
+                if store.logLevel == .errors {
+                    Text("Logging is set to Errors Only. Normal feature checks are not written to logs.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if store.glassFeatures.isEmpty && store.appFeatures.isEmpty && store.islandFeatures.isEmpty {
                     Text("No feature status logged yet.").foregroundStyle(.secondary)
                 }
@@ -96,7 +100,13 @@ struct ContentView: View {
             } footer: {
                 Text("Results are from the last check. Open Logs for technical details.").foregroundStyle(.secondary)
             }
-            Section {
+            Section("Diagnostics") {
+                Picker("Logging", selection: Binding(get: { store.logLevel }, set: { store.setLogLevel($0) })) {
+                    ForEach(LogLevel.allCases, id: \.self) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                Text(store.logLevel.detail).font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Button("Open Logs") { store.openLogs() }.buttonStyle(.glass)
                     Spacer()

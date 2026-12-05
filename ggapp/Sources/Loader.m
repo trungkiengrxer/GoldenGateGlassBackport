@@ -14,34 +14,68 @@
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/stat.h>
 
+enum { GGLogErrors = 0, GGLogStandard = 1, GGLogVerbose = 2 };
 static NSString *gLogDir, *gBid;
 static NSDictionary *gSettings;
 static const char *gState = "inactive:init";
+static int gLogLevel = GGLogStandard;
 
 const char *gg_state(void) { return gState; }
 
-void ggLog(NSString *fmt, ...) {
+static int parseLogLevel(id raw) {
+    if (![raw isKindOfClass:[NSString class]]) return GGLogStandard;
+    NSString *s = [(NSString *)raw lowercaseString];
+    if ([s isEqualToString:@"errors"]) return GGLogErrors;
+    if ([s isEqualToString:@"verbose"]) return GGLogVerbose;
+    return GGLogStandard;
+}
+
+static void rotateLogIfLarge(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size >= 512 * 1024) {
+        char bak[PATH_MAX];
+        if (snprintf(bak, sizeof bak, "%s.1", path) < (int)sizeof bak) (void)rename(path, bak);
+    }
+}
+
+static void writeLogLine(NSString *line) {
     if (!gLogDir) return;
-    va_list ap; va_start(ap, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *line = [NSString stringWithFormat:@"%@ %@[%d] %@\n", [NSDate date], gBid ?: @"?", getpid(), msg];
     NSString *path = [gLogDir stringByAppendingPathComponent:@"ggapp.log"];
+    const char *p = path.fileSystemRepresentation;
+    rotateLogIfLarge(p);
     // Independent processes also append feature lines to this file. Never seek on a separate descriptor.
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
 }
 
-void gg_log_c(const char *s) { ggLog(@"%@", @(s)); }   // %s uses the system encoding and breaks non-ASCII text
+static void ggLogAtLevel(int minLevel, NSString *fmt, va_list ap) {
+    if (!gLogDir || gLogLevel < minLevel) return;
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    writeLogLine([NSString stringWithFormat:@"%@ %@[%d] %@\n", [NSDate date], gBid ?: @"?", getpid(), msg]);
+}
+
+static void ggErrorLog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt); ggLogAtLevel(GGLogErrors, fmt, ap); va_end(ap);
+}
+
+static void ggInfoLog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt); ggLogAtLevel(GGLogStandard, fmt, ap); va_end(ap);
+}
+
+void ggLog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt); ggLogAtLevel(GGLogVerbose, fmt, ap); va_end(ap);
+}
+
+void gg_log_c(const char *s) { ggInfoLog(@"%@", @(s)); }   // %s uses the system encoding and breaks non-ASCII text
+void gg_debug_log_c(const char *s) { ggLog(@"%@", @(s)); }
 
 void gg_feature_log(const char *feature, BOOL on, const char *reason) {
     if (!gLogDir) return;
-    NSString *line = [NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(),
-                      feature, on ? "on" : "off", on ? "checks passed" : reason];
-    NSString *path = [gLogDir stringByAppendingPathComponent:@"ggapp.log"];
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
+    if (gLogLevel == GGLogErrors && (on || (reason && strstr(reason, "disabled in settings")))) return;
+    writeLogLine([NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(),
+                  feature, on ? "on" : "off", on ? "checks passed" : reason]);
 }
 
 static BOOL checkFailed(const char *feature, NSString *reason) {
@@ -166,8 +200,8 @@ static BOOL crashGuardTrips(void) {
     if (crashes >= 3) {
         [fm createFileAtPath:guardPath(@"excluded") contents:nil attributes:nil];
         clearGuard();
-        ggLog(@"crash guard: %llu consecutive crashes (none survived 60 s), self-excluded (delete %@ to re-enable)",
-              crashes, guardPath(@"excluded"));
+        ggErrorLog(@"crash guard: %llu consecutive crashes (none survived 60 s), self-excluded (delete %@ to re-enable)",
+                   crashes, guardPath(@"excluded"));
         return YES;
     }
     gGuardTest = getenv("GG_GUARD_TEST") != NULL;
@@ -216,7 +250,7 @@ void gg_install_all(void) {
             void (*f)(void) = h ? dlsym(h, "gg_legibility_install") : NULL;
             if (f) f(); else {
                 const char *error = dlerror() ?: "missing gg_legibility_install";
-                ggLog(@"cannot load %@: %s", p, error);
+                ggErrorLog(@"cannot load %@: %s", p, error);
                 gg_feature_log("legibility", NO, error);
                 gg_feature_log("appRecipes", NO, "legibility library unavailable");
             }
@@ -249,13 +283,14 @@ __attribute__((constructor)) static void ggAppInit(void) {
         const char *prefs = getenv("GG_PREFS");
         gSettings = prefs ? [NSDictionary dictionaryWithContentsOfFile:@(prefs)]
                           : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
+        gLogLevel = parseLogLevel(gSettings[@"GGApp.logLevel"]);
         if ([gSettings[@"GGApp.disable"] boolValue]) { gState = "inactive:disabled"; return; }
         if (appex && !ggSetting(@"GGApp.appex")) { gState = "inactive:appex"; return; }
         NSArray *excl = [kDefaultExclude() arrayByAddingObjectsFromArray:gSettings[@"GGApp.exclude"] ?: @[]];
         if ([excl containsObject:gBid]) { gState = "inactive:excluded"; return; }
         if (crashGuardTrips()) { gState = "inactive:guard"; return; }
         gState = "active";
-        ggLog(@"loaded into %@", mb.bundlePath);
+        ggInfoLog(@"loaded into %@", mb.bundlePath);
         gg_install_all();
     }
 }
