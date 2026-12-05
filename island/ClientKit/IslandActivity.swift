@@ -108,7 +108,7 @@ public enum IslandActivityKit {
         let e = AnyView(expanded())
         self.makeSurfaceContent = [
             .compactLeading: { RenderSurface(view: l, maxSize: $0, fixedHeight: $1) },
-            .compactTrailing: { RenderSurface(view: t, maxSize: $0, fixedHeight: $1) },
+            .compactTrailing: { RenderSurface(view: t, maxSize: $0, fixedHeight: $1, allowsZeroWidth: true) },
             .minimal: { RenderSurface(view: m, maxSize: $0, fixedHeight: $1) },
             .expanded: { RenderSurface(view: e, maxSize: $0, fixedHeight: $1) },
         ]
@@ -142,7 +142,7 @@ public enum IslandActivityKit {
         self.expandedLayout = expandedLayout
         self.makeSurfaceContent = [
             .compactLeading: { RenderSurface(contentView: compactLeadingView(), maxSize: $0, fixedHeight: $1) },
-            .compactTrailing: { RenderSurface(contentView: compactTrailingView(), maxSize: $0, fixedHeight: $1) },
+            .compactTrailing: { RenderSurface(contentView: compactTrailingView(), maxSize: $0, fixedHeight: $1, allowsZeroWidth: true) },
             .minimal: { RenderSurface(contentView: minimalView(), maxSize: $0, fixedHeight: $1) },
             .expanded: { RenderSurface(contentView: expandedView(), maxSize: $0, fixedHeight: $1) },
         ]

@@ -14,6 +14,7 @@ private final class FakeStatusItem: NSObject {
 private final class FakeRecordingSession: NSObject {
     @objc var recordedTime = 12.0
     @objc var canStopRecording = true
+    var mouseDownTime: Double?
     @objc var statusItem: FakeStatusItem? = FakeStatusItem()
     @objc func stopRecording() {}
 }
@@ -100,6 +101,13 @@ private final class ToolbarAXNode: NSObject {
         hider.update(session: session, active: false)
         check(preHidden.hidden == true, "preservesPreHiddenStatusItem")
         check(ScreenshotNativeState.statusItemCompatibilityFailure() == nil, "hostNSStatusItemABIValid")
+        check(ScreenshotNativeState.setTrimTimestamp(session, hostTime: 123.5, expectedClassName: nil)
+              && session.mouseDownTime == 123.5, "writesTrimTimestampToNativeSession")
+        check(!ScreenshotNativeState.setTrimTimestamp(session, hostTime: .nan, expectedClassName: nil)
+              && !ScreenshotNativeState.setTrimTimestamp(session, hostTime: -1, expectedClassName: nil),
+              "rejectsInvalidTrimTimestamp")
+        check(!ScreenshotNativeState.setTrimTimestamp(session, hostTime: 50.0, expectedClassName: "screencaptureui.ScreenRecordingSession")
+              && session.mouseDownTime == 123.5, "trimClassMismatchFailsClosed")
         exit(failures == 0 ? 0 : 1)
     }
 }

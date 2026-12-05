@@ -14,7 +14,9 @@ final class Store {
     static let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
     static let logsDir = home + "/Library/Logs/GoldenGate"
 
-    var problem: String?       // nil: machine meets the requirements
+    var language: UILanguage = UILanguage.parse(UserDefaults.standard.string(forKey: UILanguage.prefKey))
+    private var problemCode: Int32?
+    var problem: String? { problemCode.flatMap { machineProblem(checkExitCode: $0, language: language) } }
     var daemonRunning = false
     var agentRunning = false
     var glassActive = false    // the current WindowServer has loaded GGGlass
@@ -29,14 +31,32 @@ final class Store {
     var excluded: [String] = []
     var glassChanged = false   // GGGlass kill-switch changed during this app run: WindowServer restart needed
     var pendingSystemRestarts: Set<String> = []
-    var restartFailure: String?
+    var pendingSystemRestartKeys: [String] = []
+    var pendingAppEffectKeys: [String] = []
+    private var hasRestartFailure = false
+    var restartFailure: String? {
+        guard hasRestartFailure else { return nil }
+        return language == .vietnamese
+            ? "Không thể khởi động lại một số giao diện hệ thống. Hãy thử lại, hoặc đăng xuất rồi đăng nhập lại."
+            : "Some system interfaces could not restart. Try again, or log out and back in."
+    }
 
     var everythingOff: Bool { glassOff && appOff }
     var islandEnabled: Bool { values["island"] ?? true }
 
+    func setLanguage(_ newLanguage: UILanguage) {
+        language = newLanguage
+        UserDefaults.standard.set(newLanguage.rawValue, forKey: UILanguage.prefKey)
+    }
+
+    func dismissAppRestartReminder() {
+        pendingAppEffectKeys.removeAll()
+    }
+
     func refresh() {
+        language = UILanguage.parse(UserDefaults.standard.string(forKey: UILanguage.prefKey))
         let check = Bundle.main.path(forResource: "check", ofType: "sh") ?? ""
-        problem = machineProblem(checkExitCode: run("/bin/zsh", [check]).status)
+        problemCode = run("/bin/zsh", [check]).status
         daemonRunning = run("/bin/launchctl", ["print", "system/com.goldengateglass.daemon"]).status == 0
         agentRunning = run("/bin/launchctl", ["print", "gui/\(getuid())/com.goldengateglass.agent"]).status == 0
         let ws = Int32(run("/usr/bin/pgrep", ["-x", "WindowServer"]).out.split(separator: "\n").first ?? "") ?? 0
@@ -64,7 +84,17 @@ final class Store {
         let prefKey = allEffects.first(where: { $0.key == key })?.prefKey ?? ("GGApp." + key)
         setPref(prefKey, on)
         values[key] = on
-        pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: key))
+        let restarts = systemInterfaceRestarts(key: key)
+        if !restarts.isEmpty {
+            pendingSystemRestarts.formUnion(restarts)
+            if !pendingSystemRestartKeys.contains(key) {
+                pendingSystemRestartKeys.append(key)
+            }
+        } else if !notifiesIslandSettings(key: key) {
+            if !pendingAppEffectKeys.contains(key) {
+                pendingAppEffectKeys.append(key)
+            }
+        }
         if notifiesIslandSettings(key: key) { notify_post(islandSettingsNotificationName) }
     }
 
@@ -78,7 +108,14 @@ final class Store {
         pendingSystemRestarts = applySystemInterfaceRestarts(requested) { service in
             run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
         }
-        restartFailure = pendingSystemRestarts.isEmpty ? nil : "Some system interfaces could not restart. Try again, or log out and back in."
+        if requested.contains("com.apple.SystemUIServer.agent") {
+            // RunningBoard suspends ScreenshotControls.appex and defers SIGTERM; force-kill so Control Center reconnects.
+            _ = run("/usr/bin/killall", ["-9", "ScreenshotControls"])
+        }
+        hasRestartFailure = !pendingSystemRestarts.isEmpty
+        if pendingSystemRestarts.isEmpty {
+            pendingSystemRestartKeys.removeAll()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
     }
 
@@ -86,6 +123,9 @@ final class Store {
         FileManager.default.createFile(atPath: Self.disableFile, contents: nil)
         setPref("GGApp.disable", true)
         pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: "disable"))
+        if !pendingSystemRestartKeys.contains("disable") {
+            pendingSystemRestartKeys.append("disable")
+        }
         glassChanged = true
         refresh()
     }
@@ -97,6 +137,9 @@ final class Store {
         }
         setPref("GGApp.disable", nil)
         pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: "disable"))
+        if !pendingSystemRestartKeys.contains("disable") {
+            pendingSystemRestartKeys.append("disable")
+        }
         glassChanged = true
         refresh()
     }
@@ -112,7 +155,7 @@ final class Store {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
             } else {
                 pendingSystemRestarts.insert(service)
-                restartFailure = "Some system interfaces could not restart. Try again, or log out and back in."
+                hasRestartFailure = true
             }
         }
         refresh()
@@ -121,11 +164,14 @@ final class Store {
     func openLogs() { NSWorkspace.shared.open(URL(fileURLWithPath: Self.logsDir)) }
 
     func uninstall() {
+        let vi = language == .vietnamese
         let alert = NSAlert()
-        alert.messageText = "Uninstall Golden Gate Glass?"
-        alert.informativeText = "This removes the background helpers and this app. Remaining files are removed the next time you restart your Mac."
-        alert.addButton(withTitle: "Uninstall")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = vi ? "Gỡ cài đặt Golden Gate Glass?" : "Uninstall Golden Gate Glass?"
+        alert.informativeText = vi
+            ? "Thao tác này sẽ xóa các trình chạy nền và ứng dụng này. Các tệp còn lại sẽ được xóa ở lần khởi động lại máy Mac tiếp theo."
+            : "This removes the background helpers and this app. Remaining files are removed the next time you restart your Mac."
+        alert.addButton(withTitle: vi ? "Gỡ cài đặt" : "Uninstall")
+        alert.addButton(withTitle: vi ? "Hủy" : "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn, let script = Bundle.main.path(forResource: "uninstall", ofType: "sh") else { return }
         var error: NSDictionary?
@@ -133,10 +179,10 @@ final class Store {
         NSAppleScript(source: source)?.executeAndReturnError(&error)
         let done = NSAlert()
         if let error {
-            done.messageText = "Uninstall did not finish"
-            done.informativeText = error[NSAppleScript.errorMessage] as? String ?? "Unknown error."
+            done.messageText = vi ? "Không thể hoàn tất gỡ cài đặt" : "Uninstall did not finish"
+            done.informativeText = error[NSAppleScript.errorMessage] as? String ?? (vi ? "Lỗi không xác định." : "Unknown error.")
         } else {
-            done.messageText = "Restart your Mac to finish uninstalling."
+            done.messageText = vi ? "Khởi động lại máy Mac để hoàn tất gỡ cài đặt." : "Restart your Mac to finish uninstalling."
         }
         done.runModal()
         if error == nil { NSApp.terminate(nil) }

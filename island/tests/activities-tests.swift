@@ -352,9 +352,16 @@ private final class AttributionSnapshot: NSObject {
         ok(c.shape.frame == CGRect(x: 879.5, y: 1039, width: 177.5, height: 34) && c.trailingX == 1009,
            "privacy.compact \(c.shape.frame) \(String(describing: c.trailingX))")
         ok(c.trailingX! - (g.privacyIndicatorCenter!.x + 3.5) == M.padding, "privacy.compactClearsDot")
-        // No trailing view: the trailing side is the indicator alone (19.5 > 0.75 x 23 = 17).
-        ok(g.compact(leading: 10, trailing: nil).shape.frame == CGRect(x: 907.5, y: 1039, width: 101.5, height: 34),
+        // No trailing view: trailing wing uses indicatorExtension (28.5 > 0.75 x 23), giving 15 pt right cap margin.
+        ok(g.compact(leading: 10, trailing: nil).shape.frame == CGRect(x: 907.5, y: 1039, width: 110.5, height: 34),
            "privacy.compactLeadingOnly \(g.compact(leading: 10, trailing: nil).shape.frame)")
+        // Screen recording compact (leading 17 pt, dot 11 pt, d = 7 pt): 15 pt right cap margin (maxX 1018) matching inert.
+        let rec = g.compact(leading: 17, trailing: nil)
+        ok(rec.shape.frame == CGRect(x: 903.5, y: 1039, width: 114.5, height: 34) && rec.trailingX == nil,
+           "privacy.compactScreenRecording \(rec)")
+        let recZero = g.compact(leading: 17, trailing: 0)
+        ok(recZero.shape == rec.shape && recZero.leadingX == rec.leadingX && recZero.trailingX == nil,
+           "privacy.compactZeroTrailing \(recZero)")
         // FOOTAGE-MAC-PROLED 4 (2x, dot 6 pt): dot-only pill ~114 pt; camera pill grows ~47 pt right, 36-38 left, 141-145 wide.
         var f = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2)
         f.privacyIndicatorDiameter = 6

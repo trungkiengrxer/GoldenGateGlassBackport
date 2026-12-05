@@ -251,6 +251,10 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(mediaActivity(camera: ["us.zoom.xos"], mic: ["us.zoom.xos"], screen: []) == .av(.camera), "mediaCameraWinsOverMic")
         expect(mediaActivity(camera: [], mic: ["test.recorder"], screen: ["com.apple.screencaptureui"]) == .screenRecording,
                "mediaScreenRecordingFirst")
+        expect(mediaActivity(camera: [], mic: [], screen: ["com.apple.systemuiserver"]) == .screenRecording,
+               "mediaSystemUIServerScreenRecording")
+        expect(effectiveMediaActivities([.screenRecording], clientBundles: ["com.apple.screencaptureui"]).isEmpty,
+               "effectiveMediaDedupsNativeScreenRecordingClient")
         expect(mediaActivity(camera: [], mic: [], screen: ["com.example.Sharer"]) == nil, "mediaOtherScreenCaptureIgnored")
         // All activities at once, in priority order; camera + mic of a call is one AV module (camera icon).
         expect(mediaActivities(camera: ["us.zoom.xos"], mic: ["us.zoom.xos"], screen: ["com.apple.screencaptureui"])
@@ -301,6 +305,26 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(adjunctBesideExpanded(expanded: .client("test/recorder"), elements: [.client("test/recorder"), .media(.av(.camera)), .nowPlaying])
                == .media(.av(.camera)), "expandedAdjunctSkipsNowPlaying")
         expect(adjunctBesideExpanded(expanded: .airDrop, elements: [.airDrop]) == nil, "expandedAdjunctNotItself")
+        // screencaptureui client activities remain beside expanded Now Playing (RE 22.25 static table), ordinary clients do not.
+        let recAct = ClientActivity(token: 1, pid: 100, bundleID: "com.apple.screencaptureui", activityID: "rec",
+                                    kind: "screenRecording", priority: .high, surfaces: [:], order: 1)
+        let ordAct = ClientActivity(token: 2, pid: 101, bundleID: "com.example.timer", activityID: "app",
+                                    kind: "timer", priority: .high, surfaces: [:], order: 2)
+        let conseq = consequentialClientIDs(activities: [recAct, ordAct], faceTimeID: "ft/1")
+        expect(conseq == Set([recAct.id, "ft/1"]), "consequentialClientIDsIncludeScreencaptureui")
+        expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.client(recAct.id), .nowPlaying],
+                                     consequentialClientIDs: conseq) == .client(recAct.id),
+               "screencaptureuiRemainsAdjunctBesideExpanded")
+        expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.client(ordAct.id), .nowPlaying],
+                                     consequentialClientIDs: conseq) == nil,
+               "ordinaryClientStillRecombinesBesideExpanded")
+        expect(shouldShowStopRecordingTip(alreadyShown: false, isCompactScreenRecording: true)
+               && !shouldShowStopRecordingTip(alreadyShown: true, isCompactScreenRecording: true)
+               && !shouldShowStopRecordingTip(alreadyShown: false, isCompactScreenRecording: false),
+               "stopRecordingTipShowsOnceOnCompact")
+        expect(stopRecordingTipText(language: "en") == "Click to stop screen recording"
+               && !stopRecordingTipText(language: "vi").isEmpty,
+               "stopRecordingTipText")
         // The user-expanded element outranks the split while it is still present.
         expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [.screenRecording, .av(.mic)],
                                    mediaExpanded: .screenRecording, nowPlayingExpanded: false) == .media(.screenRecording),

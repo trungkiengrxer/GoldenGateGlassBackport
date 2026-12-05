@@ -130,6 +130,11 @@ private func ok(_ c: Bool, _ name: String) {
         let zero = clampSurface(ActivitySurface(contextID: 4, width: 0, height: 0), variant: .expanded, metrics: m)
         ok(zero == ActivitySurface(contextID: 4, width: 1, height: 1), "clamp.zero")
 
+        let ctZero = clampSurface(ActivitySurface(contextID: 5, width: 0, height: 34), variant: .compactTrailing, metrics: m)
+        ok(ctZero == ActivitySurface(contextID: 5, width: 0, height: 34), "clamp.compactTrailingZero")
+        let clZero = clampSurface(ActivitySurface(contextID: 6, width: 0, height: 34), variant: .compactLeading, metrics: m)
+        ok(clZero == ActivitySurface(contextID: 6, width: 1, height: 34), "clamp.compactLeadingZero")
+
         ok(activityClientNotification(token: 7) == "com.goldengate.island.client.7"
            && activityAliasPortName(group: "group.test.recorder") == "group.test.recorder.com.goldengate.island.api"
            && activityAliasPortNames(groups: [" group.a ", "", "group.a", "group.b"])

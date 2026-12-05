@@ -55,7 +55,7 @@ static BOOL retNO(id self, SEL _cmd) { return NO; }
 /// column (platterInsets 0) -> 0, no background, content shows through behind the sidebar. [I] 27 gives an edge sidebar
 /// column the abutted background (branch 1 only fits edge sidebars; the non-floating 27 tab sidebar also uses
 /// abuttedBackground); the 27 layout engine (Swift, stripped) has not been read. Applies only to the primary column when the
-/// split view sets primaryBackgroundStyle = sidebar (1).
+/// split view sets primaryBackgroundStyle = sidebar (1) or the private floating sidebar style (2, used by FaceTime).
 static IMP gLayoutColumn, gPanelBgStyle;
 static __unsafe_unretained id gLayingOutImpl;   // main thread only, during _layoutColumnViewForColumn:layout:
 static void hLayoutColumn(id self, SEL _cmd, id column, id layout) {
@@ -67,8 +67,10 @@ static void hLayoutColumn(id self, SEL _cmd, id column, id layout) {
 static long hPanelBgStyle(id self, SEL _cmd, long column) {
     long st = ((long (*)(id, SEL, long))gPanelBgStyle)(self, _cmd, column);
     SEL p = sel_registerName("primaryBackgroundStyle");
-    if (st == 0 && column == 0 && gLayingOutImpl && [gLayingOutImpl respondsToSelector:p]
-        && ((long (*)(id, SEL))objc_msgSend)(gLayingOutImpl, p) == 1) return 1;
+    if (st == 0 && column == 0 && gLayingOutImpl && [gLayingOutImpl respondsToSelector:p]) {
+        long pbs = ((long (*)(id, SEL))objc_msgSend)(gLayingOutImpl, p);
+        if (pbs == 1 || pbs == 2) return 1;
+    }
     return st;
 }
 

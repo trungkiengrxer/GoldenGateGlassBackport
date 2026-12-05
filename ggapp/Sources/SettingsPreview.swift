@@ -14,8 +14,31 @@ enum GGPreviewRes {
         return [lib.appendingPathComponent("Resources/SettingsPreview"), lib.appendingPathComponent("../Resources/SettingsPreview").standardized]
             .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Localizable.loctable").path) }
     }()
-    /// Localizable.loctable string table of the 27 framework (43 languages).
-    static let bundle: Bundle? = dir.flatMap { Bundle(url: $0) }
+    /// Localizable.loctable string table of the 27 framework (43 languages), keyed by localization name.
+    static let strings: [String: [String: String]] = loadStrings(from: dir?.appendingPathComponent("Localizable.loctable"))
+    static func loadStrings(from url: URL?) -> [String: [String: String]] {
+        guard let url, let raw = NSDictionary(contentsOf: url) as? [String: Any] else { return [:] }
+        var out: [String: [String: String]] = [:]
+        for (k, v) in raw where k != "LocProvenance" {
+            if let m = v as? [String: String] { out[k] = m }
+        }
+        return out
+    }
+    /// Looks up directly in Localizable.loctable using Locale.preferredLanguages so non-main bundles work in extensions without Info.plist.
+    static func localizedString(_ key: String, from table: [String: [String: String]] = strings,
+                                preferredLanguages: [String] = Locale.preferredLanguages) -> String? {
+        let locs = Array(table.keys)
+        guard !locs.isEmpty else { return nil }
+        for loc in Bundle.preferredLocalizations(from: locs, forPreferences: preferredLanguages) + ["en"] {
+            if let s = table[loc]?[key], !s.isEmpty { return resolveInflection(s) }
+        }
+        return nil
+    }
+    private static func resolveInflection(_ s: String) -> String {
+        guard s.contains("^[") else { return s }
+        let opts = AttributedString.MarkdownParsingOptions(allowsExtendedAttributes: true, interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: s, options: opts)).map { String($0.inflected().characters) } ?? s
+    }
     private static var cache: [String: NSImage] = [:]
     static func nsImage(_ name: String) -> NSImage? {
         if let im = cache[name] { return im }
@@ -26,8 +49,11 @@ enum GGPreviewRes {
     static func image(_ name: String) -> Image { nsImage(name).map { Image(nsImage: $0) } ?? Image(systemName: "photo") }
 }
 
-/// Text(key, bundle: 27 string table) like the framework's Text(_:tableName:bundle:comment:).
-func ggL(_ key: String) -> Text { Text(LocalizedStringKey(key), tableName: "Localizable", bundle: GGPreviewRes.bundle) }
+/// Text(key) from the 27 Localizable.loctable; falls back to the English key when preview resources are absent.
+func ggL(_ key: String) -> Text {
+    if let s = GGPreviewRes.localizedString(key) { return Text(s) }
+    return Text(LocalizedStringKey(key), tableName: "Localizable", bundle: nil)
+}
 
 private func ggSettingDefault(_ key: String, _ def: Bool) -> Bool {
     typealias Fn = @convention(c) (NSString, Bool) -> Bool
@@ -455,12 +481,12 @@ extension GGPreviewModel { func register() -> Self { lastPreview = self; return 
 
 @_cdecl("gg_settings_preview_state") public func ggSettingsPreviewState() -> UnsafePointer<CChar> {
     struct S { static var buf: [CChar] = [] }
-    var d: [String: Any] = ["resources": GGPreviewRes.dir?.path ?? "", "locs": GGPreviewRes.bundle?.localizations.count ?? 0]
+    var d: [String: Any] = ["resources": GGPreviewRes.dir?.path ?? "", "locs": GGPreviewRes.strings.count]
     if let m = lastPreview {
         d.merge(["photoOpacity": m.photoOpacity, "demoScrollOffset": m.demoScrollOffset, "scrollDemoFinished": m.scrollDemoFinished,
                  "orEnabled": m.orEnabled, "orCharCount": m.orCharCount, "orLocked": m.orLocked, "orOpacity": m.orOpacity,
                  "haptics": m.haptics, "bottom": m.lastBottomDistance, "images": ["apple-park", "architecture", "pond", "rainbow", "clarus"].filter { GGPreviewRes.nsImage($0) != nil }.count,
-                 "title": GGPreviewRes.bundle?.localizedString(forKey: "Welcome to Apple Park", value: nil, table: "Localizable") ?? ""]) { $1 }
+                 "title": GGPreviewRes.localizedString("Welcome to Apple Park") ?? ""]) { $1 }
     }
     S.buf = Array((String(data: (try? JSONSerialization.data(withJSONObject: d)) ?? Data(), encoding: .utf8) ?? "{}").utf8CString)
     return S.buf.withUnsafeBufferPointer { $0.baseAddress! }

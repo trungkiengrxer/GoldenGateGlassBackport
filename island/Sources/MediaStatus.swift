@@ -85,12 +85,15 @@ enum MicrophoneModes {
     }
 }
 
+/// System bundles whose ScreenStatus screenCaptureAttribution represents macOS Screen Recording.
+private let screenRecordingSystemBundles: Set<String> = ["com.apple.screencaptureui", "com.apple.systemuiserver"]
+
 /// Attributed apps produce screen recording and one AV module (camera icon wins).
 /// Opt-in client surfaces replace only their own microphone activity, never the privacy indicator.
 func mediaActivities(camera: [String], mic: [String], screen: [String],
                      replacingMicrophoneBundles: Set<String> = [], sharing: Bool = false) -> [MediaActivity] {
     let otherMic = mic.filter { !replacingMicrophoneBundles.contains($0) }
-    return (screen.contains("com.apple.screencaptureui") ? [.screenRecording] : [])
+    return (screen.contains(where: { screenRecordingSystemBundles.contains($0) }) ? [.screenRecording] : [])
         + (AVActivityIcon.current(camera: !camera.isEmpty, mic: !otherMic.isEmpty, sharing: sharing).map { [.av($0)] } ?? [])
 }
 
@@ -152,6 +155,9 @@ final class MediaStatusMonitor {
     private let domain: NSObject
     private let log = Logger(subsystem: "com.goldengate.island", category: "media")
     private var lastSummary = ""
+    private var systemUIServerConfirmed = false
+    private var systemUIServerDebounce: DispatchWorkItem?
+    static let systemUIServerRecordingDelay: TimeInterval = 0.25
 
     init?() {
         guard Self.compatibilityFailure() == nil,
@@ -174,7 +180,10 @@ final class MediaStatusMonitor {
         refresh()
     }
 
-    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+    deinit {
+        systemUIServerDebounce?.cancel()
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
 
     func refresh() { update(domain.value(forKey: "data") as AnyObject?) }
 
@@ -194,15 +203,36 @@ final class MediaStatusMonitor {
             lastSummary = summary
             log.notice("media status \(summary, privacy: .public)")
         }
+        let hasUI = screen.contains("com.apple.screencaptureui")
+        let hasSys = screen.contains("com.apple.systemuiserver")
+        if !hasSys {
+            systemUIServerDebounce?.cancel()
+            systemUIServerDebounce = nil
+            systemUIServerConfirmed = false
+        } else if hasUI {
+            systemUIServerDebounce?.cancel()
+            systemUIServerDebounce = nil
+            systemUIServerConfirmed = true
+        } else if !systemUIServerConfirmed, systemUIServerDebounce == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.systemUIServerConfirmed = true
+                self.systemUIServerDebounce = nil
+                self.refresh()
+            }
+            systemUIServerDebounce = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.systemUIServerRecordingDelay, execute: work)
+        }
+        let effectiveScreen = screen.filter { $0 != "com.apple.systemuiserver" || systemUIServerConfirmed }
         // Eligibility comes from AVFoundation, independently of the unfiltered privacy attributions.
         let micWithModes = nativeApplications.map { apps in
             apps.filter { $0.usesMicrophone && $0.microphone?.modes.isEmpty == false }.map(\.id).sorted()
         } ?? Set(mic).filter { MicrophoneModes.supportsActivity(bundleID: $0) }.sorted()
         cameraBundles = camera
         microphoneBundles = micWithModes
-        screenBundles = screen
+        screenBundles = effectiveScreen
         hasSharingActivity = nativeApplications?.contains { !$0.streams.isEmpty || $0.isSharingViaLegacyAPI } == true
-        onChange?(mediaActivities(camera: camera, mic: micWithModes, screen: screen, sharing: hasSharingActivity),
+        onChange?(mediaActivities(camera: camera, mic: micWithModes, screen: effectiveScreen, sharing: hasSharingActivity),
                   privacyKinds(camera: camera, mic: mic, screen: screen, systemAudio: audio))
     }
 

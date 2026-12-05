@@ -158,16 +158,20 @@ func decodeActivity<T: Decodable>(_ type: T.Type, _ data: Data) -> T? {
     try? PropertyListDecoder().decode(type, from: data)
 }
 
-/// hostedSceneMetrics clamp (RE-27-CENTERHUD line 46): compact width <= compactMaxWidth, height = compactHeight;
-/// minimal width <= minimalMaxWidth, height = minimalHeight; expanded width <= expandedMaxWidth, height kept;
-/// every width and height at least 1.
+/// hostedSceneMetrics clamp (RE-27-CENTERHUD line 46): compact width <= compactMaxWidth (compactTrailing allows 0 when empty),
+/// height = compactHeight; minimal width <= minimalMaxWidth, height = minimalHeight; expanded width <= expandedMaxWidth,
+/// height kept; every other width and height at least 1.
 func clampSurface(_ s: ActivitySurface, variant: ActivityVariant, metrics: HostMetrics) -> ActivitySurface {
     let w = s.width.isFinite ? s.width : 1
     let h = s.height.isFinite ? s.height : 1
     switch variant {
-    case .compactLeading, .compactTrailing:
+    case .compactLeading:
         return ActivitySurface(contextID: s.contextID,
                                width: min(max(w, 1), max(metrics.compactMaxWidth, 1)),
+                               height: max(metrics.compactHeight, 1))
+    case .compactTrailing:
+        return ActivitySurface(contextID: s.contextID,
+                               width: w <= 0 ? 0 : min(max(w, 1), max(metrics.compactMaxWidth, 1)),
                                height: max(metrics.compactHeight, 1))
     case .minimal:
         return ActivitySurface(contextID: s.contextID,

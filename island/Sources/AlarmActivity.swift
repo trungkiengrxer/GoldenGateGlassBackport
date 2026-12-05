@@ -65,9 +65,13 @@ enum AlarmMetrics {
     static let titleFont: CGFloat = 16    // 0x100045290 [V]
     static let timeFont: CGFloat = 13     // 0x1000455ec [V]
     static let countdownFont: CGFloat = 35 // 0x1000460dc, 0x4041800000000000 [V]
-    static let compactIcon: CGFloat = 17, compactSnoozedIcon: CGFloat = 12 // 0x100043878 [V]
-    static let minimalIcon: CGFloat = 20, minimalSnoozedIcon: CGFloat = 14 // 0x100043854 [V]
+    static let compactIcon: CGFloat = 20, compactSnoozedIcon: CGFloat = 17 // 0x100043854..0x100043880 [V]
+    static let minimalIcon: CGFloat = 15, minimalSnoozedIcon: CGFloat = 13 // 0x1000437cc [V]
+    static let expandedIcon: CGFloat = 30 // 0x100044e78 [V]
     static let compactPadding: CGFloat = 5 // 0x1000441e4 / 0x1000437c0 [V]
+    static let wiggleAngleRadians: Double = 0.04363323129985824 // +/-2.5 deg (0x100040ff0) [V]
+    static let wiggleAnchor = UnitPoint(x: 0.48, y: 0.13) // 0x100041034 [V]
+    static let wiggleDuration: Double = 0.05 // 0x100041048 [V]
     static func dismissFrame(in size: CGSize = expandedSize, phase: AlarmPhase = .firing, isRTL: Bool = false) -> CGRect {
         let leading = (phase == .snoozed) != isRTL
         return CGRect(x: leading ? padding : size.width - padding - TimerMetrics.buttonSize,
@@ -114,19 +118,38 @@ final class AlarmViewModel: ObservableObject {
 struct AlarmIcon: View {
     var snapshot: AlarmSnapshot
     var size: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        // ClockAngel AlarmIconView 0x100040774: separate FiringAlarmIconView when firing && !snoozed so @State resets across phase transitions.
+        if snapshot.phase == .firing {
+            FiringAlarmIcon(size: size)
+        } else {
+            Image(systemName: "zzz")
+                .resizable().scaledToFit().fontWeight(.medium)
+                .frame(width: size, height: size)
+                .foregroundStyle(TimerMetrics.accentColor)
+                .accessibilityLabel("Snoozed alarm")
+        }
+    }
+}
+
+private struct FiringAlarmIcon: View {
+    var size: CGFloat
     @State private var swung = false
     var body: some View {
-        Image(systemName: snapshot.phase == .snoozed ? "zzz" : "alarm.fill")
+        Image(systemName: "alarm.fill")
             .resizable().scaledToFit().fontWeight(.medium)
             .frame(width: size, height: size)
             .foregroundStyle(TimerMetrics.accentColor)
-            // ClockAngel FiringAlarmIconView 0x100040ff0..0x100041068: +/-2.5 degrees, linear 0.05s, autoreverses [V].
-            .rotationEffect(.radians(snapshot.phase == .firing && !reduceMotion ? (swung ? 0.04363323129985824 : -0.04363323129985824) : 0))
-            .animation(snapshot.phase == .firing && !reduceMotion ? .linear(duration: 0.05).repeatForever(autoreverses: true) : nil, value: swung)
-            .onAppear { swung = true }
+            // ClockAngel FiringAlarmIconView 0x100040ff0..0x100041068: +/-2.5 deg around (0.48, 0.13), linear 0.05s, autoreverses [V].
+            .rotationEffect(.radians(swung ? AlarmMetrics.wiggleAngleRadians : -AlarmMetrics.wiggleAngleRadians),
+                            anchor: AlarmMetrics.wiggleAnchor)
+            .animation(.linear(duration: AlarmMetrics.wiggleDuration).repeatForever(autoreverses: true), value: swung)
+            .onAppear {
+                swung = false
+                DispatchQueue.main.async { swung = true }
+            }
             .onDisappear { swung = false }
-            .accessibilityLabel(snapshot.phase == .snoozed ? "Snoozed alarm" : "Alarm")
+            .accessibilityLabel("Alarm")
     }
 }
 
@@ -160,7 +183,7 @@ struct AlarmExpanded: View {
                 .lineLimit(1).foregroundStyle(TimerMetrics.accentColor)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    AlarmIcon(snapshot: snapshot, size: 26) // [I] source asset sizing not yet reproduced.
+                    AlarmIcon(snapshot: snapshot, size: AlarmMetrics.expandedIcon)
                     Text(snapshot.title).font(.system(size: AlarmMetrics.titleFont, weight: .medium)).lineLimit(1)
                     Text(AlarmMetrics.time(snapshot))
                         .font(.system(size: AlarmMetrics.timeFont, design: .rounded).monospacedDigit()).lineLimit(1)
@@ -382,8 +405,8 @@ final class AlarmActivityClient {
         minimal.rootView = AnyView(AlarmIcon(snapshot: snapshot,
             size: snapshot.phase == .firing ? AlarmMetrics.minimalIcon : AlarmMetrics.minimalSnoozedIcon)
             .padding(.horizontal, AlarmMetrics.compactPadding))
-        leading.frame.size = CGSize(width: 22, height: sensorHeight)
-        minimal.frame.size = CGSize(width: 30, height: 22)
+        leading.frame.size = CGSize(width: AlarmMetrics.compactIcon + AlarmMetrics.compactPadding, height: sensorHeight)
+        minimal.frame.size = CGSize(width: AlarmMetrics.minimalIcon + 2 * AlarmMetrics.compactPadding, height: 22)
         trailing.frame.size = CGSize(width: max(1, trailing.fittingSize.width), height: sensorHeight)
         expanded.frame.size = AlarmMetrics.expandedSize(for: snapshot, obstruction: model.obstruction,
                                                        isRTL: expanded.userInterfaceLayoutDirection == .rightToLeft)

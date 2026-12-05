@@ -196,6 +196,13 @@ GG_APPLE_BIN=$t/nonexistent-apple-bin python3 $here/duplicate-suppression-offlin
 # WindowControlHook updateBezelConfiguration: 64-bit return ABI and side effects: tests/wc_hook.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }
+# Traffic lights 27.3 parity unit checks (Sources/WindowControl.swift): tests/wc_273.swift.
+mkdir -p $t/wc273 && cp $here/wc_273.swift $t/wc273/main.swift
+swiftc -target x86_64-apple-macos26.0 -O -I $bdir/fake -Xlinker -weak_framework -Xlinker SwiftUI -framework AppKit \
+    -o $t/wc_273 $t/wc273/main.swift ${here:h}/Sources/WindowControl.swift 2>$t/err && $t/wc_273 || { cat $t/err; fail=1; }
+# Catalyst sidebar hooks including UISplitViewController primaryBackgroundStyle 1 (Books) and 2 (FaceTime): tests/sidebar_uikit.m.
+clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
+    -o $t/sidebar_uikit $here/sidebar_uikit.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/sidebar_uikit || { cat $t/err; fail=1; }
 zsh $here/compatibility.sh || fail=1
 zsh $here/voice-memos.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \

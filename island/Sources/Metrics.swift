@@ -340,16 +340,18 @@ struct IslandGeometry {
     }
 
     /// sub_1001f87e4. Returns the shape and the x of each content view.
-    /// Trailing privacy indicator (0x1001f8a1c-0x1001f8a74): the trailing side adds privacyIndicatorPadding (+0x848) +
-    /// the outer edge distance, kept >= 0, with or without a trailing view, before balancing [V].
+    /// Trailing privacy indicator: when the physical trailing wing has a view, it adds privacyIndicatorPadding + outer
+    /// edge (indicatorPast); when the physical trailing wing is empty, it uses indicatorExtension (concentric dot cap
+    /// padding matching inert / minimal(.leading)) before balancing [V].
     func compact(leading: CGFloat, trailing: CGFloat?, isRTL: Bool = false) -> (shape: IslandShape, leadingX: CGFloat, trailingX: CGFloat?) {
         let sideMax = floorPx((K.compactWidthPercentage * screen.width - sensor.width) / 2)
         let wl = min(sideMax, leading), pl = pad(wl)
-        let wr = trailing.map { min(sideMax, $0) }, pr = wr.map(pad)
+        let wr = trailing.flatMap { $0 > 0 ? min(sideMax, $0) : nil }, pr = wr.map(pad)
         let leadingExtent = wl + pl, trailingExtent = wr.map { $0 + pr! } ?? 0
         // Semantic wings mirror, but WindowServer's privacy indicator stays on its physical side.
-        let (l, r) = symmetric(isRTL ? trailingExtent : leadingExtent,
-                              (isRTL ? leadingExtent : trailingExtent) + indicatorPast)
+        let physicalTrailing = isRTL ? leadingExtent : trailingExtent
+        let rightWithPrivacy = physicalTrailing > 0 ? physicalTrailing + indicatorPast : indicatorExtension
+        let (l, r) = symmetric(isRTL ? trailingExtent : leadingExtent, rightWithPrivacy)
         let s = pill(l, r)
         // Outer-edge concentric padding (0x1001f8e4c-0x1001f8e70); balancing slack lies on the sensor side.
         return (s, isRTL ? s.frame.maxX - pl - wl : s.frame.minX + pl,

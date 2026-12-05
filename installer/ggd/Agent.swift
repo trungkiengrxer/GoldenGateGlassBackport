@@ -19,11 +19,20 @@ enum Agent {
         let r = run(launchctl, ["setenv", "DYLD_INSERT_LIBRARIES", value])
         log("agent running, previous value: \(current.isEmpty ? "(empty)" : current), set \(value) (\(r.status))")
 
+        var restartedSystemUIServer = false
         for name in systemUIProcesses {
             for pid in pids(named: name, uid: getuid()) {
                 if loaded(pid) { log("\(name) (\(pid)) already loaded"); continue }
                 kill(pid, SIGTERM)   // launchd relaunches it
+                if name == "SystemUIServer" { restartedSystemUIServer = true }
                 log("\(name) (\(pid)) not loaded: relaunching")
+            }
+        }
+        // ScreenshotControls.appex holds a Mach/XPC connection to SystemUIServer and stays frozen by RunningBoard (SIGTERM is deferred), so SIGKILL it so Control Center recovers.
+        if restartedSystemUIServer {
+            for pid in pids(named: "ScreenshotControls", uid: getuid()) {
+                kill(pid, SIGKILL)
+                log("ScreenshotControls (\(pid)) restarted after SystemUIServer")
             }
         }
         for item in loginItems(lsappinfo: run("/usr/bin/lsappinfo", ["list"]).out) {

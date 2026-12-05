@@ -68,6 +68,14 @@ private func check(_ value: Bool, _ name: String) {
         var noSnooze = firing
         noSnooze.allowsSnooze = false
         check(!AlarmActionPolicy.allows(.snooze, expected: noSnooze, current: noSnooze), "disabledSnoozeCannotMutateAlarm")
+        check(AlarmMetrics.compactIcon == 20 && AlarmMetrics.compactSnoozedIcon == 17, "alarmCompactIconSizesMatch273")
+        check(AlarmMetrics.minimalIcon == 15 && AlarmMetrics.minimalSnoozedIcon == 13, "alarmMinimalIconSizesMatch273")
+        check(AlarmMetrics.expandedIcon == 30, "alarmExpandedIconSizeMatches273")
+        check(AlarmMetrics.wiggleAnchor == UnitPoint(x: 0.48, y: 0.13) && AlarmMetrics.wiggleDuration == 0.05,
+            "alarmWiggleParametersMatch273")
+        let firingRenderer = ImageRenderer(content: AlarmIcon(snapshot: firing, size: AlarmMetrics.compactIcon))
+        let snoozedRenderer = ImageRenderer(content: AlarmIcon(snapshot: snoozed, size: AlarmMetrics.compactSnoozedIcon))
+        check(firingRenderer.cgImage != nil && snoozedRenderer.cgImage != nil, "alarmIconRendersFiringAndSnoozed")
         check(AlarmMetrics.action(at: CGPoint(x: 212, y: 31), snapshot: firing) == .dismiss, "alarmDismissHitTarget")
         check(AlarmMetrics.action(at: CGPoint(x: 166, y: 31), snapshot: firing) == .snooze, "alarmSnoozeHitTarget")
         check(AlarmMetrics.action(at: CGPoint(x: 166, y: 31), snapshot: snoozed) == nil, "snoozedAlarmHasNoSnoozeButton")

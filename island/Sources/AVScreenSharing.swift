@@ -139,6 +139,7 @@ enum AVScreenSharingControls {
             guard let id = object(raw, "streamID") as? String, !id.isEmpty,
                   let bundleID = object(raw, "mainAppBundleID") as? String, !bundleID.isEmpty,
                   bundleID != "com.apple.screencaptureui",
+                  bundleID != "com.apple.systemuiserver",
                   !bundleID.hasPrefix("/usr/sbin/screencapture."),
                   !result.contains(where: { $0.streams.contains(where: { $0.id == id && $0.bundleID == bundleID }) }) else { continue }
             let content: AVSharedContent

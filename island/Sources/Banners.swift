@@ -118,36 +118,44 @@ enum BannerMetrics {
         v == .banner ? (CGSize(width: 3, height: 7), 2, 2) : (CGSize(width: 2, height: 5), 1, 1)
     }
 
-    /// Fill in body coordinates (top-left): compact full-bleed 30 x level; otherwise inset 3 / (2.5 | 4.5), radius 4 / 6
-    /// (0x2b1ac7ba0) [V numbers, I geometry].
+    /// Fill in body coordinates (top-left): compact full-bleed 30 x level; expanded 4 x 10 capsule at (3, 2.5);
+    /// banner 6 x 11 capsule at (3, 4.5) (0x2b1ac7ba0) [V].
     static func glyphFill(_ v: BannerVariant, level: Double) -> CGRect {
         let l = CGFloat(min(max(level, 0), 1)), w = glyphBody(v).width, h = glyphSize(v).height
         if v == .compact { return CGRect(x: 0, y: 0, width: w * l, height: h) }
         let dy: CGFloat = v == .banner ? 4.5 : 2.5
-        return CGRect(x: 3, y: dy, width: (w - 6) * l, height: h - 2 * dy)
-    }
-    static func glyphFillRadius(_ v: BannerVariant) -> CGFloat { v == .banner ? 6 : 4 }
-
-    /// Nub opacity 1 when full (|level - 1| <= epsilon), 0.5 otherwise (0x2b1ac9270) [V]; the 0.3 branch [?].
-    static func nubOpacity(level: Double) -> Double { abs(level - 1) <= 0.001 ? 1 : 0.5 }
-
-    /// Expanded: warning without LPM fills white (0x2b1ac7a6c), the nub is black off plain charging (0x2b1ac7854) [V, I scope].
-    static func glyphColors(_ s: BatteryState, _ v: BannerVariant) -> (fill: GlyphColor, nub: GlyphColor) {
-        guard v == .expanded, !s.isCharging || s.isLowPowerMode else { return (.style, .style) }
-        return (s.isCharging || s.isLowPowerMode ? .style : .white, .black)
+        return CGRect(x: 3, y: dy, width: v == .banner ? 6 : 4, height: h - 2 * dy)
     }
 
-    /// Expanded warning without LPM adds the optional second ZStack child (body typealias): StrokeShapeView with
-    /// lineWidth 0.5, padding(.horizontal, -5), padding(.vertical, -3), scaleEffect(chargeScale), chargeScale 8/9 then
-    /// withAnimation(.easeOut(duration: 0.48).delay(0.5)) { 1 } on appear (0x2b1ac85a4, 0x2b1ac8fd8, 0x2b1ac9068)
-    /// [V numbers]. Shape = body RoundedRectangle, colour = style, and the frame width 13 / offset not applied [I / ?].
+    /// Nub opacity: 1 when full (|level - 1| <= epsilon), 0.3 in LPM, 0.5 otherwise (0x2b1ac9270) [V].
+    static func nubOpacity(level: Double, isLowPowerMode: Bool = false) -> Double {
+        abs(level - 1) <= 0.001 ? 1 : (isLowPowerMode ? 0.3 : 0.5)
+    }
+
+    /// Expanded warning LPM ON uses solid black body (1.0); LPM OFF uses translucent red (0.5); compact follows nub rule (0x2b1ac7854, 0x2b1ac9270) [V].
+    static func bodyOpacity(_ s: BatteryState, _ v: BannerVariant) -> Double {
+        if v == .expanded { return s.isLowPowerMode ? 1.0 : 0.5 }
+        return nubOpacity(level: s.level, isLowPowerMode: s.isLowPowerMode)
+    }
+
+    /// Expanded: LPM ON -> yellow fill on black body & nub; warning LPM OFF -> white fill behind translucent red body & nub (0x2b1ac7a6c, 0x2b1ac7854) [V].
+    static func glyphColors(_ s: BatteryState, _ v: BannerVariant) -> (fill: GlyphColor, body: GlyphColor, nub: GlyphColor) {
+        if v == .expanded && s.isLowPowerMode { return (.style, .black, .black) }
+        if v == .expanded && !s.isCharging && !s.isLowPowerMode { return (.white, .style, .style) }
+        return (.style, .style, .style)
+    }
+
+    /// Expanded warning without LPM adds a thin Capsule stroke halo around the left vertical pill: lineWidth 0.5,
+    /// frame width 13, scaleEffect(chargeScale) 8/9 -> 1 with easeOut(0.48).delay(0.5), outset (-5, -3), offset x 3 (0x2b1ac8a10..0x2b1ac9068) [V].
     static func hasChargeOutline(_ s: BatteryState, _ v: BannerVariant) -> Bool {
         v == .expanded && s.isWarning && !s.isCharging && !s.isLowPowerMode
     }
     static let chargeScaleStart: CGFloat = 8.0 / 9
     static let chargeAnimation = Animation.easeOut(duration: 0.48).delay(0.5)
     static let chargeOutlineWidth: CGFloat = 0.5
+    static let chargeOutlineFrameWidth: CGFloat = 13
     static let chargeOutlineOutset = CGSize(width: 5, height: 3)
+    static let chargeOutlineOffsetX: CGFloat = 3
 
     // MARK: Accessory and SmartRouting compact
 
@@ -199,40 +207,62 @@ struct BatteryGlyph: View {
         let style = M.batteryColor(state), colors = M.glyphColors(state, variant)
         let b = M.glyphBody(variant), n = M.glyphNub(variant), h = M.glyphSize(variant).height
         let fill = M.glyphFill(variant, level: state.level)
+        let bodyOp = M.bodyOpacity(state, variant)
+        let nubOp = variant == .expanded ? bodyOp : M.nubOpacity(level: state.level, isLowPowerMode: state.isLowPowerMode)
+        let fillColor = resolve(colors.fill, style: style)
+        let bodyColor = resolve(colors.body, style: style)
+        let nubColor = resolve(colors.nub, style: style)
+        let pillFill = Capsule(style: .continuous)
+            .fill(fillColor)
+            .frame(width: fill.width, height: fill.height)
+            .padding(.leading, fill.minX)
+        let warningBackgroundPill = variant == .expanded && !state.isCharging && !state.isLowPowerMode
+
         return HStack(spacing: n.spacing) {
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: b.radius, style: .continuous).fill(style.opacity(0.3))   // [I] body opacity
-                Group {
-                    if variant == .compact { Rectangle() } else { RoundedRectangle(cornerRadius: M.glyphFillRadius(variant), style: .continuous) }
+            Group {
+                if variant == .compact {
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: b.radius, style: .continuous).fill(bodyColor.opacity(bodyOp))
+                        Rectangle()
+                            .foregroundStyle(fillColor)
+                            .frame(width: fill.width, height: fill.height)
+                    }
+                    .frame(width: b.width, height: h)
+                    .clipShape(RoundedRectangle(cornerRadius: b.radius, style: .continuous))
+                } else {
+                    RoundedRectangle(cornerRadius: b.radius, style: .continuous)
+                        .fill(bodyColor.opacity(bodyOp))
+                        .frame(width: b.width, height: h)
+                        .background(alignment: .leading) { if warningBackgroundPill { pillFill } }
+                        .overlay(alignment: .leading) { if !warningBackgroundPill { pillFill } }
+                        .overlay(alignment: .leading) { if M.hasChargeOutline(state, variant) { ChargeOutline(color: style) } }
                 }
-                .foregroundStyle(resolve(colors.fill, style: style))
-                .frame(width: fill.width, height: fill.height)
-                .offset(x: fill.minX, y: fill.minY)
             }
-            .frame(width: b.width, height: h)
-            .clipShape(RoundedRectangle(cornerRadius: b.radius, style: .continuous))
-            .overlay { if M.hasChargeOutline(state, variant) { ChargeOutline(radius: b.radius, color: style) } }
             UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 0, bottomTrailingRadius: n.radius, topTrailingRadius: n.radius)
-                .fill(resolve(colors.nub, style: style).opacity(M.nubOpacity(level: state.level)))
+                .fill(nubColor.opacity(nubOp))
                 .frame(width: n.size.width, height: n.size.height)
         }
         .frame(height: h)
     }
 }
 
-/// See BannerMetrics.hasChargeOutline: grows from 8/9 to 1 once, on appear.
+/// See BannerMetrics.hasChargeOutline: thin Capsule halo around the 4 x 10 pill growing from 8/9 to 1 once on appear.
 private struct ChargeOutline: View {
-    var radius: CGFloat
     var color: Color
     @State private var scale = BannerMetrics.chargeScaleStart
     private typealias M = BannerMetrics
     var body: some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
+        Capsule(style: .continuous)
             .stroke(color, lineWidth: M.chargeOutlineWidth)
+            .frame(width: M.chargeOutlineFrameWidth)
+            .scaleEffect(scale)
             .padding(.horizontal, -M.chargeOutlineOutset.width)
             .padding(.vertical, -M.chargeOutlineOutset.height)
-            .scaleEffect(scale)
-            .onAppear { withAnimation(M.chargeAnimation) { scale = 1 } }
+            .offset(x: M.chargeOutlineOffsetX)
+            .onAppear {
+                scale = M.chargeScaleStart
+                DispatchQueue.main.async { withAnimation(M.chargeAnimation) { scale = 1 } }
+            }
     }
 }
 
@@ -291,21 +321,29 @@ struct BatteryWarningExpanded: View {
             Button(action: onLowPowerMode) {
                 BatteryGlyph(state: state, variant: .expanded).padding(.trailing, -2)   // label padding (0x2b1ac73ac) [V]
             }
-            .buttonStyle(LowPowerButtonStyle(color: style))
+            .buttonStyle(LowPowerButtonStyle(color: style, isLowPowerMode: state.isLowPowerMode))
             .offset(x: button.minX, y: button.minY)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 }
 
-/// ExpandedLowBatterySystemBannerTrailingButtonStyle: continuous RoundedRectangle(16.333) in the style colour at 0.3,
-/// 54 x 35 (0x2b1ac7708) [V]. Pressed look [?].
+/// ExpandedLowBatterySystemBannerTrailingButtonStyle: continuous RoundedRectangle(16.333), 54 x 35, solid yellow in
+/// LPM else style 0.3 (0x2b1ac7708), with ExpandedButtonPressedEffect (0x2b1ae8640) [V].
 private struct LowPowerButtonStyle: ButtonStyle {
     var color: Color
+    var isLowPowerMode: Bool
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
         configuration.label
             .frame(width: BannerMetrics.lowPowerButton.width, height: BannerMetrics.lowPowerButton.height)
-            .background(RoundedRectangle(cornerRadius: BannerMetrics.lowPowerButtonRadius, style: .continuous).fill(color.opacity(0.3)))
+            .background(
+                RoundedRectangle(cornerRadius: BannerMetrics.lowPowerButtonRadius, style: .continuous)
+                    .fill(color.opacity(isLowPowerMode ? 1.0 : 0.3))
+            )
+            .opacity(pressed ? 0.65 : 1.0)
+            .scaleEffect(pressed ? 0.9 : 1.0)
+            .animation(.spring(response: pressed ? 0.3 : 0.4, dampingFraction: pressed ? 0.65 : 1.0, blendDuration: 0), value: pressed)
     }
 }
 

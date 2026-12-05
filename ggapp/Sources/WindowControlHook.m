@@ -41,8 +41,9 @@ static void apply(id provider) {
         if (s != v && !s.hidden && [NSStringFromClass(s.class) containsString:@"_NSCoreHostingView"]) s.hidden = YES;
     NSInteger state = *(NSInteger *)((__bridge void *)cfg + ivar_getOffset(ivState));
     NSWindow *w = b.window;
+    BOOL opt = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
     NSInteger zoom = (w.styleMask & NSWindowStyleMaskFullScreen) ? 2
-        : ((w.styleMask & NSWindowStyleMaskResizable) && !(w.collectionBehavior & NSWindowCollectionBehaviorFullScreenNone)) ? 1 : 0;
+        : (!opt && (w.styleMask & NSWindowStyleMaskResizable) && !(w.collectionBehavior & NSWindowCollectionBehaviorFullScreenNone)) ? 1 : 0;
     gg_wc_update(v, bid, [[cfg valueForKey:@"isEdited"] boolValue], [[cfg valueForKey:@"isObscured"] boolValue], state,
                  w.isKeyWindow || w.isMainWindow, zoom);
 }
@@ -66,7 +67,7 @@ static void hLayout(id self, SEL _cmd) {
 // dragging off the light stops continueTracking calls, and local monitors do not see events inside this loop.
 static NSView *dragButton, *dragHost;   // light currently held (main thread only, inside mouseDown:)
 static void hDown(NSView *self, SEL _cmd, NSEvent *e) {
-    NSView *v = objc_getAssociatedObject(self, &kView);
+    NSView *v = ([self isKindOfClass:[NSControl class]] && !((NSControl *)self).enabled) ? nil : objc_getAssociatedObject(self, &kView);
     NSView *outerButton = dragButton, *outerHost = dragHost;
     if (v) { dragButton = self; dragHost = v; gg_wc_drag(v, [v convertPoint:e.locationInWindow fromView:nil], 0); }
     ((void (*)(id, SEL, NSEvent *))oDown)(self, _cmd, e);

@@ -17,15 +17,18 @@ import os
     enum Variant { case leading, trailing, minimal, expanded }
     private let variant: Variant
     private let sensorHeight: CGFloat
+    private let durationGroup = NSView()
     private let dot = CALayer()
     private let progress = CAShapeLayer()
     private let number = NSTextField(labelWithString: "")
     private let duration = NSTextField(labelWithString: "")
     private let title = NSTextField(labelWithString: "Screen Recording")
     private let stop = ScreenshotStopView()
+    private let stopContent = CALayer()
     private let stopRing = CAShapeLayer()
     private let stopSquare = CALayer()
     private var state: ScreenshotState?
+    private var lastPressed = false
     var stopAction: (() -> Void)?
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize {
@@ -41,9 +44,9 @@ import os
         self.sensorHeight = sensorHeight
         super.init(frame: .zero)
         wantsLayer = true
+        durationGroup.wantsLayer = true
         dot.backgroundColor = NSColor.systemRed.cgColor
         dot.cornerRadius = ScreenRecordingMetrics.dotSize / 2
-        layer?.addSublayer(dot)
         progress.fillColor = NSColor.clear.cgColor
         progress.strokeColor = NSColor.white.cgColor
         progress.lineWidth = 1.5
@@ -51,22 +54,42 @@ import os
         for label in [number, duration, title] {
             label.font = ScreenRecordingMetrics.font
             label.textColor = .white
-            addSubview(label)
         }
-        number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        if variant == .expanded {
+            addSubview(durationGroup)
+            durationGroup.layer?.addSublayer(dot)
+            durationGroup.addSubview(duration)
+            addSubview(number)
+            addSubview(title)
+        } else {
+            layer?.addSublayer(dot)
+            addSubview(number)
+            addSubview(duration)
+            addSubview(title)
+        }
+        switch variant {
+        case .minimal: number.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        case .trailing: number.font = .monospacedDigitSystemFont(ofSize: 17, weight: .medium)
+        case .leading, .expanded: number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        }
         duration.font = .monospacedDigitSystemFont(ofSize: ScreenRecordingMetrics.font.pointSize, weight: .medium)
         duration.textColor = .systemRed
         stop.wantsLayer = true
+        stop.layer?.masksToBounds = false
         stop.setAccessibilityElement(true)
         stop.setAccessibilityRole(.button)
         stop.action = { [weak self] in self?.stopAction?() }
+        stopContent.masksToBounds = false
+        stopContent.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        stop.layer?.addSublayer(stopContent)
+        stopRing.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         stopRing.fillColor = NSColor.clear.cgColor
         stopRing.strokeColor = NSColor.white.cgColor
         stopRing.lineWidth = ScreenRecordingMetrics.stopRingLine
-        stop.layer?.addSublayer(stopRing)
+        stopContent.addSublayer(stopRing)
         stopSquare.backgroundColor = NSColor.systemRed.cgColor
         stopSquare.cornerRadius = ScreenRecordingMetrics.stopSquareRadius
-        stop.layer?.addSublayer(stopSquare)
+        stopContent.addSublayer(stopSquare)
         addSubview(stop)
         setAccessibilityIdentifier(variant == .expanded ? "ScreenRecording.ExpandedView" : "ScreenRecording.\(variant)")
         stop.setAccessibilityIdentifier("ScreenRecording.StopButton")
@@ -85,30 +108,88 @@ import os
         if case .countdown = state { counting = true } else { counting = false }
         stop.setAccessibilityLabel(counting ? "Cancel Recording" : "Stop Recording")
         stop.enabled = !pressed
+        durationGroup.isHidden = variant != .expanded || counting
         dot.isHidden = counting || variant == .trailing
         number.isHidden = !counting || variant == .leading || variant == .expanded
         progress.isHidden = !counting || variant == .trailing || variant == .expanded
         duration.isHidden = variant != .expanded || counting
         title.isHidden = variant != .expanded
         stop.isHidden = variant != .expanded
-        if counting { dot.removeAnimation(forKey: "recordingFlash") }
-        else if dot.animation(forKey: "recordingFlash") == nil {
+        let flashTarget: CALayer? = variant == .expanded ? durationGroup.layer : dot
+        if counting {
+            flashTarget?.removeAnimation(forKey: "recordingFlash")
+        } else if let flashTarget, flashTarget.animation(forKey: "recordingFlash") == nil {
             let animation = CABasicAnimation(keyPath: "opacity")
             animation.fromValue = 1
             animation.toValue = variant == .expanded ? 0.6 : 0.8
             animation.duration = variant == .expanded ? 0.5 : 0.75
             animation.autoreverses = true
             animation.repeatCount = .infinity
-            dot.add(animation, forKey: "recordingFlash")
+            flashTarget.add(animation, forKey: "recordingFlash")
+        }
+        if variant == .expanded, pressed != lastPressed {
+            lastPressed = pressed
+            let makeSpring = { (keyPath: String, from: Any, to: Any) -> CASpringAnimation in
+                let response = pressed ? 0.3 : 0.4
+                let damping = pressed ? 0.65 : 1.0
+                let anim = CASpringAnimation(keyPath: keyPath)
+                anim.mass = 1
+                anim.stiffness = pow(2 * .pi / response, 2)
+                anim.damping = 4 * .pi * damping / response
+                anim.fromValue = from
+                anim.toValue = to
+                anim.duration = anim.settlingDuration
+                return anim
+            }
+            let fromOpacity = stopContent.presentation()?.opacity ?? stopContent.opacity
+            let toOpacity: Float = pressed ? 0.65 : 1.0
+            stopContent.add(makeSpring("opacity", fromOpacity, toOpacity), forKey: "pressOpacity")
+            stopContent.opacity = toOpacity
+            let fromScale = (stopContent.presentation()?.value(forKeyPath: "transform.scale.x") as? CGFloat)
+                ?? (stopContent.value(forKeyPath: "transform.scale.x") as? CGFloat ?? 1.0)
+            let toScale: CGFloat = pressed ? 0.9 : 1.0
+            stopContent.add(makeSpring("transform.scale", fromScale, toScale), forKey: "pressScale")
+            stopContent.transform = pressed ? CATransform3DMakeScale(0.9, 0.9, 1) : CATransform3DIdentity
+            if pressed {
+                let trim = CABasicAnimation(keyPath: "strokeStart")
+                trim.fromValue = stopRing.presentation()?.strokeStart ?? stopRing.strokeStart
+                trim.toValue = 0.1
+                trim.duration = 0.2
+                trim.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                stopRing.add(trim, forKey: "stopTrim")
+                stopRing.strokeStart = 0.1
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = -2 * Double.pi
+                spin.duration = 1.0
+                spin.repeatCount = .infinity
+                spin.autoreverses = false
+                stopRing.add(spin, forKey: "stopSpin")
+            } else {
+                stopRing.removeAnimation(forKey: "stopSpin")
+                stopRing.removeAnimation(forKey: "stopTrim")
+                stopRing.strokeStart = 0
+            }
         }
         invalidateIntrinsicContentSize()
         needsLayout = true
+    }
+    private func updateLayerScales() {
+        let scale = max(window?.backingScaleFactor ?? 0, NSScreen.main?.backingScaleFactor ?? 2)
+        for sublayer in [dot, progress, stopContent, stopRing, stopSquare] {
+            sublayer.contentsScale = scale
+        }
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateLayerScales()
     }
     override func layout() {
         super.layout()
         let m = ScreenRecordingMetrics.self
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        updateLayerScales()
         let dotSize = m.dotSize
         dot.frame = CGRect(x: (bounds.width - dotSize) / 2, y: (bounds.height - dotSize) / 2, width: dotSize, height: dotSize)
         let numberSize = number.fittingSize
@@ -122,16 +203,24 @@ import os
             let size = intrinsicContentSize
             let durationSize = duration.fittingSize
             let baseline = size.height / 2
-            duration.frame = CGRect(x: m.labelLeading + dotSize + m.durationSpacing,
-                                    y: baseline - duration.font!.ascender, width: durationSize.width, height: durationSize.height)
-            dot.frame = CGRect(x: m.labelLeading, y: duration.frame.midY - dotSize / 2, width: dotSize, height: dotSize)
+            let textInset: CGFloat = 2
+            durationGroup.frame = CGRect(x: m.labelLeading, y: baseline - duration.firstBaselineOffsetFromTop,
+                                         width: dotSize + m.durationSpacing + durationSize.width, height: durationSize.height)
+            dot.frame = CGRect(x: 0, y: (durationSize.height - dotSize) / 2, width: dotSize, height: dotSize)
+            duration.frame = CGRect(x: dotSize + m.durationSpacing - textInset, y: 0,
+                                    width: durationSize.width, height: durationSize.height)
             let titleSize = title.fittingSize
-            title.frame = CGRect(x: m.labelLeading, y: (m.textTop(obstruction: sensorHeight) ?? baseline) - 3,
+            let capOffset = title.firstBaselineOffsetFromTop - (title.font?.capHeight ?? 0)
+            title.frame = CGRect(x: m.labelLeading - textInset, y: (m.textTop(obstruction: sensorHeight) ?? baseline) - capOffset,
                                  width: titleSize.width, height: titleSize.height)
             stop.frame = m.stopButtonFrame(in: size)
-            stopRing.frame = stop.bounds
-            stopRing.path = CGPath(ellipseIn: stop.bounds.insetBy(dx: m.stopRingLine / 2, dy: m.stopRingLine / 2), transform: nil)
-            stopSquare.frame = CGRect(x: (stop.bounds.width - m.stopSquareSize) / 2, y: (stop.bounds.height - m.stopSquareSize) / 2,
+            stopContent.bounds = stop.bounds
+            stopContent.position = CGPoint(x: stop.bounds.midX, y: stop.bounds.midY)
+            stopRing.bounds = stopContent.bounds
+            stopRing.position = CGPoint(x: stopContent.bounds.midX, y: stopContent.bounds.midY)
+            stopRing.path = CGPath(ellipseIn: stopContent.bounds, transform: nil)
+            stopSquare.frame = CGRect(x: (stopContent.bounds.width - m.stopSquareSize) / 2,
+                                      y: (stopContent.bounds.height - m.stopSquareSize) / 2,
                                       width: m.stopSquareSize, height: m.stopSquareSize)
         }
         CATransaction.commit()
@@ -144,6 +233,7 @@ import os
     private var activity: IslandActivity?
     private var views: [ScreenshotActivityView] = []
     private var stopping = false
+    private var expansionTimestamp: Double?
     private var retryAfter = Date.distantPast
     private var lastDiagnostic = ""
     private let statusItemHider = ScreenshotStatusItemHider()
@@ -177,6 +267,7 @@ import os
             statusItemHider.update(session: nil, active: false)
             views = []
             stopping = false
+            expansionTimestamp = nil
             return
         }
         if activity == nil, Date() >= retryAfter, IslandActivityKit.isAvailable {
@@ -193,6 +284,10 @@ import os
                 minimalView: { minimal }, expandedView: { expanded })
             let stopFrame = ScreenRecordingMetrics.stopButtonFrame(in: expanded.intrinsicContentSize)
             next.interactiveRects = [.expanded: [stopFrame]]
+            next.onModeChange = { [weak self] mode in
+                guard let self else { return }
+                self.expansionTimestamp = mode == .expanded ? CACurrentMediaTime() : nil
+            }
             next.onTap = { [weak self] variant, point in
                 if variant == .expanded, stopFrame.contains(point) { self?.stopNative() }
             }
@@ -220,6 +315,12 @@ import os
         guard let session = ScreenshotNativeState.session(delegate),
               (session.value(forKey: "canStopRecording") as? NSNumber)?.boolValue == true else { return }
         stopping = true
+        if let state = ScreenshotNativeState.read(delegate) {
+            views.forEach { $0.update(state, pressed: true) }
+        }
+        if let ts = expansionTimestamp {
+            _ = ScreenshotNativeState.setTrimTimestamp(session, hostTime: ts)
+        }
         session.perform(NSSelectorFromString("stopRecording"))
         log.notice("stop requested on native Screenshot session")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.stopping = false }

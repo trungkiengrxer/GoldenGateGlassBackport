@@ -9,9 +9,9 @@ struct GoldenGateGlassApp: App {
         Window("Golden Gate Glass", id: "main") {
             ContentView()
                 .environment(store)
-                .frame(minWidth: 460, minHeight: 480)
+                .frame(minWidth: 660, minHeight: 480)
                 .onAppear { store.refresh() }
         }
-        .defaultSize(width: 520, height: 640)
+        .defaultSize(width: 760, height: 560)
     }
 }

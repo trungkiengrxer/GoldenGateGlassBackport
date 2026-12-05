@@ -4,55 +4,94 @@
 import AppKit
 import SwiftUI
 
-private func rgb(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) -> Color.Resolved {
-    Color.Resolved(colorSpace: .sRGB, red: Float(r / 255), green: Float(g / 255), blue: Float(b / 255), opacity: Float(a))
+private func srgb(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) -> Color.Resolved {
+    Color.Resolved(colorSpace: .sRGB, red: Float(r), green: Float(g), blue: Float(b), opacity: Float(a))
 }
-private func white(_ w: Double, _ a: Double = 1) -> Color.Resolved { rgb(w * 255, w * 255, w * 255, a) }
+private func white(_ w: Double, _ a: Double = 1) -> Color.Resolved { srgb(w, w, w, a) }
+
+/// Perceptual 50% mix in Oklab (matches 27.3 `fill.mix(with: isDark ? .white : .black, by: 0.5, in: .perceptual)` at 0x196142450).
+private func mixPerceptual50(_ rgb: (Double, Double, Double), withWhite: Bool) -> Color.Resolved {
+    func toLin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+    func toSrgb(_ v: Double) -> Double {
+        let u = min(max(v, 0), 1)
+        return u <= 0.0031308 ? 12.92 * u : 1.055 * pow(u, 1 / 2.4) - 0.055
+    }
+    let r = toLin(rgb.0), g = toLin(rgb.1), b = toLin(rgb.2)
+    let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let L = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s + (withWhite ? 1 : 0)) * 0.5
+    let A = (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s) * 0.5
+    let B = (0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s) * 0.5
+    let l2 = pow(L + 0.3963377774 * A + 0.2158037573 * B, 3)
+    let m2 = pow(L - 0.1055613458 * A - 0.0638541728 * B, 3)
+    let s2 = pow(L - 0.0894841775 * A - 1.2914855480 * B, 3)
+    return srgb(toSrgb(4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2),
+                toSrgb(-1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2),
+                toSrgb(-0.0041960863 * l2 - 0.7034186147 * m2 + 1.7076147010 * s2))
+}
 
 enum GGWCVariant: Int { case close, minimize, zoom }
 
-/// Colors measured from 27 (sRGB).
+/// Exact sRGB colors from macOS 27.3 DesignLibrary.WindowControlColors (0x196143864..0x196145134).
 struct GGWCColors: Hashable {
-    var variant: GGWCVariant, isDark: Bool, isDimmed: Bool, isGraphite: Bool
+    var variant: GGWCVariant, isDark: Bool, isDimmed: Bool, isGraphite: Bool, increasedContrast: Bool = false
 
-    var fill: Color.Resolved {   // 3.1
-        if isDimmed { return white(isDark ? 0.1373 : 0.8627) }
-        if isGraphite { return rgb(65, 72, 79) }
+    var fillRGB: (Double, Double, Double) {   // 0x196143864
+        if isDimmed { let w = isDark ? 0.1372549 : 0.8627451; return (w, w, w) }
+        if isGraphite { return (0.255, 0.282, 0.31) }
         switch variant {
-        case .close: return rgb(255, 16, 0)
-        case .minimize: return rgb(255, 141, 0)
-        case .zoom: return rgb(60, 181, 0)
+        case .close: return (1.0, 0.063, 0.0)
+        case .minimize: return (1.0, 0.553, 0.0)
+        case .zoom: return (0.235, 0.71, 0.0)
         }
     }
-    var gradient: (Color.Resolved, Color.Resolved) {   // from the top edge down to 75% of the height
-        if isDimmed { return isDark ? (white(0.98, 0.2), white(0.937, 0.16)) : (rgb(228, 228, 239, 0.3), rgb(224, 224, 235, 0.3)) }
-        if isGraphite { return isDark ? (rgb(222, 223, 224, 0.58), rgb(222, 223, 224, 0.52)) : (rgb(222, 223, 224), rgb(227, 228, 230)) }
+    var fill: Color.Resolved { let c = fillRGB; return srgb(c.0, c.1, c.2) }
+    var gradient: (Color.Resolved, Color.Resolved) {   // 0x196143bfc, 0x196143e9c, IC 0x196144758
+        if isDimmed { return isDark ? (white(0.9804, 0.2), white(0.9373, 0.16)) : (srgb(0.894, 0.894, 0.937, 0.3), srgb(0.878, 0.878, 0.922, 0.3)) }
+        if increasedContrast {
+            if isGraphite {
+                return isDark ? (srgb(0.871, 0.875, 0.88, 0.58), srgb(0.871, 0.875, 0.88, 0.52))
+                    : (srgb(0.673, 0.6762, 0.68), srgb(0.693, 0.6961, 0.7))
+            }
+            switch (variant, isDark) {
+            case (.close, true): return (srgb(0.78, 0.3307, 0.3026), srgb(0.82, 0.3603, 0.3362))
+            case (.close, false): return (srgb(0.7, 0.2349, 0.203), srgb(0.77, 0.2872, 0.2541, 0.8))
+            case (.minimize, true): return (srgb(0.77, 0.5328, 0), srgb(0.77, 0.6267, 0.154))
+            case (.minimize, false): return (srgb(0.72, 0.468, 0, 0.92), srgb(0.82, 0.6287, 0, 0.92))
+            case (.zoom, true): return (srgb(0.2328, 0.54, 0.1559), srgb(0.2386, 0.57, 0.1781))
+            case (.zoom, false): return (srgb(0.2652, 0.61, 0.0914), srgb(0.3613, 0.63, 0.2269, 0.73))
+            }
+        }
+        if isGraphite { return isDark ? (srgb(0.871, 0.875, 0.88, 0.58), srgb(0.871, 0.875, 0.88, 0.52)) : (srgb(0.871, 0.875, 0.88), srgb(0.891, 0.895, 0.9)) }
         switch (variant, isDark) {
-        case (.close, true): return (rgb(250, 106, 97), rgb(239, 105, 98))
-        case (.close, false): return (rgb(255, 109, 99), rgb(245, 114, 105, 0.8))
-        case (.minimize, true): return (rgb(250, 181, 26), rgb(254, 207, 52))
-        case (.minimize, false): return (rgb(251, 179, 22, 0.92), rgb(255, 209, 52, 0.92))
-        case (.zoom, true): return (rgb(86, 200, 58), rgb(82, 196, 61))
-        case (.zoom, false): return (rgb(90, 207, 31), rgb(121, 211, 76, 0.73))
+        case (.close, true): return (srgb(0.9804, 0.4157, 0.3804), srgb(0.9373, 0.4118, 0.3843))
+        case (.close, false): return (srgb(1.0, 0.4275, 0.3882), srgb(0.9608, 0.4471, 0.4118, 0.8))
+        case (.minimize, true): return (srgb(0.9804, 0.7098, 0.102), srgb(0.9961, 0.8118, 0.2039))
+        case (.minimize, false): return (srgb(0.9843, 0.702, 0.08627, 0.92), srgb(1.0, 0.8196, 0.2039, 0.92))
+        case (.zoom, true): return (srgb(0.3381, 0.7843, 0.2265), srgb(0.3218, 0.7686, 0.2401))
+        case (.zoom, false): return (srgb(0.3529, 0.8118, 0.1216), srgb(0.4745, 0.8275, 0.298, 0.73))
         }
     }
-    var rim: Color.Resolved {   // dark rim of highlight A (light appearance)
+    var rim: Color.Resolved {   // 0x196144f08: dark rim of highlight A (light appearance)
         if isDimmed { return white(0) }
-        if isGraphite { return rgb(91, 92, 97) }
+        if isGraphite { return srgb(0.357, 0.361, 0.38) }
         switch variant {
-        case .close: return rgb(203, 0, 0)
-        case .minimize: return rgb(192, 94, 0)
-        case .zoom: return rgb(42, 127, 0)
+        case .close: return srgb(0.7961, 0, 0)
+        case .minimize: return srgb(0.7529, 0.3686, 0)
+        case .zoom: return srgb(0.1647, 0.498, 0)
         }
     }
-    var shadowOpacity: Float {   // G3
+    var border: Color.Resolved { mixPerceptual50(fillRGB, withWhite: isDark) }   // 0x19614222c (showBorders)
+    var shadowOpacity: Float {   // G3 (0x196294568..0x1962949f8)
         if isGraphite { return isDark ? 0.3 : 0.24 }
         if !isDark { return isDimmed ? 0.5 : 0.3 }
         if isDimmed { return 0.1 }
         return variant == .close ? 0.4 : 0.54
     }
-    /// 27 glyph color (0x195e3c790): a dark color per variant, then .opacity(0.7) and plusDarker blend over the light body.
+    /// 27.3 glyph color (0x196142c68): white directly when increasedContrast; otherwise dark color with .opacity(0.7) + plusDarker.
     var glyph: Color {
+        if increasedContrast { return .white }
         if isDimmed { return Color.black.opacity(0.4) }
         if isGraphite { return Color(.sRGB, red: 0.38, green: 0.42, blue: 0.459) }
         switch variant {
@@ -99,7 +138,7 @@ struct GGWindowControlMaterialProvider: MaterialProvider {
         let g1Opacity = c.isGraphite ? 0.1 : (c.isDark || c.isDimmed ? 0 : 0.2)
         let (gs, ge) = c.gradient
         let g2 = G(S.customFill(GGWCGradientFill(c0: gs, c1: ge)), blend: .mode(.normal), opacity: 1)
-        let g3 = G(ring(c.isDimmed ? (c.isDark ? white(0) : white(0.702)) : fill, 2, 4), blend: .mode(.plusDarker), opacity: c.shadowOpacity)
+        let g3 = G(ring(c.isDimmed ? (c.isDark ? white(0) : white(0.70196078)) : fill, 2, 4), blend: .mode(.plusDarker), opacity: c.shadowOpacity)
         // Highlight (0x195f7a558 light / 0x195f7acf8 dark): key/fill highlight drawn with backdropAwareColorMatrix (recolors
         // the body underneath: light darkens into colored side rims, dark brightens into top/bottom streaks), clipped to a
         // 0.7 pt rim, the whole group blended hardLight (light) or normal (dark) over the gradient.
@@ -182,37 +221,69 @@ private func glyphImage(_ name: String) -> NSImage? {
     return i
 }
 
+/// Tracks dynamic Graphite accent and Increase Contrast changes without adding SwiftUI Environment ABI imports.
+final class GGWCSystemPrefs: ObservableObject {
+    static let shared = GGWCSystemPrefs()
+    @Published var isGraphite = GGWCSystemPrefs.readGraphite()
+    @Published var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            let g = Self.readGraphite()
+            if self?.isGraphite != g { self?.isGraphite = g }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            let ic = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            if self?.increasedContrast != ic { self?.increasedContrast = ic }
+        }
+    }
+    private static func readGraphite() -> Bool {
+        (UserDefaults.standard.object(forKey: "AppleAccentColor") as? Int) == -1
+    }
+}
+
 struct GGWindowControl: View {
     @ObservedObject var model: GGWCModel
+    @ObservedObject private var prefs = GGWCSystemPrefs.shared
     @Environment(\.colorScheme) var scheme
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    // 27 FlexInteraction follows the mouse gesture (held even when dragged outside the button, after AppKit dropped the
-    // pressed state); state 2 covers events that do not pass the local monitor.
-    var pressed: Bool { model.state == 2 || model.drag != nil }
+    // 27.3 FlexInteraction tracks while held (even when dragged off the light); ignore disabled state (state == 1).
+    var pressed: Bool { model.state != 1 && (model.state == 2 || model.drag != nil) }
     // Measured 26.6 states: 0 normal, 1 disabled, 2 pressed, 4 mouse inside the light group (rollover). Glyphs show on press/rollover.
     var revealGlyph: Bool { model.state == 2 || model.state == 4 }
-    // 27 isDimmed (0x195e3a120): disabled, or normal state with an inactive window; press/rollover shows color.
+    // 27.3 isDimmed (0x196140cac): disabled, or normal state with an inactive window; press/rollover shows color.
     var dimmed: Bool { model.state == 1 || (model.state == 0 && !model.active) }
-    var flex: GGWCFlex { pressed && model.size < 26 ? GGWCFlex(size: model.size, drag: model.drag ?? GGWCDrag()) : GGWCFlex() }
+    // 27.3 updateFlexEffect (0x190b3535c): identity when Reduce Motion is enabled or controlSize >= large.
+    var flex: GGWCFlex { pressed && !reduceMotion && model.size < 26 ? GGWCFlex(size: model.size, drag: model.drag ?? GGWCDrag()) : GGWCFlex() }
 
     var body: some View {
         let colors = GGWCColors(variant: model.variant, isDark: scheme == .dark, isDimmed: dimmed,
-                                isGraphite: (UserDefaults.standard.object(forKey: "AppleAccentColor") as? Int) == -1)
+                                isGraphite: prefs.isGraphite, increasedContrast: prefs.increasedContrast)
         let mat = Material(provider: GGWindowControlMaterialProvider(colors: colors))
         ZStack {
             Color.clear.materialEffect(mat, in: _ShapeSet(elements: [_ShapeSet.Element(Capsule(), tags: _ShapeSet.Tags(rawValue: .max))], smoothness: 0))
             if let img = glyphImage(model.glyph) {
-                Image(nsImage: img).renderingMode(.template).foregroundStyle(colors.glyph.opacity(0.7).blendMode(.plusDarker))
-                    .opacity(revealGlyph ? 1 : 0)
-                    .animation(.spring(response: 0.1, dampingFraction: 1), value: revealGlyph)
+                if colors.increasedContrast {
+                    Image(nsImage: img).renderingMode(.template).foregroundStyle(Color.white)
+                        .opacity(revealGlyph ? 1 : 0)
+                        .animation(.spring(response: 0.1, dampingFraction: 1), value: revealGlyph)
+                } else {
+                    Image(nsImage: img).renderingMode(.template).foregroundStyle(colors.glyph.opacity(0.7).blendMode(.plusDarker))
+                        .opacity(revealGlyph ? 1 : 0)
+                        .animation(.spring(response: 0.1, dampingFraction: 1), value: revealGlyph)
+                }
+            }
+            if colors.increasedContrast {
+                Circle().stroke(Color(colors.border), style: StrokeStyle(lineWidth: 0.75))
             }
         }
         .frame(width: model.size, height: model.size)
-        // windowControl FlexInteraction: lift 2 pt + stretch/drift with the drag (GGWCFlex), tracking 0.1/1.0 while held,
-        // release spring 0.355/0.4 (bouncy); 27 only enables it when controlSize < large.
+        // 27.3 windowControl FlexInteraction (0x190b35620): uses scaleSpringResponse/Damping (0.355/0.4) for press, drag,
+        // and release (tracking spring 0.1/1.0 is only for variant == .menu).
         .scaleEffect(x: flex.sx, y: flex.sy)
         .offset(x: flex.dx, y: flex.dy)
-        .animation(pressed ? .spring(response: 0.1, dampingFraction: 1) : .spring(response: 0.355, dampingFraction: 0.4), value: flex)
+        .animation(.spring(response: 0.355, dampingFraction: 0.4), value: flex)
         .opacity(model.obscured ? 0 : 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

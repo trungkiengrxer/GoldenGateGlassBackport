@@ -92,6 +92,26 @@ enum ScreenshotNativeState {
               method(session, "stopRecording", "v16@0:8") else { return nil }
         return session
     }
+    /// Sets ScreenRecordingSession.mouseDownTime (Double?, size 9) so native stopRecording trims trailing expansion delay.
+    static func setTrimTimestamp(_ session: NSObject, hostTime: Double,
+                                 expectedClassName: String? = "screencaptureui.ScreenRecordingSession") -> Bool {
+        guard hostTime.isFinite, hostTime >= 0, MemoryLayout<Double?>.size == 9 else { return false }
+        if let expectedClassName, String(reflecting: type(of: session)) != expectedClassName { return false }
+        guard let ivar = class_getInstanceVariable(type(of: session), "mouseDownTime") else { return false }
+        var mirror: Mirror? = Mirror(reflecting: session)
+        var hasTypedField = false
+        while let current = mirror {
+            if let entry = current.children.first(where: { $0.label == "mouseDownTime" }) {
+                hasTypedField = type(of: entry.value) == Double?.self
+                break
+            }
+            mirror = current.superclassMirror
+        }
+        guard hasTypedField else { return false }
+        let ptr = Unmanaged.passUnretained(session).toOpaque().advanced(by: ivar_getOffset(ivar))
+        ptr.assumingMemoryBound(to: Double?.self).pointee = hostTime
+        return true
+    }
     static func statusItem(_ session: NSObject) -> NSObject? {
         field(session, "statusItem") as? NSObject
     }

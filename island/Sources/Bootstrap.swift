@@ -209,6 +209,20 @@ func adjunctBesideExpanded(expanded: PassiveElement, elements: [PassiveElement],
     elements.first { $0 != expanded && adjunctBesideExpanded($0, consequentialClientIDs: consequentialClientIDs) }
 }
 
+func consequentialClientIDs(activities: [ClientActivity], faceTimeID: String?) -> Set<String> {
+    var ids = Set(activities.filter { $0.bundleID == "com.apple.screencaptureui" }.map(\.id))
+    if let faceTimeID { ids.insert(faceTimeID) }
+    return ids
+}
+
+func stopRecordingTipText(language: String = BannerMetrics.language) -> String {
+    language.hasPrefix("vi") ? "Nhấn để dừng quay màn hình" : "Click to stop screen recording"
+}
+
+func shouldShowStopRecordingTip(alreadyShown: Bool, isCompactScreenRecording: Bool) -> Bool {
+    !alreadyShown && isCompactScreenRecording
+}
+
 /// Drops the attached AV indicator pill when a client explicitly suppresses it (27.3 hideAttachedAVModule).
 func effectiveMediaActivities(_ media: [MediaActivity], clientBundles: [String],
                               hideAttachedAVModule: Bool = false) -> [MediaActivity] {
@@ -315,6 +329,7 @@ final class IslandHost {
     private var pendingResponseScale: Double?
     private var outsideClickLocalMonitor: Any?
     private var outsideClickGlobalMonitor: Any?
+    private lazy var stopRecordingTip = StopRecordingTipController()
     // M4 Now Playing (NowPlaying.swift / NowPlayingViews.swift): passive, shown when no momentary banner is up
     // (27.3 RankKey: alerting/system banners rank above passive elements).
     private let source = NowPlayingSource()
@@ -944,6 +959,7 @@ final class IslandHost {
                     }
                 }
             }
+            syncStopRecordingTip()
             reportClientModes()
             schedule()
             return
@@ -962,8 +978,22 @@ final class IslandHost {
             showMomentaryBanner(p, on: panel, displayID: primaryDisplayID)
         }
         shown = .momentary(p)
+        syncStopRecordingTip()
         reportClientModes()
         schedule()
+    }
+
+    private func isCompactScreenRecordingShown() -> Bool {
+        switch shown {
+        case .media(.screenRecording): return true
+        case let .client(id): return activities.activities.first { $0.id == id }?.bundleID == "com.apple.screencaptureui"
+        default: return false
+        }
+    }
+
+    private func syncStopRecordingTip() {
+        let active = isCompactScreenRecordingShown() && !lockMode.isLocked && panel.isVisible
+        stopRecordingTip.sync(isCompactScreenRecording: active, anchorFrame: panel.frame)
     }
 
     private func renderSecondaryDisplays() {
@@ -1213,7 +1243,7 @@ final class IslandHost {
         if a.id == timerClient?.activityID { return timerClient?.view(for: variant) }
         if a.id == alarmClient?.activityID { return alarmClient?.view(for: variant) }
         if a.id == faceTimeClient?.activityID { return faceTimeClient?.view(for: variant) }
-        guard let s = a.surfaces[variant], s.contextID != 0 else { return nil }
+        guard let s = a.surfaces[variant], s.contextID != 0, s.width > 0 else { return nil }
         let size = CGSize(width: s.width, height: s.height)
         if let existing = clientViews[a.id]?[variant], existing.contextID == s.contextID, existing.frame.size == size {
             return existing
@@ -1282,7 +1312,7 @@ final class IslandHost {
     /// Minimal of the element shown beside the expanded element (5c.1, RE 22.25).
     private func expandedAdjunctView(beside e: Passive) -> NSView? {
         let element = adjunctBesideExpanded(expanded: e, elements: passiveElements,
-            consequentialClientIDs: Set([faceTimeClient?.activityID].compactMap { $0 }))
+            consequentialClientIDs: consequentialClientIDs(activities: activities.activities, faceTimeID: faceTimeClient?.activityID))
         let view: NSView?
         if let element, case .split(_, element) = shown { view = splitViews?.adjunct }
         else if element != nil, element == shownExpandedAdjunct { view = shownExpandedAdjunctView }
@@ -1295,7 +1325,7 @@ final class IslandHost {
     /// An element arrived or left beside the expanded body: show it again so the adjunct splits off or recombines.
     private func expandedAdjunctChanged(beside e: Passive) -> Bool {
         adjunctBesideExpanded(expanded: e, elements: passiveElements,
-            consequentialClientIDs: Set([faceTimeClient?.activityID].compactMap { $0 })) != shownExpandedAdjunct
+            consequentialClientIDs: consequentialClientIDs(activities: activities.activities, faceTimeID: faceTimeClient?.activityID)) != shownExpandedAdjunct
     }
 
     private func minimalView(_ m: MediaActivity) -> NSView {
@@ -2210,5 +2240,91 @@ final class IslandHost {
             if !SystemControls.setKeyboardBrightness(v) { log.error("Keyboard brightness unavailable") }
         }
         schedule()
+    }
+}
+
+/// One-time tip below the compact screen recording island (`StopRecordingTip`: 12 pt secondary label, 8v/12h padding,
+/// 0.4 s delay, MaxDisplayCount 1).
+private final class StopRecordingTipController {
+    private static let defaultsKey = "GGStopRecordingTipShown"
+    private var tipPanel: NSPanel?
+    private var showWork: DispatchWorkItem?
+    private var hideWork: DispatchWorkItem?
+
+    func sync(isCompactScreenRecording: Bool, anchorFrame: CGRect) {
+        let alreadyShown = UserDefaults.standard.bool(forKey: Self.defaultsKey)
+        guard shouldShowStopRecordingTip(alreadyShown: alreadyShown, isCompactScreenRecording: isCompactScreenRecording) else {
+            cancel()
+            return
+        }
+        guard showWork == nil else {
+            reposition(anchorFrame: anchorFrame)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.present(anchorFrame: anchorFrame)
+        }
+        showWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private func present(anchorFrame: CGRect) {
+        showWork = nil
+        guard !UserDefaults.standard.bool(forKey: Self.defaultsKey) else { return }
+        UserDefaults.standard.set(true, forKey: Self.defaultsKey)
+
+        let label = NSTextField(labelWithString: stopRecordingTipText())
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .secondaryLabelColor
+        label.sizeToFit()
+        let contentSize = CGSize(width: ceil(label.fittingSize.width) + 24, height: ceil(label.fittingSize.height) + 16)
+
+        let p = tipPanel ?? {
+            let panel = NSPanel(contentRect: CGRect(origin: .zero, size: contentSize),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.level = .statusBar
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.appearance = NSAppearance(named: .darkAqua)
+            tipPanel = panel
+            return panel
+        }()
+        let box = NSView(frame: CGRect(origin: .zero, size: contentSize))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.94).cgColor
+        box.layer?.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
+        box.layer?.borderWidth = 1
+        box.layer?.cornerRadius = 10
+        label.frame = CGRect(x: 12, y: 8, width: label.fittingSize.width, height: label.fittingSize.height)
+        box.addSubview(label)
+        p.contentView = box
+        p.setFrame(frame(for: contentSize, anchorFrame: anchorFrame), display: true)
+        p.orderFrontRegardless()
+
+        hideWork?.cancel()
+        let hide = DispatchWorkItem { [weak self] in self?.tipPanel?.orderOut(nil) }
+        hideWork = hide
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: hide)
+    }
+
+    private func reposition(anchorFrame: CGRect) {
+        guard let p = tipPanel, p.isVisible else { return }
+        p.setFrame(frame(for: p.frame.size, anchorFrame: anchorFrame), display: false)
+    }
+
+    private func frame(for size: CGSize, anchorFrame: CGRect) -> CGRect {
+        CGRect(x: round(anchorFrame.midX - size.width / 2), y: round(anchorFrame.minY - 6 - size.height),
+               width: size.width, height: size.height)
+    }
+
+    private func cancel() {
+        showWork?.cancel()
+        showWork = nil
+        hideWork?.cancel()
+        hideWork = nil
+        tipPanel?.orderOut(nil)
     }
 }

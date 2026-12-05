@@ -42,9 +42,10 @@ cp $here/pkg/com.goldengateglass.daemon.plist $r/Library/LaunchDaemons/
 cp $here/pkg/com.goldengateglass.agent.plist $r/Library/LaunchAgents/
 cp -R "$app" $r/Applications/
 
-# The app must not be "relocated" to another copy with the same bundle id somewhere else.
+# Never relocate the app to another copy, and always overwrite /Applications even on 0.0.0 local builds.
 pkgbuild --analyze --root $r $b/component.plist >/dev/null
 plutil -replace 0.BundleIsRelocatable -bool NO $b/component.plist
+plutil -replace 0.BundleIsVersionChecked -bool NO $b/component.plist
 pkgbuild --root $r --component-plist $b/component.plist --scripts $here/pkg/scripts \
     --identifier com.goldengateglass.pkg --version $version --install-location / $b/component.pkg >/dev/null
 # system.run('check.sh') in distribution.xml reads from productbuild's --scripts (--resources does not carry this file).

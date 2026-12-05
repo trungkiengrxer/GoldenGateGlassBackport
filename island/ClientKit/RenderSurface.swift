@@ -38,6 +38,7 @@ private final class OffscreenWindow: NSWindow {
     private let contentView: NSView
     private let maxSize: CGSize
     private let fixedHeight: CGFloat?
+    private let allowsZeroWidth: Bool
     private let fallbackSize: CGSize
     private var updateObserver: NSObjectProtocol?
     private var eventCounter = 1
@@ -46,9 +47,10 @@ private final class OffscreenWindow: NSWindow {
     var onLayoutChange: (() -> Void)?
 
     /// Off-screen borderless window at x = -20000, y = -20000 hosting `contentView` (works in AppKit and Mac Catalyst).
-    init(contentView: NSView, maxSize: CGSize, fixedHeight: CGFloat?) {
+    init(contentView: NSView, maxSize: CGSize, fixedHeight: CGFloat?, allowsZeroWidth: Bool = false) {
         self.maxSize = maxSize
         self.fixedHeight = fixedHeight
+        self.allowsZeroWidth = allowsZeroWidth
         self.contentView = contentView
         self.fallbackSize = contentView.frame.size
         let initial = NSRect(origin: Self.offscreenOrigin,
@@ -77,11 +79,11 @@ private final class OffscreenWindow: NSWindow {
 
     #if !GGAPP_NO_NSHOSTINGVIEW
     /// Off-screen borderless window at x = -20000, y = -20000 with an NSHostingView(rootView: view).
-    convenience init(view: AnyView, maxSize: CGSize, fixedHeight: CGFloat?) {
+    convenience init(view: AnyView, maxSize: CGSize, fixedHeight: CGFloat?, allowsZeroWidth: Bool = false) {
         let hostingView = NSHostingView(rootView: view)
         // Keep intrinsicContentSize for fittingSize measurement without minSize/maxSize forcing window resize.
         hostingView.sizingOptions = [.intrinsicContentSize]
-        self.init(contentView: hostingView, maxSize: maxSize, fixedHeight: fixedHeight)
+        self.init(contentView: hostingView, maxSize: maxSize, fixedHeight: fixedHeight, allowsZeroWidth: allowsZeroWidth)
     }
     #endif
 
@@ -94,18 +96,22 @@ private final class OffscreenWindow: NSWindow {
             : (intrinsic.width.isFinite && intrinsic.width > 0 ? intrinsic.width : fallbackSize.width)
         let rawH = fit.height.isFinite && fit.height > 0 ? fit.height
             : (intrinsic.height.isFinite && intrinsic.height > 0 ? intrinsic.height : fallbackSize.height)
-        let w = rawW.isFinite && rawW > 0 ? min(max(rawW, 1), max(maxSize.width, 1)) : 1
+        let explicitZeroWidth = allowsZeroWidth && (
+            (intrinsic.width != NSView.noIntrinsicMetric && intrinsic.width.isFinite && intrinsic.width <= 0)
+            || (intrinsic.width == NSView.noIntrinsicMetric && fit.width.isFinite && fit.width <= 0)
+        )
+        let w = explicitZeroWidth ? 0 : (rawW.isFinite && rawW > 0 ? min(max(rawW, 1), max(maxSize.width, 1)) : 1)
         let h: CGFloat
         if let fixedHeight {
             h = max(fixedHeight, 1)
         } else {
             h = rawH.isFinite && rawH > 0 ? min(max(rawH, 1), max(maxSize.height, 1)) : 1
         }
-        let size = CGSize(width: w, height: h)
-        window.setFrame(NSRect(origin: Self.offscreenOrigin, size: size), display: true)
-        contentView.frame = NSRect(origin: .zero, size: size)
+        let frameSize = CGSize(width: max(w, 1), height: h)
+        window.setFrame(NSRect(origin: Self.offscreenOrigin, size: frameSize), display: true)
+        contentView.frame = NSRect(origin: .zero, size: frameSize)
         contentView.layoutSubtreeIfNeeded()
-        return size
+        return CGSize(width: w, height: h)
     }
 
     /// Id of the CAContext whose `layer` is the root of the content view's layer tree; 0 until AppKit has committed.

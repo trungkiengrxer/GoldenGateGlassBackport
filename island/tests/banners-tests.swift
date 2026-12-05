@@ -78,21 +78,26 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
     /// LowBatterySystemBannerView 0x2b1ac7e50 / 0x2b1ac7ba0 / 0x2b1ac80d0 (compact = expanded = minimal; banner).
     static func glyph() {
         typealias M = BannerMetrics
-        // compact fill: full-bleed 30 x level; expanded: inset 3 / 2.5, so 24 x level.
+        // compact fill: full-bleed 30 x level; expanded: fixed 4 x 10 capsule at (3, 2.5); banner: fixed 6 x 11 capsule at (3, 4.5).
         ok(near(M.glyphFill(.compact, level: 0.5).width, 15) && M.glyphFill(.compact, level: 0.5).height == 15, "fillCompact")
         let e = M.glyphFill(.expanded, level: 0.5)
-        ok(near(e.width, 12) && e.height == 10 && e.minX == 3 && e.minY == 2.5, "fillExpanded")
+        ok(e == CGRect(x: 3, y: 2.5, width: 4, height: 10), "fillExpanded")
+        let bn = M.glyphFill(.banner, level: 0.5)
+        ok(bn == CGRect(x: 3, y: 4.5, width: 6, height: 11), "fillBanner")
         ok(M.glyphFill(.compact, level: 1.4).width == 30 && M.glyphFill(.compact, level: -1).width == 0, "fillClamped")
-        ok(M.nubOpacity(level: 1) == 1 && M.nubOpacity(level: 0.5) == 0.5, "nubOpacity")
-        // Expanded warning without LPM: white fill, black nub (0x2b1ac7a6c, 0x2b1ac7854).
-        ok(M.glyphColors(warning, .expanded) == (.white, .black), "expandedWarningColors")
-        ok(M.glyphColors(warning, .compact) == (.style, .style), "compactColors")
-        ok(M.glyphColors(warningLPM, .expanded) == (.style, .black), "expandedLPMColors")
+        ok(M.nubOpacity(level: 1) == 1 && M.nubOpacity(level: 0.5) == 0.5 && M.nubOpacity(level: 0.5, isLowPowerMode: true) == 0.3, "nubOpacity")
+        ok(M.bodyOpacity(charging, .compact) == 0.5 && M.bodyOpacity(warning, .expanded) == 0.5
+           && M.bodyOpacity(warningLPM, .expanded) == 1.0 && M.bodyOpacity(warningLPM, .compact) == 0.3, "bodyOpacity")
+        // Expanded warning without LPM: white fill behind red body/nub; LPM: yellow fill on black body/nub (0x2b1ac7a6c, 0x2b1ac7854).
+        ok(M.glyphColors(warning, .expanded) == (.white, .style, .style), "expandedWarningColors")
+        ok(M.glyphColors(warning, .compact) == (.style, .style, .style), "compactColors")
+        ok(M.glyphColors(warningLPM, .expanded) == (.style, .black, .black), "expandedLPMColors")
         // Outline only on the expanded warning without LPM (0x2b1ac85a4); chargeScale 8/9 -> 1, easeOut 0.48 after 0.5.
         ok(M.hasChargeOutline(warning, .expanded) && !M.hasChargeOutline(warningLPM, .expanded)
            && !M.hasChargeOutline(warning, .compact) && !M.hasChargeOutline(charging, .expanded), "chargeOutlineScope")
         ok(near(M.chargeScaleStart, 8.0 / 9) && M.chargeAnimation == .easeOut(duration: 0.48).delay(0.5), "chargeAnimation")
-        ok(M.chargeOutlineWidth == 0.5 && M.chargeOutlineOutset == CGSize(width: 5, height: 3), "chargeOutline")
+        ok(M.chargeOutlineWidth == 0.5 && M.chargeOutlineFrameWidth == 13
+           && M.chargeOutlineOutset == CGSize(width: 5, height: 3) && M.chargeOutlineOffsetX == 3, "chargeOutline")
     }
 
     /// AccessorySystemBannerContent: compact insets {0, 10, 0, 8.5} (0x2b1abe86c), asset 20 (0x2b1aaa178), ring 23 / 36

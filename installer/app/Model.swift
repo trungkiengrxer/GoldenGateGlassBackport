@@ -1,5 +1,41 @@
 import Foundation
 
+enum UILanguage: String, CaseIterable, Identifiable {
+    case english = "en"
+    case vietnamese = "vi"
+
+    static let prefKey = "GGApp.uiLanguage"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .english: return "English"
+        case .vietnamese: return "Tiếng Việt"
+        }
+    }
+
+    var shortCode: String {
+        switch self {
+        case .english: return "EN"
+        case .vietnamese: return "VI"
+        }
+    }
+
+    var localeIdentifier: String {
+        switch self {
+        case .english: return "en_US"
+        case .vietnamese: return "vi_VN"
+        }
+    }
+
+    static func parse(_ raw: String?) -> UILanguage {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let language = UILanguage(rawValue: raw) else { return .english }
+        return language
+    }
+}
+
 struct Effect {
     let key: String
     let prefKey: String
@@ -14,7 +50,38 @@ struct Effect {
         self.detail = detail
         self.defaultOn = defaultOn
     }
+
+    func localizedTitle(_ language: UILanguage) -> String {
+        guard language == .vietnamese else { return title }
+        return vietnameseEffectCopy[key]?.title ?? title
+    }
+
+    func localizedDetail(_ language: UILanguage) -> String {
+        guard language == .vietnamese else { return detail }
+        return vietnameseEffectCopy[key]?.detail ?? detail
+    }
 }
+
+private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
+    "flex": ("Nút kính tương tác", "Cho phép nút kính co giãn nhẹ khi nhấn."),
+    "flexGlassButton": ("Kiểu nút kính tương tác", "Áp dụng hiệu ứng tương tác cho các nút mang kiểu kính."),
+    "trafficLights": ("Nút điều khiển cửa sổ", "Tạo hoạt ảnh cho các nút đóng, thu nhỏ và phóng to."),
+    "toolbarPress": ("Nhấn nút thanh công cụ", "Hiển thị vệt sáng khi bạn nhấn vào nút trên thanh công cụ."),
+    "menuGlass": ("Menu tương tác", "Tạo hoạt ảnh ánh kính khi bạn di chuyển qua các mục menu."),
+    "sidebar": ("Thanh bên", "Áp dụng giao diện kính mới cho các thanh bên được hỗ trợ."),
+    "sidebarCatalyst": ("Thanh bên Mac Catalyst", "Áp dụng giao diện thanh bên mới cho các ứng dụng Mac Catalyst được hỗ trợ."),
+    "sidebarGlass": ("Kiểu kính thanh bên", "Dùng công thức kính của macOS 27 cho các thanh bên được hỗ trợ."),
+    "windowCorners": ("Góc cửa sổ", "Áp dụng kiểu bo góc của macOS 27 cho các cửa sổ được hỗ trợ."),
+    "pocket": ("Hiệu ứng mép cuộn", "Hiển thị dải kính mờ ở nơi nội dung cuộn bên dưới các nút điều khiển."),
+    "legibility": ("Độ trong suốt kính trong ứng dụng", "Áp dụng thiết lập độ trong suốt kính cho các ứng dụng được hỗ trợ."),
+    "systemUI": ("Độ trong suốt kính trong Dock và Trung tâm điều khiển", "Áp dụng thiết lập độ trong suốt kính cho các giao diện hệ thống được hỗ trợ."),
+    "appRecipes": ("Công thức theo từng bề mặt kính", "Dùng giao diện macOS 27 cho các bề mặt kính được hỗ trợ."),
+    "settingsSlider": ("Thanh trượt Liquid Glass trong Cài đặt hệ thống", "Hiển thị thanh trượt độ trong suốt kính trong Cài đặt hệ thống."),
+    "appex": ("Tiện ích mở rộng ứng dụng", "Mở rộng các hiệu ứng cho các tiện ích mở rộng ứng dụng được hỗ trợ."),
+    "island": ("Dynamic Island", "Hiển thị Dynamic Island của macOS 27 trong Trung tâm điều khiển."),
+    "showWhenIdle": ("Luôn hiển thị khi rảnh", "Giữ thanh viên thuốc ở phía trên màn hình khi không có hoạt động nào."),
+    "timerNumericTransition": ("Số đếm ngược cuộn", "Tạo hoạt ảnh cuộn số khi bộ đếm giờ của Đồng hồ chạy."),
+]
 
 let effects = [
     Effect(key: "flex", title: "Interactive Glass Buttons", detail: "Let glass buttons flex when pressed.", defaultOn: true),
@@ -34,6 +101,46 @@ let effects = [
     Effect(key: "appRecipes", title: "Per-Glass Recipes", detail: "Use the macOS 27 appearance for supported glass surfaces.", defaultOn: true),
 ]
 
+enum EffectGroup: String, CaseIterable, Identifiable {
+    case controlsAndMenus
+    case windowsAndSidebars
+    case transparencyAndRecipes
+    case extensions
+
+    var id: String { rawValue }
+
+    var effectKeys: [String] {
+        switch self {
+        case .controlsAndMenus:
+            return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass"]
+        case .windowsAndSidebars:
+            return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"]
+        case .transparencyAndRecipes:
+            return ["legibility", "systemUI", "appRecipes", "settingsSlider"]
+        case .extensions:
+            return ["appex"]
+        }
+    }
+
+    var groupedEffects: [Effect] {
+        let byKey = Dictionary(uniqueKeysWithValues: effects.map { ($0.key, $0) })
+        return effectKeys.compactMap { byKey[$0] }
+    }
+
+    func title(in language: UILanguage) -> String {
+        switch (self, language) {
+        case (.controlsAndMenus, .english): return "Controls & Menus"
+        case (.controlsAndMenus, .vietnamese): return "Điều khiển & Menu"
+        case (.windowsAndSidebars, .english): return "Windows & Sidebars"
+        case (.windowsAndSidebars, .vietnamese): return "Cửa sổ & Thanh bên"
+        case (.transparencyAndRecipes, .english): return "Transparency & Recipes"
+        case (.transparencyAndRecipes, .vietnamese): return "Độ trong suốt & Kiểu kính"
+        case (.extensions, .english): return "Extensions"
+        case (.extensions, .vietnamese): return "Tiện ích mở rộng"
+        }
+    }
+}
+
 let islandEffects = [
     Effect(key: "island", title: "Dynamic Island", detail: "Show the macOS 27 Dynamic Island in Control Center.", defaultOn: true),
     Effect(key: "showWhenIdle", prefKey: "GGIsland.showWhenIdle", title: "Always Show When Idle", detail: "Keep the idle pill visible at the top of the screen when no activity is active.", defaultOn: false),
@@ -49,19 +156,28 @@ enum LogLevel: String, CaseIterable {
     case standard
     case verbose
 
-    var title: String {
-        switch self {
-        case .errors: return "Errors Only"
-        case .standard: return "Standard"
-        case .verbose: return "Verbose"
+    var title: String { title(in: .english) }
+    var detail: String { detail(in: .english) }
+
+    func title(in language: UILanguage) -> String {
+        switch (self, language) {
+        case (.errors, .english): return "Errors Only"
+        case (.errors, .vietnamese): return "Chỉ lỗi"
+        case (.standard, .english): return "Standard"
+        case (.standard, .vietnamese): return "Tiêu chuẩn"
+        case (.verbose, .english): return "Verbose"
+        case (.verbose, .vietnamese): return "Chi tiết"
         }
     }
 
-    var detail: String {
-        switch self {
-        case .errors: return "Log only errors and crash guard events. Keeps log files minimal."
-        case .standard: return "Log feature status and errors without verbose hook chatter (capped at 512 KB)."
-        case .verbose: return "Log detailed hook diagnostics for troubleshooting (capped at 512 KB)."
+    func detail(in language: UILanguage) -> String {
+        switch (self, language) {
+        case (.errors, .english): return "Log only errors and crash guard events. Keeps log files minimal."
+        case (.errors, .vietnamese): return "Chỉ ghi lỗi và sự kiện bảo vệ chống sập ứng dụng. Giữ tệp nhật ký gọn nhất."
+        case (.standard, .english): return "Log feature status and errors without verbose hook chatter (capped at 512 KB)."
+        case (.standard, .vietnamese): return "Ghi trạng thái tính năng và lỗi mà không ghi chi tiết hook rườm rà (tối đa 512 KB)."
+        case (.verbose, .english): return "Log detailed hook diagnostics for troubleshooting (capped at 512 KB)."
+        case (.verbose, .vietnamese): return "Ghi chẩn đoán hook chi tiết để khắc phục sự cố (tối đa 512 KB)."
         }
     }
 
@@ -96,6 +212,21 @@ func systemInterfaceRestarts(key: String) -> [String] {
     }
 }
 
+func systemInterfaceDisplayName(_ service: String, language: UILanguage = .english) -> String {
+    switch (service, language) {
+    case ("com.apple.Dock.agent", _): return "Dock"
+    case ("com.apple.WindowManager.agent", .english): return "WindowManager"
+    case ("com.apple.WindowManager.agent", .vietnamese): return "WindowManager"
+    case ("com.apple.controlcenter", .english): return "Control Center"
+    case ("com.apple.controlcenter", .vietnamese): return "Trung tâm điều khiển"
+    case ("com.apple.notificationcenterui.agent", .english): return "Notification Center"
+    case ("com.apple.notificationcenterui.agent", .vietnamese): return "Trung tâm thông báo"
+    case ("com.apple.SystemUIServer.agent", _): return "SystemUIServer"
+    case ("com.apple.Spotlight", _): return "Spotlight"
+    default: return service
+    }
+}
+
 func applySystemInterfaceRestarts(_ pending: Set<String>, restart: (String) -> Bool) -> Set<String> {
     var remaining = pending
     for service in systemInterfaceRestarts(key: "disable") where pending.contains(service) {
@@ -104,14 +235,19 @@ func applySystemInterfaceRestarts(_ pending: Set<String>, restart: (String) -> B
     return remaining
 }
 
-func machineProblem(checkExitCode: Int32) -> String? {
-    switch checkExitCode {
-    case 0: nil
-    case 1: "This Mac is not running macOS 26.5 to 26.x (before 27)."
-    case 2: "Golden Gate Glass requires an Intel Mac."
-    case 3: "System Integrity Protection (filesystem) must be disabled."
-    case 4: "AMFI must be disabled (amfi_get_out_of_my_way=1 in boot-args)."
-    default: "Could not check this Mac."
+func machineProblem(checkExitCode: Int32, language: UILanguage = .english) -> String? {
+    switch (checkExitCode, language) {
+    case (0, _): return nil
+    case (1, .english): return "This Mac is not running macOS 26.5 to 26.x (before 27)."
+    case (1, .vietnamese): return "Máy Mac này không chạy macOS 26.5 đến 26.x (trước bản 27)."
+    case (2, .english): return "Golden Gate Glass requires an Intel Mac."
+    case (2, .vietnamese): return "Golden Gate Glass yêu cầu máy Mac dùng chip Intel."
+    case (3, .english): return "System Integrity Protection (filesystem) must be disabled."
+    case (3, .vietnamese): return "Cần tắt System Integrity Protection (bảo vệ hệ thống tệp)."
+    case (4, .english): return "AMFI must be disabled (amfi_get_out_of_my_way=1 in boot-args)."
+    case (4, .vietnamese): return "Cần tắt AMFI (amfi_get_out_of_my_way=1 trong boot-args)."
+    case (_, .english): return "Could not check this Mac."
+    case (_, .vietnamese): return "Không thể kiểm tra máy Mac này."
     }
 }
 
@@ -130,53 +266,96 @@ struct FeatureStatus: Equatable {
     let reportedAt: Date
 }
 
-func featureDisplayName(_ key: String) -> String {
-    if let effect = allEffects.first(where: { $0.key == key }) { return effect.title }
-    switch key {
-    case "sidebarCatalyst": return "Mac Catalyst Sidebars"
-    case "sidebarIcon": return "Sidebar Icons"
-    case "searchField": return "Search Fields"
-    case "settingsMoof": return "System Settings Preview"
-    case "settingsToolbarStyle": return "System Settings Toolbar"
-    case "voiceMemosWaveform": return "Voice Memos Live Activity"
-    case "screenRecording": return "Screen Recording Live Activity"
-    case "coordinatedGlass": return "Coordinated Glass Effects"
-    case "constantAccessors": return "Glass Settings"
-    case "glassShaders": return "Glass Rendering"
-    case "highlightSuppression": return "Glass Highlights"
-    case "osd-hooks": return "Volume and Brightness Indicators"
-    case "banner-window": return "Notification Banners"
-    case "focus": return "Focus Notifications"
-    case "focus-controls": return "Focus Controls"
-    case "media-status": return "Camera, Microphone and Screen Sharing"
-    case "timers": return "Clock Timers"
-    case "clock-alarm": return "Clock Alarms"
-    case "facetime-call": return "FaceTime Calls"
-    case "now-playing": return "Media Playback"
-    case "now-playing-ca": return "Media Playback Animations"
-    case "now-playing-colormatrix": return "Album Artwork Colors"
-    case "private-symbols": return "Dynamic Island Support"
-    case "display-brightness": return "Display Brightness"
-    case "keyboard-brightness": return "Keyboard Brightness"
-    case "energy-mode": return "Low Power Mode"
-    case "lock-screen": return "Lock Screen Support"
-    case "centerhud-hosting": return "Island Desktop Hosting"
-    case "island-obstruction": return "Mission Control Obstruction Geometry"
-    case "mission-control-policy": return "Mission Control Presentation"
-    case "keyline-backdrop": return "Dynamic Island Background"
-    case "client-layer-host": return "Live Activity Display"
-    case "menu-bar-suppression": return "Menu Bar Duplicate Suppression"
-    case "low-battery-notification": return "Low Battery Notification Suppression"
-    case "notification-suppression": return "Notification Center Suppression"
-    case "notification-suppression-dnd": return "AirDrop Notification Matching"
-    default: return "Additional Feature"
+func featureDisplayName(_ key: String, language: UILanguage = .english) -> String {
+    if let effect = allEffects.first(where: { $0.key == key }) {
+        return effect.localizedTitle(language)
+    }
+    switch (key, language) {
+    case ("sidebarCatalyst", .english): return "Mac Catalyst Sidebars"
+    case ("sidebarCatalyst", .vietnamese): return "Thanh bên Mac Catalyst"
+    case ("sidebarIcon", .english): return "Sidebar Icons"
+    case ("sidebarIcon", .vietnamese): return "Biểu tượng thanh bên"
+    case ("searchField", .english): return "Search Fields"
+    case ("searchField", .vietnamese): return "Ô tìm kiếm"
+    case ("settingsMoof", .english): return "System Settings Preview"
+    case ("settingsMoof", .vietnamese): return "Xem trước Cài đặt hệ thống"
+    case ("settingsToolbarStyle", .english): return "System Settings Toolbar"
+    case ("settingsToolbarStyle", .vietnamese): return "Thanh công cụ Cài đặt hệ thống"
+    case ("voiceMemosWaveform", .english): return "Voice Memos Live Activity"
+    case ("voiceMemosWaveform", .vietnamese): return "Hoạt động trực tiếp Ghi âm"
+    case ("screenRecording", .english): return "Screen Recording Live Activity"
+    case ("screenRecording", .vietnamese): return "Hoạt động trực tiếp Quay màn hình"
+    case ("coordinatedGlass", .english): return "Coordinated Glass Effects"
+    case ("coordinatedGlass", .vietnamese): return "Hiệu ứng kính đồng bộ"
+    case ("constantAccessors", .english): return "Glass Settings"
+    case ("constantAccessors", .vietnamese): return "Cài đặt kính"
+    case ("glassShaders", .english): return "Glass Rendering"
+    case ("glassShaders", .vietnamese): return "Kết xuất kính"
+    case ("highlightSuppression", .english): return "Glass Highlights"
+    case ("highlightSuppression", .vietnamese): return "Vệt sáng kính"
+    case ("osd-hooks", .english): return "Volume and Brightness Indicators"
+    case ("osd-hooks", .vietnamese): return "Chỉ báo âm lượng và độ sáng"
+    case ("banner-window", .english): return "Notification Banners"
+    case ("banner-window", .vietnamese): return "Biểu ngữ thông báo"
+    case ("focus", .english): return "Focus Notifications"
+    case ("focus", .vietnamese): return "Thông báo Tập trung"
+    case ("focus-controls", .english): return "Focus Controls"
+    case ("focus-controls", .vietnamese): return "Điều khiển Tập trung"
+    case ("media-status", .english): return "Camera, Microphone and Screen Sharing"
+    case ("media-status", .vietnamese): return "Camera, Micro và Chia sẻ màn hình"
+    case ("timers", .english): return "Clock Timers"
+    case ("timers", .vietnamese): return "Hẹn giờ Đồng hồ"
+    case ("clock-alarm", .english): return "Clock Alarms"
+    case ("clock-alarm", .vietnamese): return "Báo thức Đồng hồ"
+    case ("facetime-call", .english): return "FaceTime Calls"
+    case ("facetime-call", .vietnamese): return "Cuộc gọi FaceTime"
+    case ("now-playing", .english): return "Media Playback"
+    case ("now-playing", .vietnamese): return "Phát phương tiện"
+    case ("now-playing-ca", .english): return "Media Playback Animations"
+    case ("now-playing-ca", .vietnamese): return "Hoạt ảnh phát phương tiện"
+    case ("now-playing-colormatrix", .english): return "Album Artwork Colors"
+    case ("now-playing-colormatrix", .vietnamese): return "Màu ảnh bìa album"
+    case ("private-symbols", .english): return "Dynamic Island Support"
+    case ("private-symbols", .vietnamese): return "Hỗ trợ Dynamic Island"
+    case ("display-brightness", .english): return "Display Brightness"
+    case ("display-brightness", .vietnamese): return "Độ sáng màn hình"
+    case ("keyboard-brightness", .english): return "Keyboard Brightness"
+    case ("keyboard-brightness", .vietnamese): return "Độ sáng bàn phím"
+    case ("energy-mode", .english): return "Low Power Mode"
+    case ("energy-mode", .vietnamese): return "Chế độ nguồn điện thấp"
+    case ("lock-screen", .english): return "Lock Screen Support"
+    case ("lock-screen", .vietnamese): return "Hỗ trợ Màn hình khóa"
+    case ("centerhud-hosting", .english): return "Island Desktop Hosting"
+    case ("centerhud-hosting", .vietnamese): return "Hiển thị Island trên màn hình nền"
+    case ("island-obstruction", .english): return "Mission Control Obstruction Geometry"
+    case ("island-obstruction", .vietnamese): return "Hình học vùng che Mission Control"
+    case ("mission-control-policy", .english): return "Mission Control Presentation"
+    case ("mission-control-policy", .vietnamese): return "Hiển thị trong Mission Control"
+    case ("keyline-backdrop", .english): return "Dynamic Island Background"
+    case ("keyline-backdrop", .vietnamese): return "Nền Dynamic Island"
+    case ("client-layer-host", .english): return "Live Activity Display"
+    case ("client-layer-host", .vietnamese): return "Hiển thị Hoạt động trực tiếp"
+    case ("menu-bar-suppression", .english): return "Menu Bar Duplicate Suppression"
+    case ("menu-bar-suppression", .vietnamese): return "Ẩn biểu tượng trùng trên thanh menu"
+    case ("low-battery-notification", .english): return "Low Battery Notification Suppression"
+    case ("low-battery-notification", .vietnamese): return "Ẩn thông báo pin yếu"
+    case ("notification-suppression", .english): return "Notification Center Suppression"
+    case ("notification-suppression", .vietnamese): return "Ẩn trùng lặp Trung tâm thông báo"
+    case ("notification-suppression-dnd", .english): return "AirDrop Notification Matching"
+    case ("notification-suppression-dnd", .vietnamese): return "Khớp thông báo AirDrop"
+    case (_, .english): return "Additional Feature"
+    case (_, .vietnamese): return "Tính năng bổ sung"
     }
 }
 
-func featureStatusDescription(_ feature: FeatureStatus) -> String {
-    if feature.active { return "Available." }
-    if feature.reason.contains("disabled in settings") { return "Turned off in settings." }
-    return "Not available. See logs for details."
+func featureStatusDescription(_ feature: FeatureStatus, language: UILanguage = .english) -> String {
+    if feature.active {
+        return language == .vietnamese ? "Khả dụng." : "Available."
+    }
+    if feature.reason.contains("disabled in settings") {
+        return language == .vietnamese ? "Đã tắt trong cài đặt." : "Turned off in settings."
+    }
+    return language == .vietnamese ? "Không khả dụng. Xem nhật ký để biết chi tiết." : "Not available. See logs for details."
 }
 
 func parseFeatureStatuses(log: String) -> [FeatureStatus] {

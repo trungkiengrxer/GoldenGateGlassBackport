@@ -185,6 +185,70 @@ enum ModelTests {
               "ISLAND excludes features reported only by older PID")
         check(latestFeatureStatuses([]).isEmpty && latestReportingPID([]) == nil, "missing feature reports stay unknown")
 
+        // Effect groups (4-section complete partition of all 15 effects)
+        check(EffectGroup.allCases.count == 4, "effects are organized into 4 groups")
+        check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass"],
+              "Controls & Menus group matches exact keys")
+        check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"],
+              "Windows & Sidebars group matches exact keys")
+        check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "appRecipes", "settingsSlider"],
+              "Transparency & Recipes group matches exact keys")
+        check(EffectGroup.extensions.groupedEffects.map(\.key) == ["appex"],
+              "Extensions group matches exact keys")
+        let groupedKeys = EffectGroup.allCases.flatMap(\.groupedEffects).map(\.key)
+        check(groupedKeys.count == effects.count && Set(groupedKeys) == Set(effects.map(\.key)),
+              "effect groups form a complete partition of all 15 effects")
+        check(EffectGroup.allCases.allSatisfy { !$0.title(in: .english).isEmpty && !$0.title(in: .vietnamese).isEmpty && $0.title(in: .english) != $0.title(in: .vietnamese) },
+              "all effect group headers are localized in EN and VI")
+
+        // EN/VI localization completeness and fallback
+        check(UILanguage.prefKey == "GGApp.uiLanguage", "UI language uses GGApp.uiLanguage defaults key")
+        check(UILanguage.parse(nil) == .english && UILanguage.parse("unknown") == .english && UILanguage.parse("en") == .english,
+              "UI language defaults and falls back to English")
+        check(UILanguage.parse("vi") == .vietnamese && UILanguage.parse(" VI \n") == .vietnamese,
+              "UI language parses Vietnamese case-insensitively")
+        check(allEffects.allSatisfy {
+            $0.localizedTitle(.english) == $0.title &&
+            $0.localizedDetail(.english) == $0.detail &&
+            !$0.localizedTitle(.vietnamese).isEmpty &&
+            !$0.localizedDetail(.vietnamese).isEmpty &&
+            $0.localizedDetail(.vietnamese) != $0.detail
+        }, "all 18 effects have complete EN and VI localization")
+        let customEffect = Effect(key: "customUnknown", title: "Custom Title", detail: "Custom Detail", defaultOn: false)
+        check(customEffect.localizedTitle(.vietnamese) == "Custom Title" && customEffect.localizedDetail(.vietnamese) == "Custom Detail",
+              "unknown effect falls back to base title and detail")
+        check(LogLevel.allCases.allSatisfy {
+            !$0.title(in: .vietnamese).isEmpty && !$0.detail(in: .vietnamese).isEmpty &&
+            $0.title(in: .vietnamese) != $0.title && $0.detail(in: .vietnamese) != $0.detail
+        }, "all log levels have complete EN and VI localization")
+        check(machineProblem(checkExitCode: 0, language: .vietnamese) == nil, "supported machine returns nil in Vietnamese")
+        check([Int32(1), 2, 3, 4, 99].allSatisfy { code in
+            guard let en = machineProblem(checkExitCode: code, language: .english),
+                  let vi = machineProblem(checkExitCode: code, language: .vietnamese) else { return false }
+            return !vi.isEmpty && vi != en
+        }, "all machine problems have distinct Vietnamese translations")
+        let nonEffectFeatureKeys = [
+            "sidebarIcon", "searchField", "settingsMoof", "settingsToolbarStyle", "voiceMemosWaveform", "screenRecording",
+            "coordinatedGlass", "constantAccessors", "glassShaders", "highlightSuppression", "osd-hooks", "banner-window",
+            "focus", "focus-controls", "media-status", "timers", "clock-alarm", "facetime-call", "now-playing",
+            "now-playing-ca", "now-playing-colormatrix", "private-symbols", "display-brightness", "keyboard-brightness",
+            "energy-mode", "lock-screen", "centerhud-hosting", "island-obstruction", "mission-control-policy",
+            "keyline-backdrop", "client-layer-host", "menu-bar-suppression", "low-battery-notification",
+            "notification-suppression", "notification-suppression-dnd",
+        ]
+        check(nonEffectFeatureKeys.allSatisfy { key in
+            let en = featureDisplayName(key, language: .english)
+            let vi = featureDisplayName(key, language: .vietnamese)
+            return !vi.isEmpty && vi != en
+        }, "all known feature display names have Vietnamese translations")
+        check(featureDisplayName("futureFeature", language: .vietnamese) == "Tính năng bổ sung",
+              "unknown feature fallback is localized in Vietnamese")
+        check([active[0], disabled, unavailable].allSatisfy { status in
+            let en = featureStatusDescription(status, language: .english)
+            let vi = featureStatusDescription(status, language: .vietnamese)
+            return !vi.isEmpty && vi != en
+        }, "all feature status descriptions have Vietnamese translations")
+
         // ggd (installer/ggd/Logic.swift)
         check(envTarget(consoleUser: "alice", uid: 501) == 501, "variable set for user 501")
         check(envTarget(consoleUser: "anna", uid: 502) == 502, "variable set for a user other than 501")
