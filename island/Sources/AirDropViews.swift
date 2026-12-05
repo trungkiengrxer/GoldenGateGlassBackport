@@ -102,9 +102,13 @@ enum AirDropMetrics {
     static let readyButtonSpacing: CGFloat = 8
     static let readyIconSize = CGSize(width: 32, height: 27)
     static let readyForOpenDuration = 7.0
+    static let sendCompletedDuration = 1.5
 
-    /// AirDropUIOpenButtonTitle (AirDropUI Localizable.loctable); the 27.3 label comes from sharingd [I].
+    /// AirDropUIOpenButtonTitle & SHOW_IN_FINDER_BUTTON_TITLE (Sharing / AirDropUI Localizable.loctable) [V].
     static func openTitle(language: String = BannerMetrics.language) -> String { language.hasPrefix("vi") ? "Mở" : "Open" }
+    static func showInFinderTitle(language: String = BannerMetrics.language) -> String {
+        language.hasPrefix("vi") ? "Hiển thị trong Finder" : "Show in Finder"
+    }
 
     /// DeviceDiscoveryUI AirDropUIButtonStyle(.jindoDefault, .fillingFullSize | .hugging) on macOS (21.2.5) [V]:
     /// .font(.body) (0x222b38a24), .fillingFullSize: HStack { Spacer(); label.fixedSize(); Spacer() }.padding(10)
@@ -134,20 +138,35 @@ enum AirDropMetrics {
                       width: expandedRingSize, height: expandedRingSize)
     }
 
-    /// Bottom action button rect, top-left origin. In 27.3 Jindo ReadyForOpen, ViewThatFits(.horizontal) prefers
+    /// Bottom action button rects, top-left origin. In 27.3 Jindo ReadyForOpen, ViewThatFits(.horizontal) prefers
     /// .fillingFullSize spanning the inner width (size.width - 2 * readyPadding) at the bottom of VStack(16).padding(16).
     static func openButtonFrame(in size: CGSize, language: String = BannerMetrics.language) -> CGRect {
+        readyButtonFrames(in: size, hasShowInFinder: false, language: language).open
+    }
+
+    static func readyButtonFrames(in size: CGSize, hasShowInFinder: Bool = true,
+                                  language: String = BannerMetrics.language) -> (showInFinder: CGRect?, open: CGRect) {
         let b = openButtonSize(language: language)
-        let w = max(size.width - 2 * readyPadding, 0)
-        return CGRect(x: readyPadding, y: size.height - readyPadding - b.height, width: w, height: b.height)
+        let innerW = max(size.width - 2 * readyPadding, 0)
+        let y = size.height - readyPadding - b.height
+        guard hasShowInFinder else {
+            return (nil, CGRect(x: readyPadding, y: y, width: innerW, height: b.height))
+        }
+        let half = max((innerW - readyButtonSpacing) / 2, 0)
+        let showRect = CGRect(x: readyPadding, y: y, width: half, height: b.height)
+        let openRect = CGRect(x: readyPadding + half + readyButtonSpacing, y: y, width: half, height: b.height)
+        return (showRect, openRect)
     }
 
     /// Heights follow the content (27.3 sets no fixed height, 21.2): measured, width fixed at 274.
     @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?, obstruction: CGRect = .zero) -> CGSize {
         NSHostingView(rootView: AirDropExpandedProgress(progress: progress, subtitle: subtitle, obstruction: obstruction)).fittingSize
     }
-    @MainActor static func expandedReadyForOpenSize(title: String, subtitle: String) -> CGSize {
-        NSHostingView(rootView: AirDropExpandedReadyForOpen(title: title, subtitle: subtitle, onOpen: {})).fittingSize
+    @MainActor static func expandedReadyForOpenSize(title: String, subtitle: String, hasShowInFinder: Bool = false) -> CGSize {
+        NSHostingView(rootView: AirDropExpandedReadyForOpen(
+            title: title, subtitle: subtitle,
+            onShowInFinder: hasShowInFinder ? {} : nil, onOpen: {}
+        )).fittingSize
     }
 }
 
@@ -376,6 +395,7 @@ struct AirDropExpandedProgress: View {
 struct AirDropExpandedReadyForOpen: View {
     var title: String
     var subtitle: String
+    var onShowInFinder: (() -> Void)? = nil
     var onOpen: () -> Void
     private typealias M = AirDropMetrics
     var body: some View {
@@ -389,15 +409,29 @@ struct AirDropExpandedReadyForOpen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                    AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+            if let onShowInFinder {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                        AirDropOpenButton(title: M.showInFinderTitle(), sizing: .fillingFullSize, action: onShowInFinder)
+                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+                    }
+                    HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                        AirDropOpenButton(title: M.showInFinderTitle(), sizing: .fillingScaled, action: onShowInFinder)
+                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingScaled, action: onOpen)
+                    }
                 }
-                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                    AirDropOpenButton(title: M.openTitle(), sizing: .hugging, action: onOpen)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+                    }
+                    HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingScaled, action: onOpen)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(M.readyPadding)
         .frame(width: M.expandedWidth)
@@ -405,7 +439,7 @@ struct AirDropExpandedReadyForOpen: View {
     }
 }
 
-enum AirDropButtonSizing { case fillingFullSize, hugging }
+enum AirDropButtonSizing { case fillingFullSize, fillingScaled, hugging }
 
 struct AirDropOpenButton: View {
     var title: String
@@ -431,6 +465,12 @@ private struct AirDropOpenButtonStyle: ButtonStyle {
         case .fillingFullSize:
             HStack { Spacer(); label.fixedSize(); Spacer() }
                 .padding(M.openButtonFillPadding)
+        case .fillingScaled:
+            label
+                .lineLimit(1)
+                .minimumScaleFactor(M.openButtonMinScale)
+                .padding(M.openButtonFillPadding)
+                .frame(maxWidth: .infinity)
         case .hugging:
             label
                 .lineLimit(1)

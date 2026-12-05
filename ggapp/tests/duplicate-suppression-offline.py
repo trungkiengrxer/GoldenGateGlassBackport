@@ -104,6 +104,7 @@ def main():
             expected_files = {
                 "UserNotificationsCore.objc.txt": [
                     "@interface UNSNotificationRecord",
+                    "shouldPresentAlert",
                     "allowsLockScreenDestination",
                     "presentationOptions",
                     "- (id)title;",
@@ -138,6 +139,29 @@ def main():
                     else:
                         checks += 1
             print(f"OK   dup-offline.{build}.metadata-dumps")
+
+        nc_asm = apple_bin / "macos26.6-25G72/nc26/NotificationCenter.s"
+        if nc_asm.is_file():
+            nc_text = nc_asm.read_text()
+            nc_needles = [
+                "symbol stub for: _xpc_dictionary_get_value",
+                'literal pool for: "req"',
+                'literal pool for: "uuid"',
+                'literal pool for: "app"',
+                'literal pool for: "titl"',
+                'literal pool for: "body"',
+                'literal pool for: "attr"',
+                'literal pool for: "soun"',
+                'literal pool for: "cate"',
+                'literal pool for: "iden"',
+                'literal pool for: "usda"',
+            ]
+            for needle in nc_needles:
+                if needle not in nc_text:
+                    failures.append(f"25G72: NotificationCenter.s missing '{needle}'")
+                else:
+                    checks += 1
+            print("OK   dup-offline.25G72.nc-xpc-contract")
     else:
         print("SKIP dup-offline.metadata-dumps (apple-bin/ not present)")
 

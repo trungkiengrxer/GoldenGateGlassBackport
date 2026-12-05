@@ -53,9 +53,11 @@ final class Store {
         appOff = pref("GGApp.disable") ?? false
         values = Dictionary(uniqueKeysWithValues: allEffects.map { ($0.key, pref($0.prefKey) ?? $0.defaultOn) })
         logLevel = LogLevel.parse(stringPref(logLevelPrefKey))
-        excluded = excludedBundleIDs(guardDirs: dirs.map { $0 + "/guard" }) {
-            (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
-        }
+        excluded = excludedBundleIDs(
+            guardDirs: dirs.map { $0 + "/guard" },
+            list: { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] },
+            read: { try? String(contentsOfFile: $0, encoding: .utf8) }
+        )
     }
 
     func set(_ key: String, _ on: Bool) {
@@ -90,7 +92,9 @@ final class Store {
 
     /// Like `ggglass on` + `ggapp on`: remove the kill-switch and the crash guard history of GGGlass and of apps.
     func turnOn() {
-        for f in [Self.disableFile, Self.bootsFile, Self.logsDir + "/guard"] { try? FileManager.default.removeItem(atPath: f) }
+        for f in [Self.disableFile, Self.bootsFile, Self.logsDir + "/guard"] + guardDirs() {
+            try? FileManager.default.removeItem(atPath: f)
+        }
         setPref("GGApp.disable", nil)
         pendingSystemRestarts.formUnion(systemInterfaceRestarts(key: "disable"))
         glassChanged = true
@@ -99,7 +103,17 @@ final class Store {
 
     func allowAgain(_ bundleID: String) {
         for dir in guardDirs() {
-            for ext in ["excluded", "crashes"] { try? FileManager.default.removeItem(atPath: "\(dir)/\(bundleID).\(ext)") }
+            for ext in ["excluded", "crashes", "legibility-boots"] {
+                try? FileManager.default.removeItem(atPath: "\(dir)/\(bundleID).\(ext)")
+            }
+        }
+        if let service = systemInterfaceService(forExcludedName: bundleID) {
+            if run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
+            } else {
+                pendingSystemRestarts.insert(service)
+                restartFailure = "Some system interfaces could not restart. Try again, or log out and back in."
+            }
         }
         refresh()
     }

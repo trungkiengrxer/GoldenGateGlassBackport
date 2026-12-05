@@ -233,9 +233,32 @@ func latestReportingPID(_ reports: [FeatureStatus]) -> Int32? {
     return latest?.pid
 }
 
-func excludedBundleIDs(guardDirs: [String], list: (String) -> [String]) -> [String] {
-    let suffix = ".excluded"
-    return Set(guardDirs.flatMap(list).compactMap { name in
-        name.hasSuffix(suffix) && name.count > suffix.count ? String(name.dropLast(suffix.count)) : nil
-    }).sorted()
+func excludedBundleIDs(guardDirs: [String], list: (String) -> [String], read: (String) -> String? = { _ in nil }) -> [String] {
+    let excludedSuffix = ".excluded"
+    let bootsSuffix = ".legibility-boots"
+    var ids: Set<String> = []
+    for dir in guardDirs {
+        for name in list(dir) {
+            if name.hasSuffix(excludedSuffix), name.count > excludedSuffix.count {
+                ids.insert(String(name.dropLast(excludedSuffix.count)))
+            } else if name.hasSuffix(bootsSuffix), name.count > bootsSuffix.count,
+                      let raw = read("\(dir)/\(name)")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let boots = Int(raw), boots >= 3 {
+                ids.insert(String(name.dropLast(bootsSuffix.count)))
+            }
+        }
+    }
+    return ids.sorted()
+}
+
+func systemInterfaceService(forExcludedName name: String) -> String? {
+    switch name {
+    case "Dock.app": return "com.apple.Dock.agent"
+    case "ControlCenter.app": return "com.apple.controlcenter"
+    case "NotificationCenter.app": return "com.apple.notificationcenterui.agent"
+    case "SystemUIServer.app": return "com.apple.SystemUIServer.agent"
+    case "Spotlight.app": return "com.apple.Spotlight"
+    case "WindowManager.app": return "com.apple.WindowManager.agent"
+    default: return nil
+    }
 }

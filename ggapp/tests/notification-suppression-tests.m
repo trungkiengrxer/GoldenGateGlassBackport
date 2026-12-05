@@ -2,9 +2,14 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <xpc/xpc.h>
+#include <mach-o/dyld.h>
 #import <dlfcn.h>
 
+typedef void *(*GGXpcDictGetValueFn)(void *xdict, const char *key);
 extern void gg_notification_suppression_install_classes(Class recordCls, Class settingsCls, Class dndDetailsCls);
+extern void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpcDictGetValueFn origFn);
+extern BOOL gg_notification_suppression_install_xpc(const char *imageSuffix);
 
 static int failures;
 static void expect(BOOL ok, NSString *name) {
@@ -20,11 +25,13 @@ static void expect(BOOL ok, NSString *name) {
 @property (copy) NSDictionary *userInfo;
 @property (copy) NSString *title;
 @property BOOL rawAllowsLockScreen;
+@property BOOL rawShouldPresentAlert;
 @property unsigned long long rawPresentationOptions;
 @property BOOL rawHasSound;
 @end
 @implementation FakeUNSRecord
 - (signed char)allowsLockScreenDestination { return _rawAllowsLockScreen ? 1 : 0; }
+- (signed char)shouldPresentAlert { return _rawShouldPresentAlert ? 1 : 0; }
 - (unsigned long long)presentationOptions { return _rawPresentationOptions; }
 - (signed char)hasSound { return _rawHasSound ? 1 : 0; }
 @end
@@ -52,6 +59,7 @@ static FakeUNSRecord *makeRecord(NSString *ident, NSString *cat, NSDictionary *i
     r.identifier = ident; r.categoryIdentifier = cat; r.userInfo = info;
     r.title = @"Title";
     r.rawAllowsLockScreen = YES;
+    r.rawShouldPresentAlert = YES;
     r.rawPresentationOptions = 24;   // Banner (16) | List (8)
     r.rawHasSound = sound;
     return r;
@@ -65,12 +73,56 @@ static FakeUNSettings *makeSettings(void) {
 
 static BOOL isSuppressed(FakeUNSRecord *r, FakeUNSettings *s, BOOL expectSound) {
     signed char lockScreen = [r allowsLockScreenDestination];
+    signed char presentAlert = [r shouldPresentAlert];
     unsigned long long opts = [r presentationOptions];
     long long nc = s ? [s notificationCenterSetting] : 0;
     long long alert = s ? [s alertSetting] : 0;
     (void)[r title];
     BOOL soundOK = !expectSound || ([r hasSound] && (!s || [s soundSetting] == 2));
-    return lockScreen == 0 && opts == 0 && (!s || (nc == 1 && alert == 1)) && soundOK;
+    return lockScreen == 0 && presentAlert == 0 && opts == 0 && (!s || (nc == 1 && alert == 1)) && soundOK;
+}
+
+static void *rawXpcGetValue(void *xdict, const char *key) {
+    return (__bridge void *)xpc_dictionary_get_value((__bridge xpc_object_t)xdict, key);
+}
+
+static xpc_object_t makeXPCRecord(uint8_t uuidTag, const char *app, const char *cate, const char *iden,
+                                  const char *title, const char *body, NSDictionary *userInfo,
+                                  const char *soundName, BOOL includeSoundDict) {
+    xpc_object_t rec = xpc_dictionary_create(NULL, NULL, 0);
+    uint8_t uuid[16];
+    memset(uuid, uuidTag, sizeof uuid);
+    xpc_dictionary_set_data(rec, "uuid", uuid, sizeof uuid);
+    if (app) xpc_dictionary_set_string(rec, "app", app);
+
+    xpc_object_t req = xpc_dictionary_create(NULL, NULL, 0);
+    if (cate) xpc_dictionary_set_string(req, "cate", cate);
+    if (iden) xpc_dictionary_set_string(req, "iden", iden);
+    if (title) xpc_dictionary_set_string(req, "titl", title);
+    if (body) xpc_dictionary_set_string(req, "body", body);
+    const uint8_t attrBytes[4] = {1, 2, 3, 4};
+    xpc_dictionary_set_data(req, "attr", attrBytes, sizeof attrBytes);
+    if (userInfo) {
+        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:userInfo
+                                                                   format:NSPropertyListBinaryFormat_v1_0
+                                                                  options:0
+                                                                    error:NULL];
+        if (plist.length) xpc_dictionary_set_data(req, "usda", plist.bytes, plist.length);
+    }
+    if (includeSoundDict || soundName) {
+        xpc_object_t soun = xpc_dictionary_create(NULL, NULL, 0);
+        if (soundName) xpc_dictionary_set_string(soun, "nam", soundName);
+        else xpc_dictionary_set_uint64(soun, "alt", 13);
+        xpc_dictionary_set_value(req, "soun", soun);
+    }
+    xpc_dictionary_set_value(rec, "req", req);
+    return rec;
+}
+
+static BOOL xpcHasAlertContent(void *reqPtr) {
+    return gg_notification_suppression_filter_xpc(reqPtr, "titl", rawXpcGetValue) != NULL ||
+           gg_notification_suppression_filter_xpc(reqPtr, "body", rawXpcGetValue) != NULL ||
+           gg_notification_suppression_filter_xpc(reqPtr, "attr", rawXpcGetValue) != NULL;
 }
 
 int main(void) {
@@ -81,6 +133,8 @@ int main(void) {
         Class realRec = objc_getClass("UNSNotificationRecord");
         Class realSet = objc_getClass("UNNotificationSettings");
         Class realDnd = objc_getClass("DNDMutableClientEventDetails");
+        expect(realRec && strcmp(method_getTypeEncoding(class_getInstanceMethod(realRec, @selector(shouldPresentAlert))), "c16@0:8") == 0,
+               @"abiRecordShouldPresentAlert");
         expect(realRec && strcmp(method_getTypeEncoding(class_getInstanceMethod(realRec, @selector(allowsLockScreenDestination))), "c16@0:8") == 0,
                @"abiRecordLockScreen");
         expect(realRec && strcmp(method_getTypeEncoding(class_getInstanceMethod(realRec, @selector(presentationOptions))), "Q16@0:8") == 0,
@@ -97,14 +151,16 @@ int main(void) {
         // 1. Timer & all 7 Alarm categories suppress banner+list+lockscreen while preserving sound.
         FakeUNSettings *settings = makeSettings();
         NSArray *mtCats = @[
-            @"MTTimerCategory", @"MTAlarmCategory", @"MTAlarmNoSnoozeCategory", @"MTBedtimeAlarmCategory",
-            @"MTWakeUpAlarmCategory", @"MTWakeUpAlarmNoSnoozeCategory",
+            @"MTTimerCategory", @"MTAlarmCategory", @"MTAlarmNoSnoozeCategory", @"AlarmSnoozeCountdown",
+            @"MTBedtimeAlarmCategory", @"MTWakeUpAlarmCategory", @"MTWakeUpAlarmNoSnoozeCategory",
             @"MTWakeUpAlarmNoSnoozeUncoordinatedCategory", @"MTWakeUpAlarmUncoordinatedCategory"
         ];
         for (NSString *cat in mtCats) {
             expect(isSuppressed(makeRecord(@"mt-1", cat, nil, YES), settings, YES),
                    [@"suppresses." stringByAppendingString:cat]);
         }
+        expect(isSuppressed(makeRecord(@"mt-nil-settings", @"MTAlarmCategory", nil, YES), nil, YES),
+               @"suppressesAlarmWhenSettingsNil");
 
         // 2. Low battery suppresses UI.
         expect(isSuppressed(makeRecord(@"com.apple.controlcenter.notifications.low-battery", nil, nil, NO), settings, NO),
@@ -118,14 +174,29 @@ int main(void) {
                @"suppressesAirDropProgressViaDND");
 
         dnd.identifier = @"airdrop-open";
-        dnd.bundleIdentifier = @"com.apple.sharingd";
-        expect(isSuppressed(makeRecord(@"airdrop-open", nil, nil, NO), settings, NO),
-               @"suppressesAirDropSharingdOpen");
+        dnd.bundleIdentifier = @"_system_center_:com.apple.sharingd";
+        FakeUNSRecord *adCompleted = makeRecord(@"airdrop-open", nil, nil, NO);
+        adCompleted.title = @"AirDrop";
+        expect(isSuppressed(adCompleted, settings, NO),
+               @"suppressesAirDropSystemCenterCompleted");
+
+        FakeUNSRecord *adMarker = makeRecord(@"airdrop-marker", nil, @{@"__airdrop__": @YES}, NO);
+        adMarker.title = @"AirDrop";
+        expect(isSuppressed(adMarker, nil, NO), @"suppressesAirDropByMarkerWithoutDND");
+
+        FakeUNSRecord *wifiSharing = makeRecord(@"wifi-share", nil, nil, NO);
+        wifiSharing.iconApplicationIdentifier = @"_system_center_:com.apple.sharingd";
+        wifiSharing.title = @"Wi-Fi Sharing";
+        expect([wifiSharing shouldPresentAlert] == 1 && [wifiSharing allowsLockScreenDestination] == 1
+               && [wifiSharing presentationOptions] == 24,
+               @"preservesNonAirDropSharingdNotifications");
 
         dnd.identifier = @"airdrop-ask";
-        dnd.bundleIdentifier = @"com.apple.sharingd";
-        FakeUNSRecord *ask = makeRecord(@"airdrop-ask", nil, @{@"__alwaysShowTwoActions__": @YES}, YES);
-        expect([ask allowsLockScreenDestination] == 1 && [ask presentationOptions] == 24 && [settings alertSetting] == 2,
+        dnd.bundleIdentifier = @"_system_center_:com.apple.sharingd";
+        FakeUNSRecord *ask = makeRecord(@"airdrop-ask", nil, @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES}, YES);
+        ask.title = @"AirDrop";
+        expect([ask shouldPresentAlert] == 1 && [ask allowsLockScreenDestination] == 1
+               && [ask presentationOptions] == 24 && [settings alertSetting] == 2,
                @"preservesAirDropAcceptDeclinePrompt");
 
         // 4. AirDrop also recognized directly from record iconApplicationIdentifier without DND.
@@ -136,12 +207,15 @@ int main(void) {
         // 5. No TLS state leak across notifications (including suppressed record with settings == nil followed by normal).
         (void)isSuppressed(makeRecord(@"mt-nil", @"MTTimerCategory", nil, YES), nil, YES);
         FakeUNSRecord *normal = makeRecord(@"msg-1", @"MESSAGE_CAT", nil, YES);
-        expect([normal allowsLockScreenDestination] == 1 && [normal presentationOptions] == 24
+        expect([normal shouldPresentAlert] == 1 && [normal allowsLockScreenDestination] == 1
+               && [normal presentationOptions] == 24
                && [settings notificationCenterSetting] == 2 && [settings alertSetting] == 2,
                @"noTLSLeakToSubsequentNotification");
 
         // 6. Wrong selector encoding fails closed without installing hooks.
         Class badRec = objc_allocateClassPair([NSObject class], "GGWrongUNSRecord", 0);
+        class_addMethod(badRec, @selector(shouldPresentAlert),
+                        imp_implementationWithBlock(^signed char(id self) { return 1; }), "c16@0:8");
         class_addMethod(badRec, @selector(allowsLockScreenDestination),
                         imp_implementationWithBlock(^signed char(id self) { return 1; }), "c16@0:8");
         class_addMethod(badRec, @selector(presentationOptions),
@@ -153,6 +227,157 @@ int main(void) {
         id badObj = [badRec new];
         expect(((signed char (*)(id, SEL))objc_msgSend)(badObj, @selector(allowsLockScreenDestination)) == 1,
                @"wrongEncodingFailsClosed");
+
+        // 7. Uppercase _SYSTEM_CENTER_: prefix also handled on UNSNotificationRecord path.
+        FakeUNSRecord *upperAD = makeRecord(@"airdrop-upper", nil, nil, NO);
+        upperAD.iconApplicationIdentifier = @"_SYSTEM_CENTER_:com.apple.sharingd";
+        upperAD.title = @"AirDrop";
+        expect(isSuppressed(upperAD, settings, NO), @"suppressesUppercaseSystemCenterPrefix");
+
+        // 8. Real macOS 26.6 XPC runtime contract checks.
+        expect(dlsym(RTLD_DEFAULT, "xpc_dictionary_get_value") != NULL, @"xpc.abiExportPresent");
+        expect(!gg_notification_suppression_install_xpc("/NoSuchNotificationCenterBinary"),
+               @"xpc.installFailsClosedWhenMissingImage");
+
+        // 9. XPC ServerConnection pipeline: Clock Alarm with sound hides alert content on 1st delivery,
+        //    preserves sound, stays idempotent on same dict, and drops _messageUpdateAlert duplicate UUID.
+        xpc_object_t alarm1 = makeXPCRecord(0x11, "com.apple.clock", "MTAlarmCategory", "alarm-1",
+                                            "Clock", "Alarm", nil, nil, YES);
+        void *alarmReq1 = gg_notification_suppression_filter_xpc((__bridge void *)alarm1, "req", rawXpcGetValue);
+        void *alarmReq1Again = gg_notification_suppression_filter_xpc((__bridge void *)alarm1, "req", rawXpcGetValue);
+        expect(alarmReq1 != NULL && alarmReq1Again == alarmReq1 && !xpcHasAlertContent(alarmReq1) &&
+               gg_notification_suppression_filter_xpc(alarmReq1, "soun", rawXpcGetValue) != NULL,
+               @"xpc.alarmPresentHidesUIKeepsSound");
+
+        xpc_object_t alarm1Update = makeXPCRecord(0x11, "com.apple.clock", "MTAlarmCategory", "alarm-1",
+                                                  "Clock", "Alarm", nil, nil, YES);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)alarm1Update, "req", rawXpcGetValue) == NULL,
+               @"xpc.alarmUpdateDuplicateUUIDDropped");
+
+        xpc_object_t alarm2 = makeXPCRecord(0x12, "com.apple.clock", "MTAlarmCategory", "alarm-2",
+                                            "Clock", "Alarm", nil, nil, YES);
+        void *alarmReq2 = gg_notification_suppression_filter_xpc((__bridge void *)alarm2, "req", rawXpcGetValue);
+        expect(alarmReq2 != NULL && !xpcHasAlertContent(alarmReq2) &&
+               gg_notification_suppression_filter_xpc(alarmReq2, "soun", rawXpcGetValue) != NULL,
+               @"xpc.alarmFreshUUIDPlaysSound");
+
+        // 10. XPC Clock Timer with sound.
+        xpc_object_t timer1 = makeXPCRecord(0x13, "com.apple.clock", "MTTimerCategory", "timer-1",
+                                            "Clock", "Timer", nil, nil, YES);
+        void *timerReq1 = gg_notification_suppression_filter_xpc((__bridge void *)timer1, "req", rawXpcGetValue);
+        expect(timerReq1 != NULL && !xpcHasAlertContent(timerReq1) &&
+               gg_notification_suppression_filter_xpc(timerReq1, "soun", rawXpcGetValue) != NULL,
+               @"xpc.timerHidesUIKeepsSound");
+
+        // 11. XPC Low Battery matched via app bundle ID (live 26.6 shape) AND via req.iden.
+        xpc_object_t lowBatApp = makeXPCRecord(0x14, "com.apple.controlcenter.notifications.low-battery", nil, "bat-1",
+                                               "Low Battery", "10% remaining", nil, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)lowBatApp, "req", rawXpcGetValue) == NULL,
+               @"xpc.lowBatteryByAppDropped");
+        xpc_object_t lowBatIden = makeXPCRecord(0x15, "com.apple.controlcenter", nil,
+                                                "com.apple.controlcenter.notifications.low-battery",
+                                                "Low Battery", "10% remaining", nil, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)lowBatIden, "req", rawXpcGetValue) == NULL,
+               @"xpc.lowBatteryByIdenDropped");
+
+        // 12. XPC AirDrop: Receiving (with sound), Completed (no sound), Send, Ask prompt, and non-AirDrop sharingd.
+        xpc_object_t adRecv = makeXPCRecord(0x21, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-recv",
+                                            "AirDrop", "Receiving...", nil, "texttone:Air Drop Invitation", YES);
+        void *adRecvReq = gg_notification_suppression_filter_xpc((__bridge void *)adRecv, "req", rawXpcGetValue);
+        expect(adRecvReq != NULL && !xpcHasAlertContent(adRecvReq) &&
+               gg_notification_suppression_filter_xpc(adRecvReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.airDropReceivingHidesUIKeepsSound");
+
+        xpc_object_t adRecvUpd = makeXPCRecord(0x21, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-recv",
+                                               "AirDrop", "Receiving...", nil, "texttone:Air Drop Invitation", YES);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adRecvUpd, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropReceivingUpdateDropped");
+
+        xpc_object_t adDone = makeXPCRecord(0x22, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-done",
+                                            "AirDrop", "Open", nil, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adDone, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropCompletedDropped");
+
+        xpc_object_t adSend = makeXPCRecord(0x23, "_SYSTEM_CENTER_:com.apple.share.AirDrop.send", nil, "ad-send",
+                                            "AirDrop", "Sent", nil, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adSend, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropSendDropped");
+
+        xpc_object_t adAsk = makeXPCRecord(0x24, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-ask",
+                                           "AirDrop", "iPhone would like to share a photo",
+                                           @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                           "texttone:Air Drop Invitation", YES);
+        void *adAskReq = gg_notification_suppression_filter_xpc((__bridge void *)adAsk, "req", rawXpcGetValue);
+        expect(adAskReq != NULL && xpcHasAlertContent(adAskReq) &&
+               gg_notification_suppression_filter_xpc(adAskReq, "titl", rawXpcGetValue) != NULL &&
+               gg_notification_suppression_filter_xpc(adAskReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.airDropAskPromptPreserved");
+
+        xpc_object_t wifiShare = makeXPCRecord(0x25, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "wifi-1",
+                                               "Wi-Fi Sharing", "Share password?", nil, nil, NO);
+        void *wifiReq = gg_notification_suppression_filter_xpc((__bridge void *)wifiShare, "req", rawXpcGetValue);
+        expect(wifiReq != NULL && xpcHasAlertContent(wifiReq), @"xpc.nonAirDropSharingdPreserved");
+
+        xpc_object_t mailRec = makeXPCRecord(0x26, "com.apple.mail", "MAIL_CAT", "mail-1",
+                                             "Mail", "New message", nil, nil, YES);
+        void *mailReq = gg_notification_suppression_filter_xpc((__bridge void *)mailRec, "req", rawXpcGetValue);
+        expect(mailReq != NULL && xpcHasAlertContent(mailReq), @"xpc.normalAppPreserved");
+
+        // 13. XPC _messageRestoreAlerts / _messageDeliveredChanged array filters suppressed entries
+        //     without aborting remaining records in the batch.
+        xpc_object_t restoreMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t restoreArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(restoreArr, makeXPCRecord(0x31, "com.apple.clock", "MTAlarmCategory", "r-alarm",
+                                                         "Clock", "Alarm", nil, nil, YES));
+        xpc_array_append_value(restoreArr, mailRec);
+        xpc_array_append_value(restoreArr, lowBatApp);
+        xpc_array_append_value(restoreArr, adDone);
+        xpc_array_append_value(restoreArr, adAsk);
+        xpc_dictionary_set_value(restoreMsg, "n", restoreArr);
+        void *filteredPtr = gg_notification_suppression_filter_xpc((__bridge void *)restoreMsg, "n", rawXpcGetValue);
+        void *filteredPtr2 = gg_notification_suppression_filter_xpc((__bridge void *)restoreMsg, "n", rawXpcGetValue);
+        xpc_object_t filteredArr = (__bridge xpc_object_t)filteredPtr;
+        expect(filteredPtr != NULL && filteredPtr == filteredPtr2 &&
+               xpc_get_type(filteredArr) == XPC_TYPE_ARRAY && xpc_array_get_count(filteredArr) == 2,
+               @"xpc.restoreArrayFiltersSuppressedKeepsValid");
+
+        // Unrelated array (e.g. _messageRemoveDisplayed "uuids") is returned untouched.
+        xpc_object_t removeMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t uuidsArr = xpc_array_create(NULL, 0);
+        uint8_t u[16] = {0x11};
+        xpc_array_append_value(uuidsArr, xpc_data_create(u, sizeof u));
+        xpc_dictionary_set_value(removeMsg, "uuids", uuidsArr);
+        void *uuidsOut = gg_notification_suppression_filter_xpc((__bridge void *)removeMsg, "uuids", rawXpcGetValue);
+        expect(uuidsOut == (__bridge void *)uuidsArr, @"xpc.removeDisplayedUUIDsUntouched");
+
+        // 14. End-to-end live GOT patch verification on this test executable's own _xpc_dictionary_get_value stub.
+        char exePath[PATH_MAX];
+        uint32_t exeSize = sizeof exePath;
+        BOOL gotExe = (_NSGetExecutablePath(exePath, &exeSize) == 0);
+        NSString *exeSuffix = gotExe ? [@"/" stringByAppendingString:@(exePath).lastPathComponent] : nil;
+        BOOL gotPatched = exeSuffix && gg_notification_suppression_install_xpc(exeSuffix.UTF8String);
+        expect(gotPatched, @"xpc.liveGotPatchInstallsOnHost");
+        if (gotPatched) {
+            xpc_object_t liveAlarm = makeXPCRecord(0x41, "com.apple.clock", "MTAlarmCategory", "live-alarm",
+                                                   "Clock", "Alarm", nil, nil, YES);
+            xpc_object_t liveReq = xpc_dictionary_get_value(liveAlarm, "req");
+            expect(liveReq != NULL &&
+                   xpc_dictionary_get_value(liveReq, "titl") == NULL &&
+                   xpc_dictionary_get_value(liveReq, "body") == NULL &&
+                   xpc_dictionary_get_value(liveReq, "attr") == NULL &&
+                   xpc_dictionary_get_value(liveReq, "soun") != NULL,
+                   @"xpc.liveGotAlarmSuppressedWithSoundIntact");
+
+            xpc_object_t liveLowBat = makeXPCRecord(0x42, "com.apple.controlcenter.notifications.low-battery",
+                                                    nil, "live-bat", "Low Battery", "10%", nil, nil, NO);
+            expect(xpc_dictionary_get_value(liveLowBat, "req") == NULL, @"xpc.liveGotLowBatteryDropped");
+
+            xpc_object_t liveMail = makeXPCRecord(0x43, "com.apple.mail", "MAIL_CAT", "live-mail",
+                                                  "Mail", "Hello", nil, nil, YES);
+            xpc_object_t liveMailReq = xpc_dictionary_get_value(liveMail, "req");
+            expect(liveMailReq != NULL && xpc_dictionary_get_value(liveMailReq, "titl") != NULL,
+                   @"xpc.liveGotNormalAppPreserved");
+        }
     }
     return failures == 0 ? 0 : 1;
 }

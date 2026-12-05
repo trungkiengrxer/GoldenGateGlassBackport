@@ -21,8 +21,28 @@ enum ModelTests {
         check(!glassLoaded(log: log, windowServerPID: 444), "ignores enabled lines of other PIDs")
         check(!glassLoaded(log: "2026-11-20 00:46:19 +0000 [443] enabled again after restart", windowServerPID: 443), "does not treat 'enabled again' as loaded")
 
-        let files = ["user": ["a.excluded", "b.crashes"], "container": ["z.excluded", "a.excluded"]]
-        check(excludedBundleIDs(guardDirs: ["container", "user"]) { files[$0] ?? [] } == ["a", "z"], "merges, dedupes and sorts excluded apps")
+        let files = [
+            "user": ["a.excluded", "b.crashes", "ControlCenter.app.legibility-boots", "Dock.app.legibility-boots", "WindowManager.app.legibility-boots", "bad.legibility-boots"],
+            "container": ["z.excluded", "a.excluded", "NotificationCenter.app.legibility-boots"],
+        ]
+        let bootCounts = [
+            "user/ControlCenter.app.legibility-boots": "3\n",
+            "user/Dock.app.legibility-boots": "0",
+            "user/WindowManager.app.legibility-boots": "4",
+            "user/bad.legibility-boots": "abc",
+            "container/NotificationCenter.app.legibility-boots": "2",
+        ]
+        check(excludedBundleIDs(guardDirs: ["container", "user"], list: { files[$0] ?? [] }, read: { bootCounts[$0] })
+              == ["ControlCenter.app", "WindowManager.app", "a", "z"],
+              "merges, dedupes and sorts excluded apps and tripped legibility guards")
+        check(systemInterfaceService(forExcludedName: "ControlCenter.app") == "com.apple.controlcenter", "maps ControlCenter guard to launchd agent")
+        check(systemInterfaceService(forExcludedName: "WindowManager.app") == "com.apple.WindowManager.agent", "maps WindowManager guard to launchd agent")
+        check(systemInterfaceService(forExcludedName: "Dock.app") == "com.apple.Dock.agent"
+              && systemInterfaceService(forExcludedName: "NotificationCenter.app") == "com.apple.notificationcenterui.agent"
+              && systemInterfaceService(forExcludedName: "SystemUIServer.app") == "com.apple.SystemUIServer.agent"
+              && systemInterfaceService(forExcludedName: "Spotlight.app") == "com.apple.Spotlight",
+              "maps remaining system UI guards to launchd agents")
+        check(systemInterfaceService(forExcludedName: "com.apple.finder") == nil, "regular app exclusion has no system restart service")
         check(effects.count == 15 && Set(effects.map(\.key)).count == 15, "all 15 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")

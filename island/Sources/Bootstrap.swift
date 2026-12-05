@@ -328,9 +328,11 @@ final class IslandHost {
     private var airDropExpandedView: NSHostingView<AirDropExpandedProgress>?
     private var airDropExpandedObstruction = CGRect.zero
     private var airDropExpandedContentHeight: CGFloat?
+    private var airDropExpandedSubtitle: String?
     private var airDropExpanded = false   // the user clicked the compact activity
     private var airDropReadyView: NSHostingView<AirDropExpandedReadyForOpen>?
     private var airDropReadySize = CGSize.zero
+    private var airDropReadyKey: (String, String)?
     private var airDropClear: DispatchWorkItem?
     // Screen recording / camera-mic (MediaStatus.swift / SystemActivities.swift): passive, below AirDrop,
     // above Now Playing [I order].
@@ -608,26 +610,50 @@ final class IslandHost {
             log.notice("AirDrop \(p == nil ? "ended" : p!.isFinished ? "finished" : "started", privacy: .public)")
         }
         airDrop = p
-        if p == nil { airDropExpanded = false }
-        if p?.isFinished == true {
-            let c = DispatchWorkItem { [weak self] in self?.airDrop = nil; self?.render() }
+        if p == nil {
+            airDropExpanded = false
+            airDropExpandedSubtitle = nil
+            airDropReadyKey = nil
+            airDropMonitor?.clearSession()
+        }
+        if let p, p.isFinished {
+            let delay = airDropShouldShowReadyForOpen(p) ? AirDropMetrics.readyForOpenDuration : AirDropMetrics.sendCompletedDuration
+            let c = DispatchWorkItem { [weak self] in
+                self?.airDrop = nil
+                self?.airDropExpanded = false
+                self?.airDropExpandedSubtitle = nil
+                self?.airDropReadyKey = nil
+                self?.airDropMonitor?.clearSession()
+                self?.render()
+            }
             airDropClear = c
-            DispatchQueue.main.asyncAfter(deadline: .now() + AirDropMetrics.readyForOpenDuration, execute: c)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: c)
         }
         render()
     }
 
     /// Compact AirDrop; progress updates go to the same trailing view (no re-presentation).
-    /// RE s21.3: compact while transferring; finished -> prominent expanded ReadyForOpen; a click on the compact shows the
-    /// expanded ProgressView. Progress updates go to the same hosted view (no re-presentation).
+    /// RE s21.3: compact while transferring; finished incoming -> prominent expanded ReadyForOpen; a click on the compact
+    /// shows the expanded ProgressView. Progress updates go to the same hosted view (no re-presentation).
     private func renderAirDrop(_ a: AirDropProgress) {
         slider = nil
-        if a.isFinished && !inExpose {
-            guard shown != .airDropReady || expandedAdjunctChanged(beside: .airDrop) else { return }
-            let text = airDropReadyText(fileName: airDropMonitor?.lastFile?.lastPathComponent, sender: nil, language: BannerMetrics.language)
-            let view = AirDropExpandedReadyForOpen(title: text.title, subtitle: text.subtitle, onOpen: { [weak self] in self?.openAirDropFile() })
-            let size = MainActor.assumeIsolated { AirDropMetrics.expandedReadyForOpenSize(title: text.title, subtitle: text.subtitle) }
+        if airDropShouldShowReadyForOpen(a) && !inExpose {
+            let text = airDropReadyText(fileName: airDropMonitor?.lastFile?.lastPathComponent,
+                                        sender: a.peerName ?? airDropMonitor?.lastSender,
+                                        language: BannerMetrics.language)
+            let key = (text.title, text.subtitle)
+            let keyChanged = airDropReadyKey?.0 != key.0 || airDropReadyKey?.1 != key.1
+            guard shown != .airDropReady || expandedAdjunctChanged(beside: .airDrop) || keyChanged else { return }
+            let view = AirDropExpandedReadyForOpen(
+                title: text.title, subtitle: text.subtitle,
+                onShowInFinder: { [weak self] in self?.showAirDropFileInFinder() },
+                onOpen: { [weak self] in self?.openAirDropFile() }
+            )
+            let size = MainActor.assumeIsolated {
+                AirDropMetrics.expandedReadyForOpenSize(title: text.title, subtitle: text.subtitle, hasShowInFinder: true)
+            }
             airDropReadySize = size
+            airDropReadyKey = key
             let v = (shown == .airDropReady ? airDropReadyView : nil) ?? NSHostingView(rootView: view)
             v.rootView = view
             v.frame = CGRect(origin: .zero, size: size)
@@ -637,21 +663,36 @@ final class IslandHost {
             return
         }
         if airDropExpanded && !inExpose {
-            // RE s21.2.1: without sharingd's progress string the subtitle is "From %@" with the default sender.
-            let from = airDropReadyText(fileName: nil, sender: nil, language: BannerMetrics.language).subtitle
+            let subtitle = airDropProgressSubtitle(
+                direction: a.direction,
+                peerName: a.peerName ?? airDropMonitor?.lastSender,
+                statusDescription: a.statusDescription,
+                language: BannerMetrics.language
+            )
             let obstruction = panel.geometry.clientObstruction
             if shown == .airDropExpanded, !expandedAdjunctChanged(beside: .airDrop),
                airDropExpandedObstruction == obstruction, let v = airDropExpandedView {
-                v.rootView = AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction)
-                return
+                if airDropExpandedSubtitle == subtitle {
+                    v.rootView = AirDropExpandedProgress(progress: a, subtitle: subtitle, obstruction: obstruction)
+                    return
+                }
+                let baseSize = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: subtitle, obstruction: .zero) }
+                let size = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: subtitle, obstruction: obstruction) }
+                airDropExpandedSubtitle = subtitle
+                airDropExpandedContentHeight = baseSize.height
+                if size == v.frame.size {
+                    v.rootView = AirDropExpandedProgress(progress: a, subtitle: subtitle, obstruction: obstruction)
+                    return
+                }
             }
-            let baseSize = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: from, obstruction: .zero) }
-            let size = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: from, obstruction: obstruction) }   // main queue
+            let baseSize = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: subtitle, obstruction: .zero) }
+            let size = MainActor.assumeIsolated { AirDropMetrics.expandedProgressSize(progress: a, subtitle: subtitle, obstruction: obstruction) }   // main queue
             airDropExpandedObstruction = obstruction
             airDropExpandedContentHeight = baseSize.height
+            airDropExpandedSubtitle = subtitle
             // Only the adjunct or obstruction changed: keep the same content view so the body stays steady.
-            let v = (shown == .airDropExpanded ? airDropExpandedView : nil) ?? NSHostingView(rootView: AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction))
-            v.rootView = AirDropExpandedProgress(progress: a, subtitle: from, obstruction: obstruction)
+            let v = (shown == .airDropExpanded ? airDropExpandedView : nil) ?? NSHostingView(rootView: AirDropExpandedProgress(progress: a, subtitle: subtitle, obstruction: obstruction))
+            v.rootView = AirDropExpandedProgress(progress: a, subtitle: subtitle, obstruction: obstruction)
             v.frame = CGRect(origin: .zero, size: size)
             airDropExpandedView = v
             showPassive(.expanded(v, size: size, type: nil, shape: .liveActivity, adjunct: expandedAdjunctView(beside: .airDrop)), primary: .airDrop)
@@ -684,6 +725,13 @@ final class IslandHost {
         guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode) else { return }
         guard let url = airDropMonitor?.lastFile else { return }
         NSWorkspace.shared.open(url)
+        airDropChanged(nil)
+    }
+
+    private func showAirDropFileInFinder() {
+        guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode) else { return }
+        guard let url = airDropMonitor?.lastFile else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
         airDropChanged(nil)
     }
 
@@ -862,7 +910,7 @@ final class IslandHost {
                     allowsLockScreenExpansion: act?.allowsLockScreenExpansion ?? false
                 ) ? e : nil
             }
-            let allowAirDropReady = allowAirDrop && airDrop?.isFinished == true
+            let allowAirDropReady = allowAirDrop && airDrop.map(airDropShouldShowReadyForOpen) == true
                 && LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: lockMode)
             if allowAirDrop, let a = airDrop, allowAirDropReady || expanded == .airDrop {
                 renderAirDrop(a)
@@ -1043,7 +1091,7 @@ final class IslandHost {
         rawPassiveElements.filter { e in
             let act = clientActivity(for: e)
             return LockScreenPolicy.allowsDisplay(e, bundleID: act?.bundleID,
-                                                  isAirDropFinished: airDrop?.isFinished == true,
+                                                  isAirDropFinished: airDrop.map(airDropShouldShowReadyForOpen) ?? false,
                                                   mode: lockMode, activityKind: act?.kind,
                                                   showsOnLockScreen: act?.showsOnLockScreen ?? false)
         }
@@ -1923,8 +1971,9 @@ final class IslandHost {
             if let cp = contentPoint { drag(cp, phase) }
         case .tap:
             if let cp = contentPoint {
+                let before = shown
                 drag(cp, .began)
-                drag(cp, .ended)
+                if shown == before { drag(cp, .ended) }
             }
         case .panning(let t): panel.setPan(translation: t)
         case .cancelPan: panel.cancelPan()
@@ -2015,7 +2064,7 @@ final class IslandHost {
                     expanded: shown == .airDropExpanded,
                     onExpandedRing: onExpandedRing,
                     allowsExpansion: LockScreenPolicy.allowsUserExpansion(.airDrop, bundleID: nil, mode: lockMode),
-                    allowsCancel: LockScreenPolicy.allowsAction(.openFile, mode: lockMode)
+                    allowsCancel: airDrop?.isFinished == false && LockScreenPolicy.allowsAction(.openFile, mode: lockMode)
                 ) {
                 case .cancel:
                     airDropMonitor?.cancel()
@@ -2030,7 +2079,9 @@ final class IslandHost {
                 }
                 return
             case .airDropReady:
-                if AirDropMetrics.openButtonFrame(in: airDropReadySize).contains(p) { openAirDropFile() }
+                let frames = AirDropMetrics.readyButtonFrames(in: airDropReadySize, hasShowInFinder: true)
+                if frames.showInFinder?.contains(p) == true { showAirDropFileInFinder() }
+                else if frames.open.contains(p) { openAirDropFile() }
                 return
             case let .media(m):   // click opens expanded (RE 22.10)
                 guard LockScreenPolicy.allowsUserExpansion(.media(m), bundleID: nil, mode: lockMode) else { return }

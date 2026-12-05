@@ -8,22 +8,29 @@ private func check(_ c: Bool, _ name: String) {
     if !c { failures += 1 }
 }
 
+private final class AudioVideoModule {
+    let identifier = "AudioVideoModule"
+}
+
 private final class FakeStatusItem: NSObject {
     @objc var autosaveName: String?
-    private var hidden = false
-    var setHiddenCalls: [Bool] = []
-    init(name: String?, initiallyHidden: Bool = false) {
+    var module: AnyObject?
+    private var hiddenFromBar = false
+    private var visible = true
+    var setHideFromBarCalls: [Bool] = []
+    init(name: String?, module: AnyObject? = nil, initiallyHidden: Bool = false) {
         self.autosaveName = name
-        self.hidden = initiallyHidden
+        self.module = module
+        self.hiddenFromBar = initiallyHidden
     }
-    @objc dynamic func _setHidden(_ flag: ObjCBool) {
-        setHiddenCalls.append(flag.boolValue)
-        hidden = flag.boolValue
+    @objc dynamic func _setHideFromBar(_ flag: ObjCBool) {
+        setHideFromBarCalls.append(flag.boolValue)
+        hiddenFromBar = flag.boolValue
     }
-    @objc dynamic func _isHidden() -> ObjCBool { ObjCBool(hidden) }
-    @objc dynamic func isVisible() -> ObjCBool { ObjCBool(!hidden) }
+    @objc dynamic func _hideFromBar() -> ObjCBool { ObjCBool(hiddenFromBar) }
+    @objc dynamic func isVisible() -> ObjCBool { ObjCBool(visible) }
     @objc dynamic func setVisible(_ flag: ObjCBool) {
-        hidden = !flag.boolValue
+        visible = flag.boolValue
     }
 }
 
@@ -37,6 +44,7 @@ private final class FakeStatusBar: NSObject {
         _ = NSApplication.shared
         testOSDParsingAndSynchronousBannerSuppression()
         testMenuBarSuppressionMappingAndLifecycle()
+        testRealSystemStatusBarPointerArray()
         testMenuBarHostABICompatibility()
         testIslandLogDedupAndLevels()
         exit(failures == 0 ? 0 : 1)
@@ -69,53 +77,92 @@ private final class FakeStatusBar: NSObject {
         let suppressed = MenuBarCoordinator.suppressedAutosaveNames(
             hasTimer: true, hasFaceTime: true, hasMedia: true, hasNowPlaying: true
         )
-        check(suppressed == Set(["com.apple.menuextra.timer",
-                                 "com.apple.menuextra.faceTime",
-                                 "com.apple.menuextra.audiovideo",
-                                 "com.apple.menuextra.now-playing"]),
+        check(suppressed.contains("Timer")
+              && suppressed.contains("FaceTime")
+              && suppressed.contains("AudioVideoModule")
+              && suppressed.contains("SensorIndicators")
+              && suppressed.contains("NowPlaying")
+              && suppressed.contains("com.apple.menuextra.timer")
+              && suppressed.contains("com.apple.menuextra.faceTime")
+              && suppressed.contains("com.apple.menuextra.audiovideo")
+              && suppressed.contains("com.apple.menuextra.now-playing"),
               "mapsAllActiveLiveActivities")
-        check(!suppressed.contains("com.apple.menuextra.focusmode")
+        check(!suppressed.contains("BentoBox-0")
+              && !suppressed.contains("Clock")
+              && !suppressed.contains("FocusModes")
+              && !suppressed.contains("AirDrop")
+              && !suppressed.contains("com.apple.menuextra.focusmode")
               && !suppressed.contains("com.apple.menuextra.clock")
               && !suppressed.contains("com.apple.menuextra.airdrop"),
               "neverSuppressesPersistentSystemExtras")
 
-        let timer = FakeStatusItem(name: "com.apple.menuextra.timer")
-        let np = FakeStatusItem(name: "com.apple.menuextra.now-playing")
-        let av = FakeStatusItem(name: "com.apple.menuextra.audiovideo")
-        let ft = FakeStatusItem(name: "com.apple.menuextra.faceTime")
-        let clock = FakeStatusItem(name: "com.apple.menuextra.clock")
-        let userHidden = FakeStatusItem(name: "com.apple.menuextra.now-playing", initiallyHidden: true)
+        let timer = FakeStatusItem(name: "Timer")
+        let np = FakeStatusItem(name: "NowPlaying")
+        let av = FakeStatusItem(name: nil, module: AudioVideoModule())
+        let ft = FakeStatusItem(name: "FaceTime")
+        let clock = FakeStatusItem(name: "Clock")
+        let bento = FakeStatusItem(name: "BentoBox-0")
+        let userHidden = FakeStatusItem(name: "NowPlaying", initiallyHidden: true)
 
         let bar = FakeStatusBar()
-        bar.items = [timer, np, av, ft, clock]
+        bar.items = [timer, np, av, ft, clock, bento]
         let coord = MenuBarCoordinator(statusBar: bar, statusItemClass: FakeStatusItem.self, enabled: true)
 
-        coord.sync(suppressedNames: Set(["com.apple.menuextra.timer", "com.apple.menuextra.now-playing"]))
-        check(timer._isHidden().boolValue && np._isHidden().boolValue
-              && !av._isHidden().boolValue && !ft._isHidden().boolValue && !clock._isHidden().boolValue,
-              "hidesOnlyActiveItems")
+        coord.sync(suppressedNames: Set(["Timer", "NowPlaying", "AudioVideoModule"]))
+        check(timer._hideFromBar().boolValue && np._hideFromBar().boolValue && av._hideFromBar().boolValue
+              && !ft._hideFromBar().boolValue && !clock._hideFromBar().boolValue && !bento._hideFromBar().boolValue,
+              "hidesOnlyActiveItemsIncludingModuleReflection")
+        check(timer.isVisible().boolValue && np.isVisible().boolValue && av.isVisible().boolValue,
+              "preservesIsVisibleState")
 
-        // Simulate Control Center re-calling setVisible(true) while item stays active on Island.
+        // Simulate Control Center calling setVisible(true) on a newly visible item (FaceTime) and an already-suppressed item (NowPlaying).
+        coord.sync(suppressedNames: Set(["Timer", "NowPlaying", "FaceTime"]))
+        check(!av._hideFromBar().boolValue, "restoresModuleReflectedItemWhenUnsuppressed")
+        ft.setVisible(ObjCBool(true))
         np.setVisible(ObjCBool(true))
-        check(np._isHidden().boolValue, "resistsVisibleFlickerWhileSuppressed")
+        check(ft._hideFromBar().boolValue && np._hideFromBar().boolValue, "resistsVisibleFlickerWhileSuppressed")
 
         // Swiping Now Playing off the Island removes it from suppressedNames -> restores immediately.
-        coord.sync(suppressedNames: Set(["com.apple.menuextra.timer"]))
-        check(timer._isHidden().boolValue && !np._isHidden().boolValue, "restoresOnlyUnsuppressedItems")
+        coord.sync(suppressedNames: Set(["Timer"]))
+        check(timer._hideFromBar().boolValue && !np._hideFromBar().boolValue && !ft._hideFromBar().boolValue,
+              "restoresOnlyUnsuppressedItems")
 
         // User-hidden items must stay hidden after suppression ends.
         bar.items = [userHidden]
-        coord.sync(suppressedNames: Set(["com.apple.menuextra.now-playing"]))
-        check(userHidden._isHidden().boolValue, "keepsPreHiddenItemHidden")
+        coord.sync(suppressedNames: Set(["NowPlaying"]))
+        check(userHidden._hideFromBar().boolValue, "keepsPreHiddenItemHidden")
         coord.sync(suppressedNames: [])
-        check(userHidden._isHidden().boolValue, "doesNotUnhidePreHiddenItem")
+        check(userHidden._hideFromBar().boolValue, "doesNotUnhidePreHiddenItem")
 
         // Kill switch off clears all suppressions immediately.
         bar.items = [timer, ft]
-        coord.sync(suppressedNames: Set(["com.apple.menuextra.timer", "com.apple.menuextra.faceTime"]))
-        check(timer._isHidden().boolValue && ft._isHidden().boolValue, "bothHiddenBeforeDisable")
+        coord.sync(suppressedNames: Set(["Timer", "FaceTime"]))
+        check(timer._hideFromBar().boolValue && ft._hideFromBar().boolValue, "bothHiddenBeforeDisable")
         coord.setEnabled(false)
-        check(!timer._isHidden().boolValue && !ft._isHidden().boolValue, "disabledRestoresHiddenItems")
+        check(!timer._hideFromBar().boolValue && !ft._hideFromBar().boolValue, "disabledRestoresHiddenItems")
+    }
+
+    static func testRealSystemStatusBarPointerArray() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        item.autosaveName = MenuBarCoordinator.timerAutosaveName
+
+        func realIsHiddenFromBar(_ obj: NSStatusItem) -> Bool {
+            let sel = NSSelectorFromString("_hideFromBar")
+            guard let cls = object_getClass(obj), let m = class_getInstanceMethod(cls, sel) else { return false }
+            typealias Fn = @convention(c) (AnyObject, Selector) -> ObjCBool
+            return unsafeBitCast(method_getImplementation(m), to: Fn.self)(obj, sel).boolValue
+        }
+
+        let coord = MenuBarCoordinator(enabled: true, installHook: true)
+        coord.sync(suppressedNames: Set([MenuBarCoordinator.timerAutosaveName]))
+        check(realIsHiddenFromBar(item) && item.isVisible, "realSystemStatusBarHidesPointerArrayItem")
+
+        item.isVisible = true
+        check(realIsHiddenFromBar(item), "realSystemStatusBarResistsSetVisible")
+
+        coord.sync(suppressedNames: [])
+        check(!realIsHiddenFromBar(item), "realSystemStatusBarRestoresItem")
     }
 
     static func testMenuBarHostABICompatibility() {
@@ -124,7 +171,7 @@ private final class FakeStatusBar: NSObject {
         check(MenuBarCoordinator.compatibilityFailure(classes: missing) != nil, "missingClassFailsCheck")
         let cls: AnyClass = objc_allocateClassPair(NSObject.self, "GGWrongStatusItem", 0)!
         let bad: @convention(block) (AnyObject) -> Void = { _ in }
-        class_addMethod(cls, NSSelectorFromString("_setHidden:"), imp_implementationWithBlock(bad), "v16@0:8")
+        class_addMethod(cls, NSSelectorFromString("_setHideFromBar:"), imp_implementationWithBlock(bad), "v16@0:8")
         objc_registerClassPair(cls)
         check(MenuBarCoordinator.compatibilityFailure(classes: { $0 == "NSStatusItem" ? cls : NSClassFromString($0) }) != nil,
               "wrongEncodingFailsCheck")

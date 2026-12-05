@@ -1,20 +1,21 @@
-// Hides duplicate Control Center Menu Bar status items (timer, FaceTime, Camera/Mic/ScreenSharing, Now Playing)
-// while the matching feature is shown on the Dynamic Island, using AppKit's transient _setHidden: flag so
-// NSUserDefaults visibility preferences remain untouched.
+// Hides duplicate Control Center Menu Bar status items (Timer, FaceTime, AudioVideoModule, SensorIndicators,
+// NowPlaying) while the matching feature is shown on the Dynamic Island, using AppKit's transient
+// _setHideFromBar: flag so isVisible and NSUserDefaults visibility preferences remain untouched.
 import AppKit
 import ObjectiveC
 
 final class MenuBarCoordinator {
-    static let timerAutosaveName = "com.apple.menuextra.timer"
-    static let faceTimeAutosaveName = "com.apple.menuextra.faceTime"
-    static let audioVideoAutosaveName = "com.apple.menuextra.audiovideo"
-    static let nowPlayingAutosaveName = "com.apple.menuextra.now-playing"
+    static let timerAutosaveName = "Timer"
+    static let faceTimeAutosaveName = "FaceTime"
+    static let audioVideoAutosaveName = "AudioVideoModule"
+    static let sensorIndicatorsAutosaveName = "SensorIndicators"
+    static let nowPlayingAutosaveName = "NowPlaying"
 
-    private typealias StatusItemsFn = @convention(c) (AnyObject, Selector) -> Unmanaged<NSArray>?
-    private typealias SetHiddenFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
-    private typealias IsHiddenFn = @convention(c) (AnyObject, Selector) -> ObjCBool
+    private typealias StatusItemsFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+    private typealias SetHideFromBarFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+    private typealias HideFromBarFn = @convention(c) (AnyObject, Selector) -> ObjCBool
     private typealias SetVisibleFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
-    private typealias AutosaveFn = @convention(c) (AnyObject, Selector) -> Unmanaged<NSString>?
+    private typealias AutosaveFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
 
     private struct HookState {
         let origIMP: IMP
@@ -32,18 +33,32 @@ final class MenuBarCoordinator {
     static func suppressedAutosaveNames(hasTimer: Bool, hasFaceTime: Bool,
                                         hasMedia: Bool, hasNowPlaying: Bool) -> Set<String> {
         var names: Set<String> = []
-        if hasTimer { names.insert(timerAutosaveName) }
-        if hasFaceTime { names.insert(faceTimeAutosaveName) }
-        if hasMedia { names.insert(audioVideoAutosaveName) }
-        if hasNowPlaying { names.insert(nowPlayingAutosaveName) }
+        if hasTimer {
+            names.insert(timerAutosaveName)
+            names.insert("com.apple.menuextra.timer")
+        }
+        if hasFaceTime {
+            names.insert(faceTimeAutosaveName)
+            names.insert("com.apple.menuextra.faceTime")
+        }
+        if hasMedia {
+            names.insert(audioVideoAutosaveName)
+            names.insert("AudioVideo")
+            names.insert(sensorIndicatorsAutosaveName)
+            names.insert("com.apple.menuextra.audiovideo")
+        }
+        if hasNowPlaying {
+            names.insert(nowPlayingAutosaveName)
+            names.insert("com.apple.menuextra.now-playing")
+        }
         return names
     }
 
     static func compatibilityFailure(classes: GGClassLookup = NSClassFromString) -> String? {
         if let f = ggMethodFailure(classes("NSStatusBar"), "_statusItems", "@16@0:8") { return f }
         return ggMethodsFailure(classes("NSStatusItem"), [
-            ("_setHidden:", "v20@0:8c16"),
-            ("_isHidden", "c16@0:8"),
+            ("_setHideFromBar:", "v20@0:8c16"),
+            ("_hideFromBar", "c16@0:8"),
             ("setVisible:", "v20@0:8c16"),
             ("autosaveName", "@16@0:8"),
         ])
@@ -61,7 +76,7 @@ final class MenuBarCoordinator {
 
     deinit {
         for item in hiddenByUs.allObjects {
-            setHidden(item, false)
+            setHiddenFromBar(item, false)
         }
     }
 
@@ -114,25 +129,30 @@ final class MenuBarCoordinator {
         guard let coordinators = hooksByClass[classKey]?.coordinators.allObjects else { return }
         for c in coordinators {
             if !visible {
-                c.hiddenByUs.remove(item)
+                if c.hiddenByUs.contains(item) {
+                    c.hiddenByUs.remove(item)
+                    c.setHiddenFromBar(item, false)
+                }
                 continue
             }
-            guard c.enabled, let name = c.autosaveName(of: item), c.suppressedNames.contains(name) else { continue }
-            c.hiddenByUs.add(item)
-            c.setHidden(item, true)
+            guard c.enabled, c.matchesSuppressed(item) else { continue }
+            if !c.isHiddenFromBar(item) {
+                c.hiddenByUs.add(item)
+                c.setHiddenFromBar(item, true)
+            }
         }
     }
 
     private func applyAll() {
         for item in statusItems() {
-            if let name = autosaveName(of: item), suppressedNames.contains(name) {
-                if !isHidden(item) {
+            if matchesSuppressed(item) {
+                if !isHiddenFromBar(item) {
                     hiddenByUs.add(item)
-                    setHidden(item, true)
+                    setHiddenFromBar(item, true)
                 }
             } else if hiddenByUs.contains(item) {
                 hiddenByUs.remove(item)
-                setHidden(item, false)
+                setHiddenFromBar(item, false)
             }
         }
     }
@@ -140,34 +160,70 @@ final class MenuBarCoordinator {
     private func restoreAll() {
         let tracked = hiddenByUs.allObjects
         hiddenByUs.removeAllObjects()
-        for item in tracked { setHidden(item, false) }
+        for item in tracked { setHiddenFromBar(item, false) }
+    }
+
+    private func matchesSuppressed(_ item: AnyObject) -> Bool {
+        itemIdentifiers(of: item).contains { suppressedNames.contains($0) }
+    }
+
+    private func itemIdentifiers(of item: AnyObject) -> [String] {
+        var ids: [String] = []
+        if let name = autosaveName(of: item), !name.isEmpty {
+            ids.append(name)
+        }
+        if let mod = reflectedChild(named: "module", of: item) {
+            ids.append(String(describing: type(of: mod)))
+            if let modID = reflectedChild(named: "identifier", of: mod) as? String, !modID.isEmpty {
+                ids.append(modID)
+            }
+        }
+        return ids
+    }
+
+    private func reflectedChild(named label: String, of subject: Any) -> Any? {
+        var current: Mirror? = Mirror(reflecting: subject)
+        while let mirror = current {
+            for child in mirror.children where child.label == label {
+                let valueMirror = Mirror(reflecting: child.value)
+                if valueMirror.displayStyle == .optional {
+                    return valueMirror.children.first?.value
+                }
+                return child.value
+            }
+            current = mirror.superclassMirror
+        }
+        return nil
     }
 
     private func statusItems() -> [AnyObject] {
         guard let bar = statusBar as? NSObject else { return [] }
         let sel = NSSelectorFromString("_statusItems")
-        guard let cls = object_getClass(bar), let m = class_getInstanceMethod(cls, sel) else { return [] }
-        let fn = unsafeBitCast(method_getImplementation(m), to: StatusItemsFn.self)
-        guard let arr = fn(bar, sel)?.takeUnretainedValue() else { return [] }
-        return arr as [AnyObject]
+        guard let cls = object_getClass(bar), let m = class_getInstanceMethod(cls, sel),
+              let raw = unsafeBitCast(method_getImplementation(m), to: StatusItemsFn.self)(bar, sel)?.takeUnretainedValue() else { return [] }
+        // AppKit returns NSConcretePointerArray on macOS 26.6; check NSPointerArray before bridging as [AnyObject].
+        if let ptrs = raw as? NSPointerArray { return ptrs.allObjects as [AnyObject] }
+        if let arr = raw as? [AnyObject] { return arr }
+        if let set = raw as? NSSet { return set.allObjects as [AnyObject] }
+        if let hash = raw as? NSHashTable<AnyObject> { return hash.allObjects }
+        return []
     }
 
     private func autosaveName(of item: AnyObject) -> String? {
         let sel = NSSelectorFromString("autosaveName")
         guard let cls = object_getClass(item), let m = class_getInstanceMethod(cls, sel) else { return nil }
-        let fn = unsafeBitCast(method_getImplementation(m), to: AutosaveFn.self)
-        return fn(item, sel)?.takeUnretainedValue() as String?
+        return unsafeBitCast(method_getImplementation(m), to: AutosaveFn.self)(item, sel)?.takeUnretainedValue() as? String
     }
 
-    private func isHidden(_ item: AnyObject) -> Bool {
-        let sel = NSSelectorFromString("_isHidden")
+    private func isHiddenFromBar(_ item: AnyObject) -> Bool {
+        let sel = NSSelectorFromString("_hideFromBar")
         guard let cls = object_getClass(item), let m = class_getInstanceMethod(cls, sel) else { return true }
-        return unsafeBitCast(method_getImplementation(m), to: IsHiddenFn.self)(item, sel).boolValue
+        return unsafeBitCast(method_getImplementation(m), to: HideFromBarFn.self)(item, sel).boolValue
     }
 
-    private func setHidden(_ item: AnyObject, _ hidden: Bool) {
-        let sel = NSSelectorFromString("_setHidden:")
+    private func setHiddenFromBar(_ item: AnyObject, _ hidden: Bool) {
+        let sel = NSSelectorFromString("_setHideFromBar:")
         guard let cls = object_getClass(item), let m = class_getInstanceMethod(cls, sel) else { return }
-        unsafeBitCast(method_getImplementation(m), to: SetHiddenFn.self)(item, sel, ObjCBool(hidden))
+        unsafeBitCast(method_getImplementation(m), to: SetHideFromBarFn.self)(item, sel, ObjCBool(hidden))
     }
 }

@@ -15,6 +15,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ring()
         count()
         colors()
+        transfersBridge()
         MainActor.assumeIsolated { renders(); expanded(); animation() }
         exit(failures == 0 ? 0 : 1)
     }
@@ -271,5 +272,299 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         let notchShot4x = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch).background(Color.black), scale: s)
         let notchMid = pixel(notchShot4x, erNotch.midX * s, erNotch.midY * s)
         ok(notchMid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameNotchOnStop \(String(describing: notchMid))")
+
+        // Sender resolution priority and ReadyForOpen Show in Finder + Open dual buttons.
+        ok(airDropSenderName(composite: "Alice", computer: "Alice Mac", first: "Al") == "Alice", "senderPriorityComposite")
+        ok(airDropSenderName(composite: "  ", computer: "Alice Mac", first: "Al") == "Alice Mac", "senderFallbackComputer")
+        ok(airDropSenderName(composite: nil, computer: nil, first: "Alice") == "Alice", "senderFallbackFirst")
+        ok(airDropSenderName(composite: nil, computer: " ", first: nil) == nil, "senderEmptyIsNil")
+        ok(airDropReadyText(fileName: "a.png", sender: "Minh", language: "vi") == ("Đã nhận “a.png”", "Từ Minh"), "readyTextWithSenderVi")
+
+        ok(M.showInFinderTitle(language: "en") == "Show in Finder"
+           && M.showInFinderTitle(language: "vi") == "Hiển thị trong Finder", "showInFinderTitles")
+        let dualSize = M.expandedReadyForOpenSize(title: "Received photo.jpg", subtitle: "From Kien", hasShowInFinder: true)
+        let dualFrames = M.readyButtonFrames(in: dualSize, hasShowInFinder: true)
+        let dualShot = image(AirDropExpandedReadyForOpen(title: "Received photo.jpg", subtitle: "From Kien",
+                                                         onShowInFinder: {}, onOpen: {}).background(Color.black))
+        ok(nonBlackPixels(dualShot, in: cameraInCard) == 0, "expanded.dualClearsCamera")
+        if let sf = dualFrames.showInFinder {
+            ok(near(sf.minX, 16) && near(dualFrames.open.maxX, 274 - 16)
+               && near(sf.width, dualFrames.open.width) && near(sf.maxY, dualSize.height - 16),
+               "expanded.dualButtonGeometry (\(sf), \(dualFrames.open))")
+            let pxSF = dualShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(sf.minX + 12), y: Int(sf.midY)) }
+                .map { (Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent), Double($0.alphaComponent)) }
+            let pxOpen = dualShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(dualFrames.open.minX + 12), y: Int(dualFrames.open.midY)) }
+                .map { (Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent), Double($0.alphaComponent)) }
+            ok(pxSF.map { near($0.0, 0.302, 0.03) && near($0.2, 0.302, 0.03) && $0.3 > 0.99 } ?? false,
+               "expanded.dualShowInFinderCapsule \(String(describing: pxSF))")
+            ok(pxOpen.map { near($0.0, 0.302, 0.03) && near($0.2, 0.302, 0.03) && $0.3 > 0.99 } ?? false,
+               "expanded.dualOpenCapsule \(String(describing: pxOpen))")
+        } else {
+            ok(false, "expanded.dualShowInFinderRectMissing")
+        }
+    }
+
+    static func transfersBridge() {
+        // Outgoing & incoming subtitles + statusDescription override.
+        ok(airDropProgressSubtitle(direction: .sending, peerName: "Minh", statusDescription: nil, language: "en") == "To Minh",
+           "subtitle.sendingEn")
+        ok(airDropProgressSubtitle(direction: .sending, peerName: "Minh", statusDescription: nil, language: "vi") == "Đến Minh",
+           "subtitle.sendingVi")
+        ok(airDropProgressSubtitle(direction: .sending, peerName: "Minh", statusDescription: "12 MB of 40 MB", language: "en") == "12 MB of 40 MB",
+           "subtitle.sendingStatusOverride")
+        ok(airDropProgressSubtitle(direction: .sending, peerName: "Minh", statusDescription: "   ", language: "en") == "To Minh",
+           "subtitle.sendingBlankStatusFallsBack")
+        ok(airDropProgressSubtitle(direction: .receiving, peerName: "Minh", statusDescription: nil, language: "en") == "From Minh",
+           "subtitle.receivingEn")
+        ok(airDropProgressSubtitle(direction: .receiving, peerName: "Minh", statusDescription: nil, language: "vi") == "Từ Minh",
+           "subtitle.receivingVi")
+        ok(airDropProgressSubtitle(direction: .sending, peerName: nil, statusDescription: nil, language: "vi") == "Đến Không xác định",
+           "subtitle.sendingUnknownVi")
+
+        // ReadyForOpen gating: incoming finished only; outgoing finished NEVER triggers ReadyForOpen.
+        ok(airDropShouldShowReadyForOpen(AirDropProgress(fraction: 1, itemCount: 1, isFinished: true, direction: .receiving)),
+           "readyForOpen.incomingFinished")
+        ok(!airDropShouldShowReadyForOpen(AirDropProgress(fraction: 0.5, itemCount: 1, isFinished: false, direction: .receiving)),
+           "readyForOpen.incomingInFlightFalse")
+        ok(!airDropShouldShowReadyForOpen(AirDropProgress(fraction: 1, itemCount: 1, isFinished: true, direction: .sending, peerName: "Minh")),
+           "readyForOpen.outgoingFinishedFalse")
+        ok(!airDropShouldShowReadyForOpen(AirDropProgress(fraction: 0.5, itemCount: 1, isFinished: false, direction: .sending, peerName: "Minh")),
+           "readyForOpen.outgoingInFlightFalse")
+        ok(M.sendCompletedDuration > 0 && M.sendCompletedDuration < M.readyForOpenDuration, "sendCompletedDuration")
+
+        func snap(_ dict: [String: Any]) -> AirDropTransfersSnapshot? {
+            guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+            return parseAirDropTransfersSnapshot(data)
+        }
+
+        // Empty snapshot parses cleanly.
+        let emptySnap = snap(["receiveTransfers": [], "sendTransfers": []])
+        ok(emptySnap == AirDropTransfersSnapshot(records: []), "wire.emptySnapshot")
+
+        // Outgoing presenter filtering: .finderWindow and .exchange excluded; .airdropUI and .daemon included.
+        let sendFilterSnap = snap([
+            "receiveTransfers": [],
+            "sendTransfers": [
+                ["id": "11111111-1111-1111-1111-111111111111"],
+                [
+                    "id": ["id": "11111111-1111-1111-1111-111111111111"],
+                    "presenter": ["finderWindow": ["id": "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"]],
+                    "receiverName": "Finder Target",
+                    "sendRequest": ["type": ["files": [:]]],
+                    "state": ["waitingForAskResponse": [:]],
+                ],
+                ["id": "22222222-2222-2222-2222-222222222222"],
+                [
+                    "id": ["id": "22222222-2222-2222-2222-222222222222"],
+                    "presenter": ["airdropUI": [:]],
+                    "receiverName": "Exchange Only",
+                    "sendRequest": ["type": ["exchange": [:]]],
+                    "state": ["waitingForAskResponse": [:]],
+                ],
+                ["id": "33333333-3333-3333-3333-333333333333"],
+                [
+                    "id": ["id": "33333333-3333-3333-3333-333333333333"],
+                    "presenter": ["daemon": [:]],
+                    "receiverName": "Minh’s iPhone",
+                    "sendRequest": ["type": ["files": [:]]],
+                    "state": [
+                        "transferring": [
+                            "endpointIdentifier": "ep1",
+                            "progress": ["transferring": ["filesCopied": 0, "totalBytes": 1000, "bytesCopied": 400, "timeRemainingInSeconds": 2]],
+                            "transferDescription": "400 B of 1 KB",
+                        ]
+                    ],
+                ],
+                ["id": "44444444-4444-4444-4444-444444444444"],
+                [
+                    "id": ["id": "44444444-4444-4444-4444-444444444444"],
+                    "presenter": ["airdropUI": [:]],
+                    "receiverName": "Lan’s iPad",
+                    "sendRequest": ["type": ["files": [:]]],
+                    "state": ["waitingForAskResponse": [:]],
+                ],
+            ],
+        ])
+        ok(sendFilterSnap?.records.count == 2
+           && sendFilterSnap?.records[0].peerName == "Minh’s iPhone"
+           && near(sendFilterSnap?.records[0].fraction ?? -1, 0.4)
+           && sendFilterSnap?.records[0].statusDescription == "400 B of 1 KB"
+           && sendFilterSnap?.records[1].peerName == "Lan’s iPad"
+           && sendFilterSnap?.records[1].statusDescription == nil,
+           "wire.sendPresenterFilteringAndProgress")
+
+        // Stateful tracker: pre-existing terminal ignored on init; incoming transferring -> waitingForOpenResponse
+        // fires ReadyForOpen ONCE with real sender & URL; subsequent completedSuccessfully does not duplicate.
+        var tracker = AirDropSnapshotTracker()
+        let initialOld = snap([
+            "receiveTransfers": [
+                ["id": "OLD-1"],
+                [
+                    "receiveID": "OLD-1",
+                    "askRequest": ["senderCompositeName": "Old Sender"],
+                    "state": ["completedSuccessfully": ["importedURLs": ["file:///tmp/old.jpg"]]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let initOut = tracker.apply(initialOld)
+        ok(!initOut.shouldEmit && initOut.progress == nil, "tracker.ignoresInitialTerminal")
+
+        let rxActive = snap([
+            "receiveTransfers": [
+                ["id": "RX-1"],
+                [
+                    "receiveID": "RX-1",
+                    "askRequest": ["senderCompositeName": "Minh Nguyen", "senderComputerName": "Minh’s iPhone"],
+                    "fileInfo": ["placeholderURLs": ["file:///Users/test/Downloads/photo.heic"]],
+                    "state": [
+                        "transferring": [
+                            "progress": ["transferring": ["filesCopied": 0, "totalBytes": 2000, "bytesCopied": 500, "timeRemainingInSeconds": 3]],
+                            "transferDescription": "500 B of 2 KB",
+                        ]
+                    ],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let rxActiveOut = tracker.apply(rxActive)
+        ok(rxActiveOut.shouldEmit
+           && rxActiveOut.progress?.direction == .receiving
+           && rxActiveOut.progress?.peerName == "Minh Nguyen"
+           && rxActiveOut.progress?.statusDescription == "500 B of 2 KB"
+           && near(rxActiveOut.progress?.fraction ?? -1, 0.25)
+           && rxActiveOut.lastFile?.lastPathComponent == "photo.heic"
+           && rxActiveOut.activeTransferIDs == ["RX-1"],
+           "tracker.receiveTransferring")
+
+        let rxOpen = snap([
+            "receiveTransfers": [
+                ["id": "RX-1"],
+                [
+                    "receiveID": "RX-1",
+                    "askRequest": ["senderCompositeName": "Minh Nguyen"],
+                    "state": ["waitingForOpenResponse": ["importedURLs": ["file:///Users/test/Downloads/photo.heic"]]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let rxOpenOut = tracker.apply(rxOpen)
+        ok(rxOpenOut.shouldEmit
+           && rxOpenOut.emittedReceiveFinish
+           && rxOpenOut.progress.map(airDropShouldShowReadyForOpen) == true
+           && rxOpenOut.progress?.peerName == "Minh Nguyen"
+           && rxOpenOut.lastFile?.lastPathComponent == "photo.heic",
+           "tracker.receiveReadyForOpenOnce")
+
+        let rxCompleted = snap([
+            "receiveTransfers": [
+                ["id": "RX-1"],
+                [
+                    "receiveID": "RX-1",
+                    "askRequest": ["senderCompositeName": "Minh Nguyen"],
+                    "state": ["completedSuccessfully": ["importedURLs": ["file:///Users/test/Downloads/photo.heic"]]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let rxCompletedOut = tracker.apply(rxCompleted)
+        ok(!rxCompletedOut.shouldEmit, "tracker.receiveCompletedDoesNotRetriggerReady")
+
+        // Cancelled / failed incoming clears cleanly without ReadyForOpen.
+        let rx2Active = snap([
+            "receiveTransfers": [
+                ["id": "RX-2"],
+                [
+                    "receiveID": "RX-2",
+                    "askRequest": ["senderComputerName": "iPhone"],
+                    "state": ["autoAccepted": [:]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        _ = tracker.apply(rx2Active)
+        let rx2Failed = snap([
+            "receiveTransfers": [
+                ["id": "RX-2"],
+                [
+                    "receiveID": "RX-2",
+                    "askRequest": ["senderComputerName": "iPhone"],
+                    "state": ["transferFailed": [:]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let rx2FailedOut = tracker.apply(rx2Failed)
+        ok(rx2FailedOut.shouldEmit && rx2FailedOut.progress == nil && rx2FailedOut.sawReceiveFailure,
+           "tracker.receiveFailedClearsWithoutReady")
+
+        // Multi-session aggregation + outgoing completed (no ReadyForOpen).
+        var sendTracker = AirDropSnapshotTracker()
+        _ = sendTracker.apply(emptySnap!)
+        let multiSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-M"],
+                [
+                    "receiveID": "RX-M",
+                    "askRequest": ["senderCompositeName": "Alice"],
+                    "state": ["transferring": ["progress": ["transferring": ["filesCopied": 0, "totalBytes": 100, "bytesCopied": 50, "timeRemainingInSeconds": 1]]]],
+                ],
+            ],
+            "sendTransfers": [
+                ["id": "TX-M"],
+                [
+                    "id": ["id": "TX-M"],
+                    "presenter": ["daemon": [:]],
+                    "receiverName": "Bob’s iPhone",
+                    "sendRequest": ["type": ["files": [:]]],
+                    "state": ["transferring": ["progress": ["transferring": ["filesCopied": 0, "totalBytes": 300, "bytesCopied": 150, "timeRemainingInSeconds": 2]]]],
+                ],
+            ],
+        ])!
+        let multiOut = sendTracker.apply(multiSnap)
+        ok(multiOut.shouldEmit && multiOut.progress?.itemCount == 2 && near(multiOut.progress?.fraction ?? -1, 0.5),
+           "tracker.multiSessionCountAndBytes")
+
+        let txDoneSnap = snap([
+            "receiveTransfers": [],
+            "sendTransfers": [
+                ["id": "TX-M"],
+                [
+                    "id": ["id": "TX-M"],
+                    "presenter": ["daemon": [:]],
+                    "receiverName": "Bob’s iPhone",
+                    "sendRequest": ["type": ["files": [:]]],
+                    "state": ["completedSuccessfully": [:]],
+                ],
+            ],
+        ])!
+        let txDoneOut = sendTracker.apply(txDoneSnap)
+        ok(txDoneOut.shouldEmit
+           && txDoneOut.progress?.direction == .sending
+           && txDoneOut.progress?.isFinished == true
+           && txDoneOut.progress.map(airDropShouldShowReadyForOpen) == false,
+           "tracker.outgoingCompletedNoReadyForOpen")
+
+        // Live host contract & XPC monitor smoke check on macOS 26.6.
+        ok(AirDropTransfersXPCClient.compatibilityFailure() == nil, "xpc.hostCompatibility")
+        let client = AirDropTransfersXPCClient()
+        let sem = DispatchSemaphore(value: 0)
+        var gotValidSnapshot = false
+        client.onSnapshotData = { data in
+            if parseAirDropTransfersSnapshot(data) != nil {
+                gotValidSnapshot = true
+            }
+            sem.signal()
+        }
+        let started = client.start()
+        if started {
+            let deadline = Date().addingTimeInterval(3.0)
+            while !gotValidSnapshot && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            _ = sem.wait(timeout: .now())
+        }
+        client.stop()
+        ok(started && gotValidSnapshot, "xpc.liveTransfersMonitorSnapshot")
     }
 }

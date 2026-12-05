@@ -550,6 +550,8 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
                                                                     : "/Dock.app/Contents/MacOS/Dock");
         else if (windowManager || dock) gg_legibility_feature("island-obstruction", NO, "disabled in settings");
         if (obstruction && dock) gg_mission_control_install("/Dock.app/Contents/MacOS/Dock");
+        if (suppressNotifications) gg_notification_suppression_install();
+        else if (notificationCenter && !disabled) gg_legibility_feature("notification-suppression", NO, "disabled in settings");
         Dl_info me;
         if (loadIsland && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
             NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGIsland.dylib"];
@@ -557,8 +559,6 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         }
         // Install on the first run loop pass (do not call SkyLight in the constructor, before the process has a WindowServer connection).
         if (on) dispatch_async(dispatch_get_main_queue(), ^{ gg_legibility_install(); });
-        if (suppressNotifications) dispatch_async(dispatch_get_main_queue(), ^{ gg_notification_suppression_install(); });
-        else if (notificationCenter && !disabled) gg_legibility_feature("notification-suppression", NO, "disabled in settings");
     }
 }
 #endif
