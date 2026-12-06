@@ -540,7 +540,7 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
             if (boots >= 3) { gLegState = "systemui:guard"; return; }
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             [@(boots + 1).stringValue writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 [@"0" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
             });
         }

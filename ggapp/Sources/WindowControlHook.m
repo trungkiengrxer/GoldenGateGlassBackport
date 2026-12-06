@@ -22,6 +22,9 @@ static IMP oUpdate, oLayout, oDown, oNext;
 static Ivar ivButton, ivState;
 static Class cButtonCfg, cWidgetCfg;
 static char kView, kConfig;
+static BOOL gUseCatalyst;
+
+BOOL gg_wc_use_catalyst(void) { return gUseCatalyst; }
 
 static void apply(id provider) {
     NSButton *b = object_getIvar(provider, ivButton);
@@ -125,10 +128,39 @@ BOOL gg_wc_hook(void) {
     return YES;
 }
 
+extern const char *const gg_spi_syms[];
+static BOOL hasNSHostingView(void) {
+    for (size_t i = 0; gg_spi_syms[i]; i++)
+        if (strstr(gg_spi_syms[i], "NSHostingView") && !dlsym(RTLD_DEFAULT, gg_spi_syms[i])) return NO;
+    return YES;
+}
+
 BOOL gg_wc_spi_check(void) {
+    if (!hasNSHostingView()) {
+        // Mac Catalyst binds SwiftUI to /System/iOSSupport without NSHostingView: use the QuartzCore CASDF renderer.
+        gUseCatalyst = YES;
+        if (!ggCheckMethod("trafficLights", "CASDFLayer", "setEffect:", "v24@0:8@16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFLayer", "setEffectOffset:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFElementLayer", "setMode:", "v24@0:8@16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFElementLayer", "setOperation:", "v24@0:8@16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFFillEffect", "setColor:", "v24@0:8^{CGColor=}16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFShadowEffect", "setColor:", "v24@0:8^{CGColor=}16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFShadowEffect", "setRadius:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFShadowEffect", "setOffset:", "v32@0:8{CGSize=dd}16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setColor:", "v24@0:8^{CGColor=}16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setAngle:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setSpread:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setHeight:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setCurvature:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setAmount:", "v24@0:8d16", NO)
+            || !ggCheckMethod("trafficLights", "CASDFGlassHighlightEffect", "setGlobal:", "v20@0:8B16", NO)
+            || !ggCheckMethod("trafficLights", "CAFilter", "filterWithType:", "@24@0:8@16", YES)) return NO;
+        ggLog(@"traffic lights: using Catalyst QuartzCore renderer");
+        return YES;
+    }
+    gUseCatalyst = NO;
     // app.tsv A13-A22 VWT rows 37-44 and A08/A09 full rows 113/115.
     static const uint32_t provider[] = {0, 0x11, 0x11, 0x11, 0x11, 0x11}, fill[] = {0, 0x11, 0x11, 0x11};
-    // NSHostingView: GGWCHost's superclass, absent from the iOSSupport SwiftUI that Mac Catalyst processes bind to.
     const char *types[] = {"MaterialProvider", "CustomFillProvider", "8Material", "_ShapeSet", "_ColorMatrix", "materialEffect", "4Body7SwiftUI4View", "NSHostingView", NULL};
     for (size_t i = 0; types[i]; i++) if (!ggCheckSPI("trafficLights", types[i])) return NO;
     // app.tsv A08/A09 full records and exported anchors: defaulted requirements also keep their exact slots.

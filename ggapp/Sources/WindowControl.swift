@@ -4,13 +4,19 @@
 import AppKit
 import SwiftUI
 
+typealias GGColorRGBA = (Double, Double, Double, Double)
+private let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 private func srgb(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) -> Color.Resolved {
     Color.Resolved(colorSpace: .sRGB, red: Float(r), green: Float(g), blue: Float(b), opacity: Float(a))
 }
+private func srgb(_ c: GGColorRGBA) -> Color.Resolved { srgb(c.0, c.1, c.2, c.3) }
 private func white(_ w: Double, _ a: Double = 1) -> Color.Resolved { srgb(w, w, w, a) }
+private func cgColor(_ c: GGColorRGBA) -> CGColor {
+    CGColor(colorSpace: srgbSpace, components: [CGFloat(c.0), CGFloat(c.1), CGFloat(c.2), CGFloat(c.3)])!
+}
 
 /// Perceptual 50% mix in Oklab (matches 27.3 `fill.mix(with: isDark ? .white : .black, by: 0.5, in: .perceptual)` at 0x196142450).
-private func mixPerceptual50(_ rgb: (Double, Double, Double), withWhite: Bool) -> Color.Resolved {
+private func mixPerceptual50RGBA(_ rgb: (Double, Double, Double), withWhite: Bool) -> GGColorRGBA {
     func toLin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
     func toSrgb(_ v: Double) -> Double {
         let u = min(max(v, 0), 1)
@@ -26,9 +32,9 @@ private func mixPerceptual50(_ rgb: (Double, Double, Double), withWhite: Bool) -
     let l2 = pow(L + 0.3963377774 * A + 0.2158037573 * B, 3)
     let m2 = pow(L - 0.1055613458 * A - 0.0638541728 * B, 3)
     let s2 = pow(L - 0.0894841775 * A - 1.2914855480 * B, 3)
-    return srgb(toSrgb(4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2),
-                toSrgb(-1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2),
-                toSrgb(-0.0041960863 * l2 - 0.7034186147 * m2 + 1.7076147010 * s2))
+    return (toSrgb(4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2),
+            toSrgb(-1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2),
+            toSrgb(-0.0041960863 * l2 - 0.7034186147 * m2 + 1.7076147010 * s2), 1)
 }
 
 enum GGWCVariant: Int { case close, minimize, zoom }
@@ -46,59 +52,70 @@ struct GGWCColors: Hashable {
         case .zoom: return (0.235, 0.71, 0.0)
         }
     }
-    var fill: Color.Resolved { let c = fillRGB; return srgb(c.0, c.1, c.2) }
-    var gradient: (Color.Resolved, Color.Resolved) {   // 0x196143bfc, 0x196143e9c, IC 0x196144758
-        if isDimmed { return isDark ? (white(0.9804, 0.2), white(0.9373, 0.16)) : (srgb(0.894, 0.894, 0.937, 0.3), srgb(0.878, 0.878, 0.922, 0.3)) }
+    var fillRGBA: GGColorRGBA { let c = fillRGB; return (c.0, c.1, c.2, 1) }
+    var fill: Color.Resolved { srgb(fillRGBA) }
+    var gradientRGBA: (GGColorRGBA, GGColorRGBA) {   // 0x196143bfc, 0x196143e9c, IC 0x196144758
+        if isDimmed { return isDark ? ((0.9804, 0.9804, 0.9804, 0.2), (0.9373, 0.9373, 0.9373, 0.16)) : ((0.894, 0.894, 0.937, 0.3), (0.878, 0.878, 0.922, 0.3)) }
         if increasedContrast {
             if isGraphite {
-                return isDark ? (srgb(0.871, 0.875, 0.88, 0.58), srgb(0.871, 0.875, 0.88, 0.52))
-                    : (srgb(0.673, 0.6762, 0.68), srgb(0.693, 0.6961, 0.7))
+                return isDark ? ((0.871, 0.875, 0.88, 0.58), (0.871, 0.875, 0.88, 0.52))
+                    : ((0.673, 0.6762, 0.68, 1), (0.693, 0.6961, 0.7, 1))
             }
             switch (variant, isDark) {
-            case (.close, true): return (srgb(0.78, 0.3307, 0.3026), srgb(0.82, 0.3603, 0.3362))
-            case (.close, false): return (srgb(0.7, 0.2349, 0.203), srgb(0.77, 0.2872, 0.2541, 0.8))
-            case (.minimize, true): return (srgb(0.77, 0.5328, 0), srgb(0.77, 0.6267, 0.154))
-            case (.minimize, false): return (srgb(0.72, 0.468, 0, 0.92), srgb(0.82, 0.6287, 0, 0.92))
-            case (.zoom, true): return (srgb(0.2328, 0.54, 0.1559), srgb(0.2386, 0.57, 0.1781))
-            case (.zoom, false): return (srgb(0.2652, 0.61, 0.0914), srgb(0.3613, 0.63, 0.2269, 0.73))
+            case (.close, true): return ((0.78, 0.3307, 0.3026, 1), (0.82, 0.3603, 0.3362, 1))
+            case (.close, false): return ((0.7, 0.2349, 0.203, 1), (0.77, 0.2872, 0.2541, 0.8))
+            case (.minimize, true): return ((0.77, 0.5328, 0, 1), (0.77, 0.6267, 0.154, 1))
+            case (.minimize, false): return ((0.72, 0.468, 0, 0.92), (0.82, 0.6287, 0, 0.92))
+            case (.zoom, true): return ((0.2328, 0.54, 0.1559, 1), (0.2386, 0.57, 0.1781, 1))
+            case (.zoom, false): return ((0.2652, 0.61, 0.0914, 1), (0.3613, 0.63, 0.2269, 0.73))
             }
         }
-        if isGraphite { return isDark ? (srgb(0.871, 0.875, 0.88, 0.58), srgb(0.871, 0.875, 0.88, 0.52)) : (srgb(0.871, 0.875, 0.88), srgb(0.891, 0.895, 0.9)) }
+        if isGraphite { return isDark ? ((0.871, 0.875, 0.88, 0.58), (0.871, 0.875, 0.88, 0.52)) : ((0.871, 0.875, 0.88, 1), (0.891, 0.895, 0.9, 1)) }
         switch (variant, isDark) {
-        case (.close, true): return (srgb(0.9804, 0.4157, 0.3804), srgb(0.9373, 0.4118, 0.3843))
-        case (.close, false): return (srgb(1.0, 0.4275, 0.3882), srgb(0.9608, 0.4471, 0.4118, 0.8))
-        case (.minimize, true): return (srgb(0.9804, 0.7098, 0.102), srgb(0.9961, 0.8118, 0.2039))
-        case (.minimize, false): return (srgb(0.9843, 0.702, 0.08627, 0.92), srgb(1.0, 0.8196, 0.2039, 0.92))
-        case (.zoom, true): return (srgb(0.3381, 0.7843, 0.2265), srgb(0.3218, 0.7686, 0.2401))
-        case (.zoom, false): return (srgb(0.3529, 0.8118, 0.1216), srgb(0.4745, 0.8275, 0.298, 0.73))
+        case (.close, true): return ((0.9804, 0.4157, 0.3804, 1), (0.9373, 0.4118, 0.3843, 1))
+        case (.close, false): return ((1.0, 0.4275, 0.3882, 1), (0.9608, 0.4471, 0.4118, 0.8))
+        case (.minimize, true): return ((0.9804, 0.7098, 0.102, 1), (0.9961, 0.8118, 0.2039, 1))
+        case (.minimize, false): return ((0.9843, 0.702, 0.08627, 0.92), (1.0, 0.8196, 0.2039, 0.92))
+        case (.zoom, true): return ((0.3381, 0.7843, 0.2265, 1), (0.3218, 0.7686, 0.2401, 1))
+        case (.zoom, false): return ((0.3529, 0.8118, 0.1216, 1), (0.4745, 0.8275, 0.298, 0.73))
         }
     }
-    var rim: Color.Resolved {   // 0x196144f08: dark rim of highlight A (light appearance)
-        if isDimmed { return white(0) }
-        if isGraphite { return srgb(0.357, 0.361, 0.38) }
+    var gradient: (Color.Resolved, Color.Resolved) { let g = gradientRGBA; return (srgb(g.0), srgb(g.1)) }
+    var rimRGBA: GGColorRGBA {   // 0x196144f08: dark rim of highlight A (light appearance)
+        if isDimmed { return (0, 0, 0, 1) }
+        if isGraphite { return (0.357, 0.361, 0.38, 1) }
         switch variant {
-        case .close: return srgb(0.7961, 0, 0)
-        case .minimize: return srgb(0.7529, 0.3686, 0)
-        case .zoom: return srgb(0.1647, 0.498, 0)
+        case .close: return (0.7961, 0, 0, 1)
+        case .minimize: return (0.7529, 0.3686, 0, 1)
+        case .zoom: return (0.1647, 0.498, 0, 1)
         }
     }
-    var border: Color.Resolved { mixPerceptual50(fillRGB, withWhite: isDark) }   // 0x19614222c (showBorders)
+    var rim: Color.Resolved { srgb(rimRGBA) }
+    var borderRGBA: GGColorRGBA { mixPerceptual50RGBA(fillRGB, withWhite: isDark) }   // 0x19614222c (showBorders)
+    var border: Color.Resolved { srgb(borderRGBA) }
     var shadowOpacity: Float {   // G3 (0x196294568..0x1962949f8)
         if isGraphite { return isDark ? 0.3 : 0.24 }
         if !isDark { return isDimmed ? 0.5 : 0.3 }
         if isDimmed { return 0.1 }
         return variant == .close ? 0.4 : 0.54
     }
+    /// 27.3 glyph RGBA (0x196142c68): white directly when increasedContrast; otherwise dark color (caller applies *0.7 + plusDarker).
+    var glyphRGBA: GGColorRGBA {
+        if increasedContrast { return (1, 1, 1, 1) }
+        if isDimmed { return (0, 0, 0, 0.4) }
+        if isGraphite { return (0.38, 0.42, 0.459, 1) }
+        switch variant {
+        case .close: return (isDark ? 0.55 : 0.639, 0, 0, 1)
+        case .minimize: return isDark ? (0.65, 0.228, 0, 1) : (0.756, 0.27, 0, 1)
+        case .zoom: return isDark ? (0.18, 0.45, 0, 1) : (0.213, 0.533, 0, 1)
+        }
+    }
     /// 27.3 glyph color (0x196142c68): white directly when increasedContrast; otherwise dark color with .opacity(0.7) + plusDarker.
     var glyph: Color {
         if increasedContrast { return .white }
         if isDimmed { return Color.black.opacity(0.4) }
-        if isGraphite { return Color(.sRGB, red: 0.38, green: 0.42, blue: 0.459) }
-        switch variant {
-        case .close: return Color(.sRGB, red: isDark ? 0.55 : 0.639, green: 0, blue: 0)
-        case .minimize: return isDark ? Color(.sRGB, red: 0.65, green: 0.228, blue: 0) : Color(.sRGB, red: 0.756, green: 0.27, blue: 0)
-        case .zoom: return isDark ? Color(.sRGB, red: 0.18, green: 0.45, blue: 0) : Color(.sRGB, red: 0.213, green: 0.533, blue: 0)
-        }
+        let g = glyphRGBA
+        return Color(.sRGB, red: g.0, green: g.1, blue: g.2)
     }
 }
 
@@ -226,15 +243,19 @@ final class GGWCSystemPrefs: ObservableObject {
     static let shared = GGWCSystemPrefs()
     @Published var isGraphite = GGWCSystemPrefs.readGraphite()
     @Published var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    private let listeners = NSHashTable<GGWCCatalystHost>.weakObjects()
+
+    func register(_ view: GGWCCatalystHost) { listeners.add(view) }
+    private func notifyListeners() { for v in listeners.allObjects { v.refreshAppearance() } }
 
     private init() {
         NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             let g = Self.readGraphite()
-            if self?.isGraphite != g { self?.isGraphite = g }
+            if self?.isGraphite != g { self?.isGraphite = g; self?.notifyListeners() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             let ic = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            if self?.increasedContrast != ic { self?.increasedContrast = ic }
+            if self?.increasedContrast != ic { self?.increasedContrast = ic; self?.notifyListeners() }
         }
     }
     private static func readGraphite() -> Bool {
@@ -289,38 +310,423 @@ struct GGWindowControl: View {
     }
 }
 
-final class GGWCHost: NSHostingView<GGWindowControl> {
+protocol GGWCHostView: NSView {
+    func applyUpdate(variant: GGWCVariant, glyph: String, obscured: Bool, state: Int, active: Bool, size: CGFloat)
+    func applyDrag(at p: NSPoint, phase: Int)
+}
+
+final class GGWCHost: NSHostingView<GGWindowControl>, GGWCHostView {
     let model: GGWCModel
     var start: NSPoint?
     init(model: GGWCModel) { self.model = model; super.init(rootView: GGWindowControl(model: model)) }
     required init(rootView: GGWindowControl) { model = rootView.model; super.init(rootView: rootView) }
     @MainActor required dynamic init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ p: NSPoint) -> NSView? { nil }
+
+    func applyUpdate(variant: GGWCVariant, glyph: String, obscured: Bool, state: Int, active: Bool, size: CGFloat) {
+        if model.variant != variant { model.variant = variant }
+        if model.glyph != glyph { model.glyph = glyph }
+        if model.state != state { model.state = state }
+        if model.active != active { model.active = active }
+        if model.obscured != obscured { model.obscured = obscured }
+        if size > 0 && model.size != size { model.size = size }
+    }
+
+    func applyDrag(at p: NSPoint, phase: Int) {
+        if ggTrace { print("TRACE wc drag \(model.variant) phase \(phase) p \(p)") }
+        switch phase {
+        case 0: start = p; model.drag = GGWCDrag()
+        case 1:
+            guard let s = start else { return }
+            let bx = min(max(p.x, 0), bounds.width) - s.x, by = min(max(p.y, 0), bounds.height) - s.y
+            let f: CGFloat = isFlipped ? 1 : -1   // to SwiftUI axes (y down)
+            let d = GGWCDrag(t: CGSize(width: p.x - s.x, height: (p.y - s.y) * f), b: CGSize(width: bx, height: by * f))
+            if model.drag != d { model.drag = d }
+        default: start = nil; if model.drag != nil { model.drag = nil }
+        }
+    }
+}
+
+private func makeCAFilter(_ type: String) -> NSObject? {
+    guard let cls = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
+    return cls.perform(NSSelectorFromString("filterWithType:"), with: type)?.takeUnretainedValue() as? NSObject
+}
+
+private func makeBlurFilter(_ radius: Double) -> NSObject? {
+    guard let f = makeCAFilter("gaussianBlur") else { return nil }
+    f.setValue(radius, forKey: "inputRadius")
+    f.setValue(false, forKey: "inputNormalizeEdges")
+    f.setValue(false, forKey: "inputDither")
+    return f
+}
+
+private func makeVibrantMatrix(_ matrix: [Float]) -> NSObject? {
+    guard let f = makeCAFilter("vibrantColorMatrix") else { return nil }
+    f.setValue(true, forKey: "inputBackdropAware")
+    matrix.withUnsafeBytes {
+        f.setValue(NSValue(bytes: $0.baseAddress!, objCType: "{CAColorMatrix=ffffffffffffffffffff}"), forKey: "inputColorMatrix")
+    }
+    return f
+}
+
+private func makeSDFLayer(offset: Double = 0, compositing: String? = nil) -> (CALayer, CALayer) {
+    let sdf = (NSClassFromString("CASDFLayer") as! CALayer.Type).init()
+    let el = (NSClassFromString("CASDFElementLayer") as! CALayer.Type).init()
+    sdf.setValue(offset, forKey: "effectOffset")
+    if let compositing { sdf.compositingFilter = compositing }
+    el.setValue("bounds", forKey: "mode")
+    el.setValue("union", forKey: "operation")
+    sdf.addSublayer(el)
+    return (sdf, el)
+}
+
+private func makeShadowEffect(color: CGColor, radius: Double, dy: Double) -> NSObject {
+    let e = (NSClassFromString("CASDFShadowEffect") as! NSObject.Type).init()
+    e.setValue(color, forKey: "color")
+    e.setValue(radius, forKey: "radius")
+    e.setValue(NSValue(size: CGSize(width: 0, height: dy)), forKey: "offset")
+    return e
+}
+
+private func makeHighlightEffect(color: CGColor, angle: Double, spread: Double, height: Double, amount: Double) -> NSObject {
+    let e = (NSClassFromString("CASDFGlassHighlightEffect") as! NSObject.Type).init()
+    e.setValue(color, forKey: "color")
+    e.setValue(angle, forKey: "angle")
+    e.setValue(spread, forKey: "spread")
+    e.setValue(height, forKey: "height")
+    e.setValue(0.0, forKey: "curvature")
+    e.setValue(amount, forKey: "amount")
+    e.setValue(false, forKey: "global")
+    return e
+}
+
+private func tintedGlyphImage(_ name: String, rgba: GGColorRGBA, scale: CGFloat) -> CGImage? {
+    guard let img = glyphImage(name), img.size.width > 0, img.size.height > 0 else { return nil }
+    let s = max(scale, 1), w = Int((img.size.width * s).rounded()), h = Int((img.size.height * s).rounded())
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: srgbSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.scaleBy(x: s, y: s)
+    let rect = CGRect(origin: .zero, size: img.size)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    ctx.setBlendMode(.sourceIn)
+    ctx.setFillColor(cgColor(rgba))
+    ctx.fill(rect)
+    return ctx.makeImage()
+}
+
+/// Pure AppKit + QuartzCore 27.3 traffic light renderer for Mac Catalyst processes (which bind SwiftUI to
+/// /System/iOSSupport without NSHostingView). Reproduces GGWindowControlMaterialProvider's exact CASDF layer stack
+/// and FlexInteraction spring without referencing any SwiftUI symbol.
+final class GGWCCatalystHost: NSView, GGWCHostView {
+    private var variant = GGWCVariant.close
+    private var glyph = "WindowControls/Close"
+    private var state = 0
+    private var active = true
+    private var obscured = false
+    private var size: CGFloat = 14
+    private var drag: GGWCDrag?
+    private var start: NSPoint?
+
+    let content = CALayer()
+    private let g1Group = CALayer()
+    private let g1Outer: CALayer, g1Cut: CALayer
+    private let bodyLayer = CALayer()
+    private let bodyMask: CALayer
+    private let gradLayer = CAGradientLayer()
+    private let hlOuter = CALayer()
+    private let hlMat = CALayer()
+    private let hlKey: CALayer, hlFill: CALayer
+    private let g3Group = CALayer()
+    private let g3Outer: CALayer, g3Cut: CALayer
+    let glyphLayer = CALayer()
+    let borderLayer = CAShapeLayer()
+    private let elements: [CALayer]
+
+    private var appliedColors: GGWCColors?
+    private var appliedGlyphKey = ""
+    private var appliedSize: CGFloat = 0
+    private var hasUpdated = false
+
+    private var sx = GGSpring(value: 1, velocity: 0), sy = GGSpring(value: 1, velocity: 0)
+    private var dx = GGSpring(value: 0, velocity: 0), dy = GGSpring(value: 0, velocity: 0)
+    private var glyphOp = GGSpring(value: 0, velocity: 0)
+    private var displayLink: CADisplayLink?
+    private var lastTick: CFTimeInterval = 0
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+
+    var currentColors: GGWCColors {
+        GGWCColors(variant: variant, isDark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
+                   isDimmed: state == 1 || (state == 0 && !active),
+                   isGraphite: GGWCSystemPrefs.shared.isGraphite,
+                   increasedContrast: GGWCSystemPrefs.shared.increasedContrast)
+    }
+    private var revealGlyph: Bool { state == 2 || state == 4 }
+    private var targetFlex: GGWCFlex {
+        let pressed = state != 1 && (state == 2 || drag != nil)
+        return pressed && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && size < 26
+            ? GGWCFlex(size: size, drag: drag ?? GGWCDrag()) : GGWCFlex()
+    }
+
+    override init(frame: NSRect) {
+        let (g1o, g1oe) = makeSDFLayer(offset: 0)
+        // Positive effectOffset shrinks the SDF inward by 1 pt, so destOut carves the 1 pt ring of 27.3 shadow(inset: 1).
+        let (g1c, g1ce) = makeSDFLayer(offset: 1, compositing: "destOut")
+        let (bm, bme) = makeSDFLayer(offset: 0)
+        let (hk, hke) = makeSDFLayer(offset: -1)
+        let (hf, hfe) = makeSDFLayer(offset: -1)
+        let (g3o, g3oe) = makeSDFLayer(offset: 0)
+        let (g3c, g3ce) = makeSDFLayer(offset: 1, compositing: "destOut")
+        (g1Outer, g1Cut, bodyMask, hlKey, hlFill, g3Outer, g3Cut) = (g1o, g1c, bm, hk, hf, g3o, g3c)
+        elements = [g1oe, g1ce, bme, hke, hfe, g3oe, g3ce]
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        let fillWhite = (NSClassFromString("CASDFFillEffect") as! NSObject.Type).init()
+        fillWhite.setValue(cgColor((1, 1, 1, 1)), forKey: "color")
+        bodyMask.setValue(fillWhite, forKey: "effect")
+        g1Group.filters = makeBlurFilter(1).map { [$0] }
+        g1Group.addSublayer(g1Outer); g1Group.addSublayer(g1Cut)
+        gradLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        gradLayer.endPoint = CGPoint(x: 0.5, y: 0.75)
+        hlMat.addSublayer(hlKey); hlMat.addSublayer(hlFill)
+        hlOuter.addSublayer(hlMat)
+        g3Group.compositingFilter = "plusD"
+        g3Group.filters = makeBlurFilter(2).map { [$0] }
+        g3Group.addSublayer(g3Outer); g3Group.addSublayer(g3Cut)
+        bodyLayer.mask = bodyMask
+        bodyLayer.addSublayer(gradLayer); bodyLayer.addSublayer(hlOuter); bodyLayer.addSublayer(g3Group)
+        glyphLayer.opacity = 0
+        borderLayer.fillColor = nil
+        borderLayer.lineWidth = 0.75
+        borderLayer.isHidden = true
+        content.addSublayer(g1Group); content.addSublayer(bodyLayer); content.addSublayer(glyphLayer); content.addSublayer(borderLayer)
+        layer?.addSublayer(content)
+        GGWCSystemPrefs.shared.register(self)
+        layoutLayers()
+        refreshAppearance()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { displayLink?.invalidate() }
+
+    override func layout() {
+        super.layout()
+        let s = min(bounds.width, bounds.height)
+        if s > 0 && s != size { size = s }
+        layoutLayers()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        appliedGlyphKey = ""
+        refreshGlyph()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            displayLink?.invalidate(); displayLink = nil; lastTick = 0
+            drag = nil; start = nil
+            snapSprings()
+        } else {
+            appliedGlyphKey = ""
+            refreshAppearance()
+            syncAnimation(animate: false)
+        }
+    }
+
+    func applyUpdate(variant: GGWCVariant, glyph: String, obscured: Bool, state: Int, active: Bool, size: CGFloat) {
+        let wasFirst = !hasUpdated
+        hasUpdated = true
+        self.variant = variant
+        self.glyph = glyph
+        self.state = state
+        self.active = active
+        self.obscured = obscured
+        if size > 0 && self.size != size { self.size = size; layoutLayers() }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        content.opacity = obscured ? 0 : 1
+        CATransaction.commit()
+        refreshAppearance()
+        syncAnimation(animate: !wasFirst && window != nil)
+    }
+
+    func applyDrag(at p: NSPoint, phase: Int) {
+        if ggTrace { print("TRACE wc drag \(variant) phase \(phase) p \(p)") }
+        switch phase {
+        case 0: start = p; drag = GGWCDrag()
+        case 1:
+            guard let s = start else { return }
+            let bx = min(max(p.x, 0), bounds.width) - s.x, by = min(max(p.y, 0), bounds.height) - s.y
+            let f: CGFloat = isFlipped ? 1 : -1
+            let d = GGWCDrag(t: CGSize(width: p.x - s.x, height: (p.y - s.y) * f), b: CGSize(width: bx, height: by * f))
+            if drag != d { drag = d }
+        default: start = nil; if drag != nil { drag = nil }
+        }
+        syncAnimation(animate: window != nil)
+    }
+
+    private func layoutLayers() {
+        let rect = CGRect(x: 0, y: 0, width: size, height: size)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        content.bounds = rect
+        content.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        if appliedSize != size {
+            appliedSize = size
+            for l in [g1Group, g1Outer, g1Cut, bodyLayer, bodyMask, gradLayer, hlOuter, hlMat, hlKey, hlFill, g3Group, g3Outer, g3Cut, borderLayer] {
+                l.frame = rect
+            }
+            for el in elements { el.frame = rect; el.cornerRadius = size / 2 }
+            let gSize = glyphImage(glyph)?.size ?? CGSize(width: size, height: size)
+            glyphLayer.frame = CGRect(x: (size - gSize.width) / 2, y: (size - gSize.height) / 2, width: gSize.width, height: gSize.height)
+            borderLayer.path = CGPath(ellipseIn: rect, transform: nil)
+        }
+        CATransaction.commit()
+    }
+
+    func refreshAppearance() {
+        let c = currentColors
+        if appliedColors != c {
+            appliedColors = c
+            let fillCG = cgColor(c.fillRGBA)
+            let (gs, ge) = c.gradientRGBA
+            let g3CG = c.isDimmed ? cgColor(c.isDark ? (0, 0, 0, 1) : (0.70196078, 0.70196078, 0.70196078, 1)) : fillCG
+            let g1Op: Float = c.isGraphite ? 0.1 : (c.isDark || c.isDimmed ? 0 : 0.2)
+            let inset: Double, hlColor: CGColor, keyAngle: Double, fillAngle: Double, spread: Double, amount: Double
+            let matrix: [Float], outerBlend: String?
+            if c.isDark {
+                (inset, hlColor, keyAngle, fillAngle, spread, amount) = (-0.5, cgColor((1, 1, 1, 1)), 0, .pi, 1.3962634, 0.15)
+                matrix = [0.947, -0.179, -0.018, 0, 0.5,
+                          -0.053, 0.821, -0.018, 0, 0.5,
+                          -0.053, -0.179, 0.982, 0, 0.5,
+                          0, 0, 0, 1, 0]
+                outerBlend = nil
+            } else {
+                (inset, hlColor, keyAngle, fillAngle, spread, amount) = (-1, cgColor(c.isDimmed ? (0, 0, 0, 0.5) : c.rimRGBA),
+                    .pi / 2, 3 * .pi / 2, 2.0943951, c.isDimmed ? 0.2 : 0.1567)
+                matrix = [0.841, -0.536, -0.054, 0, 0,
+                          -0.159, 0.464, -0.054, 0, 0,
+                          -0.16, -0.536, 0.946, 0, 0,
+                          0, 0, 0, 1, 0]
+                outerBlend = "hardLightBlendMode"
+            }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            g1Group.opacity = g1Op
+            let g1Eff = makeShadowEffect(color: fillCG, radius: 1, dy: 1)
+            g1Outer.setValue(g1Eff, forKey: "effect")
+            g1Cut.setValue(g1Eff, forKey: "effect")
+            gradLayer.colors = [cgColor(gs), cgColor(ge)]
+            hlOuter.compositingFilter = outerBlend
+            hlMat.filters = makeVibrantMatrix(matrix).map { [$0] }
+            hlKey.setValue(inset, forKey: "effectOffset")
+            hlFill.setValue(inset, forKey: "effectOffset")
+            hlKey.setValue(makeHighlightEffect(color: hlColor, angle: keyAngle, spread: spread / 2, height: 0.9 - inset, amount: amount), forKey: "effect")
+            hlFill.setValue(makeHighlightEffect(color: hlColor, angle: fillAngle, spread: spread / 2, height: 0.9 - inset, amount: amount), forKey: "effect")
+            g3Group.opacity = c.shadowOpacity
+            let g3Eff = makeShadowEffect(color: g3CG, radius: 2, dy: 4)
+            g3Outer.setValue(g3Eff, forKey: "effect")
+            g3Cut.setValue(g3Eff, forKey: "effect")
+            borderLayer.strokeColor = cgColor(c.borderRGBA)
+            borderLayer.isHidden = !c.increasedContrast
+            CATransaction.commit()
+        }
+        refreshGlyph()
+    }
+
+    private func refreshGlyph() {
+        let c = currentColors
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let raw = c.glyphRGBA
+        let rgba: GGColorRGBA = c.increasedContrast ? raw : (raw.0, raw.1, raw.2, raw.3 * 0.7)
+        let key = "\(glyph)|\(c.increasedContrast)|\(rgba.0)|\(rgba.1)|\(rgba.2)|\(rgba.3)|\(scale)"
+        guard appliedGlyphKey != key else { return }
+        appliedGlyphKey = key
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        glyphLayer.contents = tintedGlyphImage(glyph, rgba: rgba, scale: scale)
+        glyphLayer.contentsScale = scale
+        glyphLayer.compositingFilter = c.increasedContrast ? nil : "plusD"
+        CATransaction.commit()
+    }
+
+    private func syncAnimation(animate: Bool) {
+        if !animate { snapSprings(); return }
+        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
+        let settled = sx.settled(target: Double(f.sx)) && sy.settled(target: Double(f.sy))
+            && dx.settled(target: Double(f.dx)) && dy.settled(target: Double(f.dy)) && glyphOp.settled(target: gTarget)
+        if settled { snapSprings(); return }
+        if displayLink == nil, window != nil {
+            lastTick = CACurrentMediaTime()
+            let dl = displayLink(target: self, selector: #selector(tick(_:)))
+            dl.add(to: .main, forMode: .common)
+            displayLink = dl
+        }
+    }
+
+    private func snapSprings() {
+        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
+        sx = GGSpring(value: Double(f.sx), velocity: 0)
+        sy = GGSpring(value: Double(f.sy), velocity: 0)
+        dx = GGSpring(value: Double(f.dx), velocity: 0)
+        dy = GGSpring(value: Double(f.dy), velocity: 0)
+        glyphOp = GGSpring(value: gTarget, velocity: 0)
+        applySpringsToLayers()
+    }
+
+    @objc private func tick(_ dl: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastTick, 1.0 / 240.0), 0.05)
+        lastTick = now
+        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
+        sx.step(to: Double(f.sx), response: 0.355, damping: 0.4, dt: dt)
+        sy.step(to: Double(f.sy), response: 0.355, damping: 0.4, dt: dt)
+        dx.step(to: Double(f.dx), response: 0.355, damping: 0.4, dt: dt)
+        dy.step(to: Double(f.dy), response: 0.355, damping: 0.4, dt: dt)
+        glyphOp.step(to: gTarget, response: 0.1, damping: 1.0, dt: dt)
+        let settled = sx.settled(target: Double(f.sx)) && sy.settled(target: Double(f.sy))
+            && dx.settled(target: Double(f.dx)) && dy.settled(target: Double(f.dy)) && glyphOp.settled(target: gTarget)
+        if settled {
+            snapSprings()
+            dl.invalidate(); displayLink = nil; lastTick = 0
+        } else {
+            applySpringsToLayers()
+        }
+    }
+
+    private func applySpringsToLayers() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let identity = abs(sx.value - 1) < 1e-4 && abs(sy.value - 1) < 1e-4 && abs(dx.value) < 1e-4 && abs(dy.value) < 1e-4
+        content.transform = identity ? CATransform3DIdentity
+            : CATransform3DScale(CATransform3DMakeTranslation(dx.value, dy.value, 0), sx.value, sy.value, 1)
+        glyphLayer.opacity = Float(min(max(glyphOp.value, 0), 1))
+        CATransaction.commit()
+    }
 }
 
 /// FlexInteraction gesture, taken from the _NSThemeWidgetCell tracking loop (WindowControlHook.m): phase 0 begin,
 /// 1 drag, 2 end; p in host coordinates. The button tracking loop runs until mouse up, even when dragged outside.
 @_cdecl("gg_wc_drag") public func ggWCDrag(_ v: NSView, _ p: NSPoint, _ phase: Int) {
-    guard let h = v as? GGWCHost else { return }
-    if ggTrace { print("TRACE wc drag \(h.model.variant) phase \(phase) p \(p)") }
-    switch phase {
-    case 0: h.start = p; h.model.drag = GGWCDrag()
-    case 1:
-        guard let s = h.start else { return }
-        let bx = min(max(p.x, 0), h.bounds.width) - s.x, by = min(max(p.y, 0), h.bounds.height) - s.y
-        let f: CGFloat = h.isFlipped ? 1 : -1   // to SwiftUI axes (y down)
-        let d = GGWCDrag(t: CGSize(width: p.x - s.x, height: (p.y - s.y) * f), b: CGSize(width: bx, height: by * f))
-        if h.model.drag != d { h.model.drag = d }
-    default: h.start = nil; if h.model.drag != nil { h.model.drag = nil }
-    }
+    (v as? GGWCHostView)?.applyDrag(at: p, phase: phase)
 }
 
-@_cdecl("gg_wc_make") public func ggWCMake() -> NSView { GGWCHost(model: GGWCModel()) }
+@_silgen_name("gg_wc_use_catalyst") func ggWCUseCatalyst() -> Bool
+@inline(never) private func makeSwiftUIWCHost() -> NSView { GGWCHost(model: GGWCModel()) }
+@_cdecl("gg_wc_make") public func ggWCMake() -> NSView {
+    ggWCUseCatalyst() ? GGWCCatalystHost() : makeSwiftUIWCHost()
+}
 
 /// zoomKind: 0 zoom, 1 enter full screen, 2 exit full screen.
 @_cdecl("gg_wc_update") public func ggWCUpdate(_ v: NSView, _ buttonID: Int, _ edited: Bool, _ obscured: Bool,
                                                _ state: Int, _ active: Bool, _ zoomKind: Int) {
-    guard let m = (v as? GGWCHost)?.model else { return }
+    guard let host = v as? GGWCHostView else { return }
     let variant: GGWCVariant = buttonID == 25 ? .close : buttonID == 26 ? .minimize : .zoom
     let glyph: String
     switch variant {
@@ -328,13 +734,9 @@ final class GGWCHost: NSHostingView<GGWindowControl> {
     case .minimize: glyph = "WindowControls/Minimize"
     case .zoom: glyph = ["WindowControls/Zoom", "WindowControls/FullScreenEnter", "WindowControls/FullScreenExit"][max(0, min(2, zoomKind))]
     }
-    let size = min(v.bounds.width, v.bounds.height)
-    if m.variant != variant { m.variant = variant }
-    if m.glyph != glyph { m.glyph = glyph }
-    if m.state != state { m.state = state; if ggTrace { print("TRACE wc id \(buttonID) state \(state) t=\(ProcessInfo.processInfo.systemUptime)") } }
-    if m.active != active { m.active = active }
-    if m.obscured != obscured { m.obscured = obscured }
-    if size > 0 && m.size != size { m.size = size }
+    if ggTrace { print("TRACE wc id \(buttonID) state \(state) t=\(ProcessInfo.processInfo.systemUptime)") }
+    host.applyUpdate(variant: variant, glyph: glyph, obscured: obscured, state: state, active: active,
+                     size: min(v.bounds.width, v.bounds.height))
 }
 
 @_silgen_name("gg_wc_hook") func ggWCHook() -> Bool

@@ -17,20 +17,44 @@ struct FaceTimeCapabilities: Equatable {
     var canToggleVideo: Bool
     var canReadSharingScreen: Bool
     var canReadCallerNameFromNetwork: Bool
+    var canReadAudioAndVideoCalls: Bool
+    var canObserveConversations: Bool
+    var canLeaveConversation: Bool
 
     static let all = FaceTimeCapabilities(
         canAnswer: true, canHoldAndAnswer: true, canHold: true, canUnhold: true, canSwap: true,
-        canReadSendingVideo: true, canToggleVideo: true, canReadSharingScreen: true, canReadCallerNameFromNetwork: true
+        canReadSendingVideo: true, canToggleVideo: true, canReadSharingScreen: true, canReadCallerNameFromNetwork: true,
+        canReadAudioAndVideoCalls: true, canObserveConversations: true, canLeaveConversation: true
     )
 
     static let minimal = FaceTimeCapabilities(
         canAnswer: false, canHoldAndAnswer: false, canHold: false, canUnhold: false, canSwap: false,
-        canReadSendingVideo: false, canToggleVideo: false, canReadSharingScreen: false, canReadCallerNameFromNetwork: false
+        canReadSendingVideo: false, canToggleVideo: false, canReadSharingScreen: false, canReadCallerNameFromNetwork: false,
+        canReadAudioAndVideoCalls: false, canObserveConversations: false, canLeaveConversation: false
     )
+
+    static let conversationMethods = [
+        ("UUID", "@16@0:8"), ("groupUUID", "@16@0:8"), ("hasJoined", "c16@0:8"),
+        ("hostedOnCurrentDevice", "c16@0:8"), ("endpointOnCurrentDevice", "c16@0:8"),
+        ("isVideo", "c16@0:8"), ("isVideoEnabled", "c16@0:8"), ("isVideoPaused", "c16@0:8"),
+        ("isAudioEnabled", "c16@0:8"), ("isScreenEnabled", "c16@0:8"),
+        ("avMode", "Q16@0:8"), ("provider", "@16@0:8"),
+        ("displayName", "@16@0:8"), ("inCallDisplayName", "@16@0:8"),
+        ("activeRemoteParticipants", "@16@0:8")
+    ]
 
     static func probe(classes: GGClassLookup = NSClassFromString) -> FaceTimeCapabilities {
         let center: AnyClass? = classes("TUCallCenter")
         let call: AnyClass? = classes("TUCall")
+        let cm: AnyClass? = classes("TUConversationManager")
+        let conv: AnyClass? = classes("TUConversation")
+        let canObserveConv = ggMethodFailure(center, "conversationManager", "@16@0:8") == nil
+            && ggMethodsFailure(cm, [
+                ("activeConversations", "@16@0:8"),
+                ("addDelegate:queue:", "v32@0:8@16@24"),
+                ("removeDelegate:", "v24@0:8@16")
+            ]) == nil
+            && ggMethodsFailure(conv, conversationMethods) == nil
         return FaceTimeCapabilities(
             canAnswer: ggMethodFailure(center, "answerCall:", "v24@0:8@16") == nil,
             canHoldAndAnswer: ggMethodFailure(center, "holdActiveAndAnswerCall:", "v24@0:8@16") == nil,
@@ -41,7 +65,10 @@ struct FaceTimeCapabilities: Equatable {
             canToggleVideo: ggMethodFailure(call, "setIsSendingVideo:", "v20@0:8c16") == nil
                 || ggMethodFailure(call, "setIsSendingVideo:", "c20@0:8c16") == nil,
             canReadSharingScreen: ggMethodFailure(call, "isSharingScreen", "c16@0:8") == nil,
-            canReadCallerNameFromNetwork: ggMethodFailure(call, "callerNameFromNetwork", "@16@0:8") == nil
+            canReadCallerNameFromNetwork: ggMethodFailure(call, "callerNameFromNetwork", "@16@0:8") == nil,
+            canReadAudioAndVideoCalls: ggMethodFailure(center, "currentAudioAndVideoCalls", "@16@0:8") == nil,
+            canObserveConversations: canObserveConv,
+            canLeaveConversation: ggMethodFailure(cm, "leaveConversationWithUUID:", "v24@0:8@16") == nil
         )
     }
 }
@@ -57,7 +84,36 @@ struct FaceTimeSnapshot: Equatable {
     var canAnswer: Bool = false
     var hasOtherCalls: Bool = false
     var connectedAt: Date?
+    var waitingForOthers: Bool = false
+    var isConversationOnly: Bool = false
     func elapsed(at now: Date) -> TimeInterval { max(0, connectedAt.map { now.timeIntervalSince($0) } ?? 0) }
+}
+
+enum FaceTimeConversationMapper {
+    static func map(uuid: UUID, isFaceTimeProvider: Bool, hasJoined: Bool,
+                    onCurrentDevice: Bool, video: Bool, videoEnabled: Bool,
+                    videoPaused: Bool, audioEnabled: Bool, screenEnabled: Bool,
+                    remoteParticipantCount: Int, timebase: Date?,
+                    name: String?) -> FaceTimeSnapshot? {
+        guard isFaceTimeProvider, hasJoined, onCurrentDevice else { return nil }
+        let waiting = remoteParticipantCount == 0
+        let cleaned = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let validTimebase = (!waiting && timebase?.timeIntervalSinceReferenceDate.isFinite == true) ? timebase : nil
+        return FaceTimeSnapshot(
+            id: "conv:\(uuid.uuidString)",
+            name: cleaned.isEmpty ? "FaceTime" : cleaned,
+            phase: .connected,
+            video: video,
+            sendingVideo: video && videoEnabled && !videoPaused,
+            muted: !audioEnabled,
+            sharingScreen: screenEnabled,
+            canAnswer: false,
+            hasOtherCalls: false,
+            connectedAt: validTimebase,
+            waitingForOthers: waiting,
+            isConversationOnly: true
+        )
+    }
 }
 
 enum FaceTimeStateMapper {
@@ -91,7 +147,7 @@ enum FaceTimeSelection {
             let a = rank($0.phase), b = rank($1.phase)
             return a == b ? $0.id < $1.id : a > b
         }).first else { return nil }
-        if calls.count > 1 { selected.hasOtherCalls = true }
+        if calls.count > 1 && !selected.isConversationOnly { selected.hasOtherCalls = true }
         return selected
     }
     private static func rank(_ phase: FaceTimePhase) -> Int {
@@ -106,7 +162,15 @@ enum FaceTimeActionPolicy {
               expected.id == current.id,
               expected.connectedAt == current.connectedAt,
               expected.phase == current.phase,
-              expected.hasOtherCalls == current.hasOtherCalls else { return false }
+              expected.hasOtherCalls == current.hasOtherCalls,
+              expected.isConversationOnly == current.isConversationOnly else { return false }
+        if current.isConversationOnly {
+            switch action {
+            case .openFaceTime: return true
+            case .end: return capabilities.canLeaveConversation
+            case .answer, .decline, .toggleVideo, .mute, .holdOrSwap: return false
+            }
+        }
         switch action {
         case .answer:
             guard current.phase == .ringing,
@@ -138,8 +202,52 @@ enum FaceTimeActionPolicy {
     }
 }
 
+private final class FaceTimeConversationDelegate: NSObject {
+    weak var bridge: FaceTimeBridge?
+
+    private func notifyRefresh() {
+        if Thread.isMainThread {
+            bridge?.refresh()
+        } else {
+            DispatchQueue.main.async { [weak bridge] in bridge?.refresh() }
+        }
+    }
+
+    @objc(conversationsChangedForConversationManager:)
+    func conversationsChanged(_ manager: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:addedActiveConversation:)
+    func addedActiveConversation(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:removedActiveConversation:)
+    func removedActiveConversation(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:stateChangedForConversation:)
+    func stateChanged(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:avModeChangedForConversation:)
+    func avModeChanged(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:localVideoToggledForConversation:)
+    func localVideoToggled(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:activeRemoteParticipantsChangedForConversation:)
+    func activeRemoteParticipantsChanged(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(conversationManager:linkChangedForConversation:)
+    func linkChanged(_ manager: AnyObject, conversation: AnyObject) { notifyRefresh() }
+
+    @objc(serverDisconnectedForConversationManager:)
+    func serverDisconnected(_ manager: AnyObject) { notifyRefresh() }
+}
+
 /// Native call metadata and actions only. No dial/capture session or contact-store request.
 final class FaceTimeBridge {
+    private enum Target {
+        case call(NSObject)
+        case conversation(UUID)
+    }
+
     private static let handle = dlopen("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities", RTLD_LAZY)
     static func compatibilityFailure(classes: GGClassLookup = NSClassFromString, symbols: GGSymbolLookup = ggLookupSymbol) -> String? {
         guard handle != nil else { return "TelephonyUtilities unavailable" }
@@ -159,6 +267,8 @@ final class FaceTimeBridge {
     ]
     let capabilities: FaceTimeCapabilities
     private let center: NSObject
+    private var conversationManager: NSObject?
+    private var conversationDelegate: FaceTimeConversationDelegate?
     private var observers: [NSObjectProtocol] = []
     var onChange: (([FaceTimeSnapshot]) -> Void)?
     var isLocked: () -> Bool = { true }
@@ -172,8 +282,11 @@ final class FaceTimeBridge {
         for name in [
             "TUCallCenterCallStatusChangedNotification",
             "TUCallCenterVideoCallStatusChangedNotification",
-            "TUCallMutedChangedNotification",
+            "TUCallCenterCallConnectedNotification",
+            "TUCallIsUplinkMutedChangedNotification",
             "TUCallIsSendingVideoChangedNotification",
+            "TUCallIsSharingScreenChangedNotification",
+            "TUCallDisplayContextChangedNotification",
         ] {
             // Only use actual exported CFString notification constants, never guessed spellings.
             guard let symbol = dlsym(Self.handle, name) else { continue }
@@ -184,68 +297,232 @@ final class FaceTimeBridge {
                 self?.refresh()
             })
         }
-    }
-    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
-
-    private func current() -> [(NSObject, FaceTimeSnapshot)] {
-        let calls = center.value(forKey: "currentCalls") as? [NSObject] ?? []
-        return calls.compactMap { call in
-            let callCls: AnyClass = type(of: call)
-            guard ggMethodsFailure(callCls, Self.callMethods) == nil,
-                  let provider = call.value(forKey: "provider") as? NSObject,
-                  ggMethodFailure(type(of: provider), "isFaceTimeProvider", "c16@0:8") == nil,
-                  let id = call.value(forKey: "uniqueProxyIdentifier") as? String else { return nil }
-            func flag(_ name: String) -> Bool { (call.value(forKey: name) as? NSNumber)?.boolValue ?? false }
-            let video = flag("isVideo")
-            let sendingVideo = capabilities.canReadSendingVideo && ggMethodFailure(callCls, "isSendingVideo", "c16@0:8") == nil
-                ? flag("isSendingVideo") : video
-            let sharingScreen = capabilities.canReadSharingScreen && ggMethodFailure(callCls, "isSharingScreen", "c16@0:8") == nil
-                ? flag("isSharingScreen") : false
-            let displayName = call.value(forKey: "displayName") as? String
-            let cleanedDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let resolvedName: String?
-            if !cleanedDisplay.isEmpty {
-                resolvedName = cleanedDisplay
-            } else if capabilities.canReadCallerNameFromNetwork,
-                      ggMethodFailure(callCls, "callerNameFromNetwork", "@16@0:8") == nil {
-                resolvedName = call.value(forKey: "callerNameFromNetwork") as? String
-            } else {
-                resolvedName = nil
-            }
-            let snapshot = FaceTimeStateMapper.map(
-                id: id,
-                isFaceTime: (provider.value(forKey: "isFaceTimeProvider") as? NSNumber)?.boolValue == true,
-                active: flag("isActive") || flag("isConnecting") || flag("canAnswerCall") || flag("isOnHold"),
-                connected: flag("isConnected"),
-                onHold: flag("isOnHold"),
-                outgoing: flag("isOutgoing"),
-                ended: call.value(forKey: "dateEnded") is Date,
-                video: video,
-                muted: flag("isMuted"),
-                connectedAt: call.value(forKey: "dateConnected") as? Date,
-                name: resolvedName,
-                sendingVideo: sendingVideo,
-                sharingScreen: sharingScreen,
-                canAnswer: flag("canAnswerCall")
+        if capabilities.canObserveConversations,
+           ggMethodFailure(type(of: center), "conversationManager", "@16@0:8") == nil,
+           let cm = center.value(forKey: "conversationManager") as? NSObject,
+           ggMethodsFailure(type(of: cm), [("addDelegate:queue:", "v32@0:8@16@24"), ("removeDelegate:", "v24@0:8@16")]) == nil,
+           let addMethod = class_getInstanceMethod(type(of: cm), NSSelectorFromString("addDelegate:queue:")) {
+            let delegate = FaceTimeConversationDelegate()
+            delegate.bridge = self
+            typealias AddDelegate = @convention(c) (AnyObject, Selector, AnyObject, AnyObject) -> Void
+            unsafeBitCast(method_getImplementation(addMethod), to: AddDelegate.self)(
+                cm, NSSelectorFromString("addDelegate:queue:"), delegate, DispatchQueue.main
             )
-            return snapshot.map { (call, $0) }
+            self.conversationManager = cm
+            self.conversationDelegate = delegate
+        }
+    }
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        if let cm = conversationManager, let delegate = conversationDelegate,
+           ggMethodFailure(type(of: cm), "removeDelegate:", "v24@0:8@16") == nil,
+           let removeMethod = class_getInstanceMethod(type(of: cm), NSSelectorFromString("removeDelegate:")) {
+            typealias RemoveDelegate = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+            unsafeBitCast(method_getImplementation(removeMethod), to: RemoveDelegate.self)(
+                cm, NSSelectorFromString("removeDelegate:"), delegate
+            )
         }
     }
 
-    func refresh() { onChange?(current().map(\.1)) }
+    private func boolFlag(_ obj: NSObject, _ selector: String) -> Bool {
+        (obj.value(forKey: selector) as? NSNumber)?.boolValue ?? false
+    }
+
+    private func mapCall(_ call: NSObject) -> (Target, FaceTimeSnapshot)? {
+        let callCls: AnyClass = type(of: call)
+        guard ggMethodsFailure(callCls, Self.callMethods) == nil,
+              let provider = call.value(forKey: "provider") as? NSObject,
+              ggMethodFailure(type(of: provider), "isFaceTimeProvider", "c16@0:8") == nil,
+              let id = call.value(forKey: "uniqueProxyIdentifier") as? String else { return nil }
+        let video = boolFlag(call, "isVideo")
+        let sendingVideo = capabilities.canReadSendingVideo && ggMethodFailure(callCls, "isSendingVideo", "c16@0:8") == nil
+            ? boolFlag(call, "isSendingVideo") : video
+        let sharingScreen = capabilities.canReadSharingScreen && ggMethodFailure(callCls, "isSharingScreen", "c16@0:8") == nil
+            ? boolFlag(call, "isSharingScreen") : false
+        let displayName = call.value(forKey: "displayName") as? String
+        let cleanedDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName: String?
+        if !cleanedDisplay.isEmpty {
+            resolvedName = cleanedDisplay
+        } else if capabilities.canReadCallerNameFromNetwork,
+                  ggMethodFailure(callCls, "callerNameFromNetwork", "@16@0:8") == nil {
+            resolvedName = call.value(forKey: "callerNameFromNetwork") as? String
+        } else {
+            resolvedName = nil
+        }
+        let snapshot = FaceTimeStateMapper.map(
+            id: id,
+            isFaceTime: (provider.value(forKey: "isFaceTimeProvider") as? NSNumber)?.boolValue == true,
+            active: boolFlag(call, "isActive") || boolFlag(call, "isConnecting") || boolFlag(call, "canAnswerCall") || boolFlag(call, "isOnHold"),
+            connected: boolFlag(call, "isConnected"),
+            onHold: boolFlag(call, "isOnHold"),
+            outgoing: boolFlag(call, "isOutgoing"),
+            ended: call.value(forKey: "dateEnded") is Date,
+            video: video,
+            muted: boolFlag(call, "isMuted"),
+            connectedAt: call.value(forKey: "dateConnected") as? Date,
+            name: resolvedName,
+            sendingVideo: sendingVideo,
+            sharingScreen: sharingScreen,
+            canAnswer: boolFlag(call, "canAnswerCall")
+        )
+        return snapshot.map { (.call(call), $0) }
+    }
+
+    private func currentEntries() -> [(Target, FaceTimeSnapshot)] {
+        var rawCalls: [NSObject] = []
+        var seenCallIDs: Set<String> = []
+        func appendRawCall(_ call: NSObject) {
+            guard ggMethodFailure(type(of: call), "uniqueProxyIdentifier", "@16@0:8") == nil,
+                  let id = call.value(forKey: "uniqueProxyIdentifier") as? String,
+                  seenCallIDs.insert(id).inserted else { return }
+            rawCalls.append(call)
+        }
+        if capabilities.canReadAudioAndVideoCalls,
+           ggMethodFailure(type(of: center), "currentAudioAndVideoCalls", "@16@0:8") == nil,
+           let avCalls = center.value(forKey: "currentAudioAndVideoCalls") as? [NSObject] {
+            avCalls.forEach(appendRawCall)
+        }
+        if let calls = center.value(forKey: "currentCalls") as? [NSObject] {
+            calls.forEach(appendRawCall)
+        }
+
+        var rawConversations: [NSObject] = []
+        if let cm = conversationManager,
+           ggMethodFailure(type(of: cm), "activeConversations", "@16@0:8") == nil {
+            let obj = cm.value(forKey: "activeConversations")
+            rawConversations = (obj as? NSSet)?.allObjects as? [NSObject] ?? (obj as? [NSObject]) ?? []
+        }
+
+        if ggMethodFailure(type(of: center), "callForConversationWithGroupUUID:", "@24@0:8@16") == nil {
+            let convCallLookupSel = NSSelectorFromString("callForConversationWithGroupUUID:")
+            for conv in rawConversations {
+                let convCls: AnyClass = type(of: conv)
+                guard ggMethodsFailure(convCls, [
+                    ("groupUUID", "@16@0:8"), ("hasJoined", "c16@0:8"),
+                    ("hostedOnCurrentDevice", "c16@0:8"), ("endpointOnCurrentDevice", "c16@0:8")
+                ]) == nil else { continue }
+                let hasJoined = boolFlag(conv, "hasJoined")
+                let onCurrentDevice = boolFlag(conv, "hostedOnCurrentDevice") || boolFlag(conv, "endpointOnCurrentDevice")
+                guard hasJoined, onCurrentDevice,
+                      let groupUUID = conv.value(forKey: "groupUUID") as? UUID,
+                      let convCall = center.perform(convCallLookupSel, with: groupUUID as NSUUID)?.takeUnretainedValue() as? NSObject else { continue }
+                appendRawCall(convCall)
+            }
+        }
+
+        var entries: [(Target, FaceTimeSnapshot)] = []
+        var coveredGroupUUIDs: Set<UUID> = []
+        for call in rawCalls {
+            guard let entry = mapCall(call) else { continue }
+            entries.append(entry)
+            let callCls: AnyClass = type(of: call)
+            if ggMethodFailure(callCls, "conversationGroupUUID", "@16@0:8") == nil,
+               let groupUUID = call.value(forKey: "conversationGroupUUID") as? UUID {
+                coveredGroupUUIDs.insert(groupUUID)
+            }
+            if ggMethodFailure(callCls, "callGroupUUID", "@16@0:8") == nil,
+               let groupUUID = call.value(forKey: "callGroupUUID") as? UUID {
+                coveredGroupUUIDs.insert(groupUUID)
+            }
+        }
+
+        var seenConversationIDs: Set<UUID> = []
+        for conv in rawConversations {
+            let convCls: AnyClass = type(of: conv)
+            guard ggMethodsFailure(convCls, FaceTimeCapabilities.conversationMethods) == nil,
+                  let uuid = conv.value(forKey: "UUID") as? UUID,
+                  let groupUUID = conv.value(forKey: "groupUUID") as? UUID,
+                  !coveredGroupUUIDs.contains(groupUUID),
+                  seenConversationIDs.insert(uuid).inserted,
+                  let provider = conv.value(forKey: "provider") as? NSObject else { continue }
+
+            let provCls: AnyClass = type(of: provider)
+            let isDefault = ggMethodFailure(provCls, "isDefaultProvider", "c16@0:8") == nil
+                && boolFlag(provider, "isDefaultProvider")
+            let isFTBundle = ggMethodFailure(provCls, "bundleIdentifier", "@16@0:8") == nil
+                && (provider.value(forKey: "bundleIdentifier") as? String) == "com.apple.FaceTime"
+            let avMode = (conv.value(forKey: "avMode") as? NSNumber)?.uintValue ?? 0
+            let video = boolFlag(conv, "isVideo") || avMode == 2
+            let remoteRaw = conv.value(forKey: "activeRemoteParticipants")
+            let remoteCount = (remoteRaw as? NSSet)?.count ?? (remoteRaw as? NSArray)?.count ?? 0
+
+            var timebase: Date?
+            if ggMethodFailure(convCls, "report", "@16@0:8") == nil,
+               let report = conv.value(forKey: "report") as? NSObject,
+               ggMethodFailure(type(of: report), "timebase", "@16@0:8") == nil {
+                timebase = report.value(forKey: "timebase") as? Date
+            }
+
+            func trimmed(_ text: Any?) -> String? {
+                guard let s = (text as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+                return s
+            }
+            var resolvedName = trimmed(conv.value(forKey: "inCallDisplayName")) ?? trimmed(conv.value(forKey: "displayName"))
+            if resolvedName == nil,
+               ggMethodFailure(convCls, "link", "@16@0:8") == nil,
+               let link = conv.value(forKey: "link") as? NSObject {
+                let linkCls: AnyClass = type(of: link)
+                if ggMethodFailure(linkCls, "linkName", "@16@0:8") == nil {
+                    resolvedName = trimmed(link.value(forKey: "linkName"))
+                }
+                if resolvedName == nil, ggMethodFailure(linkCls, "displayName", "@16@0:8") == nil {
+                    resolvedName = trimmed(link.value(forKey: "displayName"))
+                }
+            }
+
+            if let snapshot = FaceTimeConversationMapper.map(
+                uuid: uuid,
+                isFaceTimeProvider: isDefault || isFTBundle,
+                hasJoined: boolFlag(conv, "hasJoined"),
+                onCurrentDevice: boolFlag(conv, "hostedOnCurrentDevice") || boolFlag(conv, "endpointOnCurrentDevice"),
+                video: video,
+                videoEnabled: boolFlag(conv, "isVideoEnabled"),
+                videoPaused: boolFlag(conv, "isVideoPaused"),
+                audioEnabled: boolFlag(conv, "isAudioEnabled"),
+                screenEnabled: boolFlag(conv, "isScreenEnabled"),
+                remoteParticipantCount: remoteCount,
+                timebase: timebase,
+                name: resolvedName
+            ) {
+                entries.append((.conversation(uuid), snapshot))
+            }
+        }
+        return entries
+    }
+
+    func refresh() { onChange?(currentEntries().map(\.1)) }
 
     func perform(_ action: FaceTimeAction, expected: FaceTimeSnapshot) -> Bool {
-        // Re-resolve identity and occurrence at click time; never retain a stale TUCall across notifications.
-        let all = current()
+        // Re-resolve identity and occurrence at click time; never retain a stale TUCall/TUConversation across notifications.
+        let all = currentEntries()
         let matches = all.filter { $0.1.id == expected.id }
-        guard matches.count == 1, let (call, initialSnapshot) = matches.first else { return false }
+        guard matches.count == 1, let (target, initialSnapshot) = matches.first else { return false }
         var snapshot = initialSnapshot
-        if all.count > 1 { snapshot.hasOtherCalls = true }
+        if all.count > 1 && !snapshot.isConversationOnly { snapshot.hasOtherCalls = true }
         guard FaceTimeActionPolicy.allows(action, expected: expected, current: snapshot,
                                           locked: isLocked(), capabilities: capabilities) else { return false }
-        let ok = Self.execute(action, snapshot: snapshot, call: call, center: center, capabilities: capabilities)
+        let ok: Bool
+        switch target {
+        case .call(let call):
+            ok = Self.execute(action, snapshot: snapshot, call: call, center: center, capabilities: capabilities)
+        case .conversation(let uuid):
+            guard let cm = conversationManager else { return false }
+            ok = Self.executeConversation(action, uuid: uuid, conversationManager: cm)
+        }
         if ok { refresh() }
         return ok
+    }
+
+    static func executeConversation(_ action: FaceTimeAction, uuid: UUID, conversationManager: NSObject) -> Bool {
+        guard action == .end else { return false }
+        let selName = "leaveConversationWithUUID:"
+        guard ggMethodFailure(type(of: conversationManager), selName, "v24@0:8@16") == nil else { return false }
+        let sel = NSSelectorFromString(selName)
+        guard let method = class_getInstanceMethod(type(of: conversationManager), sel) else { return false }
+        typealias LeaveConversation = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        unsafeBitCast(method_getImplementation(method), to: LeaveConversation.self)(conversationManager, sel, uuid as NSUUID)
+        return true
     }
 
     static func execute(_ action: FaceTimeAction, snapshot: FaceTimeSnapshot, call: NSObject,
@@ -443,6 +720,7 @@ enum FaceTimeMetrics {
         case .connecting: return "Connecting…"
         case .held: return "On Hold"
         case .connected:
+            if snapshot.waitingForOthers { return "Waiting for Others" }
             let service = snapshot.video ? "FaceTime Video" : "FaceTime Audio"
             guard snapshot.connectedAt != nil else { return service }
             let elapsed = snapshot.elapsed(at: now)
@@ -553,7 +831,7 @@ struct FaceTimeExpanded: View {
                 Text(model.snapshot.name)
                     .font(.system(size: FaceTimeMetrics.titleFont, weight: .medium))
                     .lineLimit(1)
-                if model.isExpanded, model.snapshot.phase == .connected, model.snapshot.connectedAt != nil {
+                if model.isExpanded, model.snapshot.phase == .connected, !model.snapshot.waitingForOthers, model.snapshot.connectedAt != nil {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         subtitleText(FaceTimeMetrics.subtitle(model.snapshot, now: max(context.date, model.now)))
                     }
@@ -851,7 +1129,7 @@ final class FaceTimeActivityClient {
             showsOnLockScreen: false,
             allowsLockScreenExpansion: false,
             preferredMode: (becameRinging && !isLocked()) ? .expanded : nil,
-            hidesAttachedAVModule: false,
+            hidesAttachedAVModule: snapshot.phase != .ringing,
             interactiveRects: [ActivityVariant.expanded.rawValue: rects]
         )))
     }

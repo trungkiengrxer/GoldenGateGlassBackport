@@ -139,6 +139,16 @@ private final class AttributionSnapshot: NSObject {
            "av.preservesAttachedModuleWhenClientSwipeHidden")
         ok(!shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [], activeAVBundles: []),
            "av.doesNotHideWhenNoActiveAVBundles")
+        let inCallActivity = ClientActivity(token: 3, pid: 12, bundleID: "com.apple.InCallService", activityID: "facetime-call",
+                                            kind: "facetime-call", priority: .high, surfaces: [:], order: 0, hidesAttachedAVModule: true)
+        ok(shouldHideAttachedAVModule(activities: [inCallActivity], hiddenClientIDs: [], activeAVBundles: ["com.apple.FaceTime"]),
+           "av.inCallServiceHidesAttachedFaceTimeAVModule")
+        ok(!shouldHideAttachedAVModule(activities: [inCallActivity], hiddenClientIDs: [],
+                                        activeAVBundles: ["com.apple.FaceTime", "com.apple.PhotoBooth"]),
+           "av.inCallServicePreservesMixedAVBundles")
+        ok(!shouldHideAttachedAVModule(activities: [inCallActivity], hiddenClientIDs: [inCallActivity.id],
+                                        activeAVBundles: ["com.apple.FaceTime"]),
+           "av.inCallServicePreservesAVWhenSwipeHidden")
 
         let countdownRec = ClientActivity(token: 2, pid: 11, bundleID: "com.apple.screencaptureui", activityID: "sr",
                                           kind: "screenRecording", priority: .high,

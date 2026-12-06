@@ -44,27 +44,48 @@ private func check(_ value: Bool, _ name: String) {
     }
 }
 
+@objc final class StopwatchProxySpy: NSObject {
+    var calls: [String] = []
+    @objc func didPauseLapTimerForStopwatch(_ s: AnyObject, withCompletion c: @escaping (AnyObject?) -> Void) { calls.append("pause"); c(nil) }
+    @objc func didResumeLapTimerForStopwatch(_ s: AnyObject, withCompletion c: @escaping (AnyObject?) -> Void) { calls.append("resume"); c(nil) }
+    @objc func didLapLapTimerForStopwatch(_ s: AnyObject, withCompletion c: @escaping (AnyObject?) -> Void) { calls.append("lap"); c(nil) }
+    @objc func didResetLapTimerForStopwatch(_ s: AnyObject, withCompletion c: @escaping (AnyObject?) -> Void) { calls.append("reset"); c(nil) }
+}
+
+@objc final class StopwatchConnectionProviderSpy: NSObject {
+    let proxy = StopwatchProxySpy()
+    @objc func performRemoteBlock(_ block: @escaping (AnyObject) -> Void, withErrorHandler eh: AnyObject?) { block(proxy) }
+    @objc func invalidate() {}
+}
+
 @objc final class StopwatchManagerFixture: NSObject {
     var operation = ""
-    var lastStopwatch: StopwatchObjectFixture?
+    var lastStopwatch: NSObject?
     var lastSender: AnyObject?
+    var lastSourceIdentifier: String?
+
+    private func record(_ op: String, _ sw: NSObject, _ sender: AnyObject?) -> NSObject {
+        operation = op
+        lastStopwatch = sw
+        lastSender = sender
+        let sel = NSSelectorFromString("sourceIdentifier")
+        if let sender, sender.responds(to: sel),
+           let id = sender.perform(sel)?.takeUnretainedValue() as? String {
+            lastSourceIdentifier = id
+        } else {
+            lastSourceIdentifier = nil
+        }
+        return NSObject()
+    }
 
     @objc(didPauseLapTimerForStopwatch:sender:)
-    func didPause(_ sw: NSObject, sender: AnyObject?) -> NSObject {
-        operation = "pause"; lastStopwatch = sw as? StopwatchObjectFixture; lastSender = sender; return NSObject()
-    }
+    func didPause(_ sw: NSObject, sender: AnyObject?) -> NSObject { record("pause", sw, sender) }
     @objc(didResumeLapTimerForStopwatch:sender:)
-    func didResume(_ sw: NSObject, sender: AnyObject?) -> NSObject {
-        operation = "resume"; lastStopwatch = sw as? StopwatchObjectFixture; lastSender = sender; return NSObject()
-    }
+    func didResume(_ sw: NSObject, sender: AnyObject?) -> NSObject { record("resume", sw, sender) }
     @objc(didLapLapTimerForStopwatch:sender:)
-    func didLap(_ sw: NSObject, sender: AnyObject?) -> NSObject {
-        operation = "lap"; lastStopwatch = sw as? StopwatchObjectFixture; lastSender = sender; return NSObject()
-    }
+    func didLap(_ sw: NSObject, sender: AnyObject?) -> NSObject { record("lap", sw, sender) }
     @objc(didResetLapTimerForStopwatch:sender:)
-    func didReset(_ sw: NSObject, sender: AnyObject?) -> NSObject {
-        operation = "reset"; lastStopwatch = sw as? StopwatchObjectFixture; lastSender = sender; return NSObject()
-    }
+    func didReset(_ sw: NSObject, sender: AnyObject?) -> NSObject { record("reset", sw, sender) }
 }
 
 private func circleCenter(in image: CGImage, xRange: Range<Int>? = nil,
@@ -174,30 +195,35 @@ private func circleCenter(in image: CGImage, xRange: Range<Int>? = nil,
         let mgr = StopwatchManagerFixture()
         let rawRun = StopwatchObjectFixture(id: "sw1", state: 2, startDate: t0, offset: 4.25,
             currentInterval: 0, previousLapsTotalInterval: 10.5, laps: [10.5], title: nil)
-        _ = MobileStopwatchBridge.submit(.lap, stopwatch: rawRun, snapshot: running, manager: mgr, now: t1)
-        check(mgr.operation == "lap" && mgr.lastStopwatch?.state == 2 &&
-              abs((mgr.lastStopwatch?.previousLapsTotalInterval ?? 0) - 20.0) < 0.001 &&
-              (mgr.lastStopwatch?.laps.count ?? 0) == 2 &&
-              abs((mgr.lastStopwatch?.offset ?? -1)) < 0.001, "lapMutationMatchesMTStopwatchViewModel")
+        let lapFuture = MobileStopwatchBridge.submit(.lap, stopwatch: rawRun, snapshot: running, manager: mgr, now: t1)
+        let lapSw = mgr.lastStopwatch as? StopwatchObjectFixture
+        check(lapFuture != nil && mgr.operation == "lap" && lapSw?.state == 2 &&
+              abs((lapSw?.previousLapsTotalInterval ?? 0) - 20.0) < 0.001 &&
+              (lapSw?.laps.count ?? 0) == 2 &&
+              abs((lapSw?.offset ?? -1)) < 0.001, "lapMutationMatchesMTStopwatchViewModel")
+        check(mgr.lastSourceIdentifier == StopwatchActivityClient.bundleID, "senderProvidesMTSourceIdentifier")
 
         _ = MobileStopwatchBridge.submit(.pause, stopwatch: rawRun, snapshot: running, manager: mgr, now: t1)
-        check(mgr.operation == "pause" && mgr.lastStopwatch?.state == 1 &&
-              mgr.lastStopwatch?.startDate == nil &&
-              abs((mgr.lastStopwatch?.offset ?? 0) - 9.5) < 0.001, "pauseMutationMatchesMTStopwatchViewModel")
+        let pauseSw = mgr.lastStopwatch as? StopwatchObjectFixture
+        check(mgr.operation == "pause" && pauseSw?.state == 1 &&
+              pauseSw?.startDate == nil &&
+              abs((pauseSw?.offset ?? 0) - 9.5) < 0.001, "pauseMutationMatchesMTStopwatchViewModel")
 
         let rawPaused = StopwatchObjectFixture(id: "sw2", state: 1, startDate: nil, offset: 3.0,
             currentInterval: 0, previousLapsTotalInterval: 20.0, laps: [10.5, 9.5], title: nil)
         _ = MobileStopwatchBridge.submit(.resume, stopwatch: rawPaused, snapshot: paused, manager: mgr, now: t1)
-        check(mgr.operation == "resume" && mgr.lastStopwatch?.state == 2 &&
-              (mgr.lastStopwatch?.startDate as Date?) == t1 &&
-              abs((mgr.lastStopwatch?.offset ?? 0) - 3.0) < 0.001, "resumeMutationMatchesMTStopwatchViewModel")
+        let resumeSw = mgr.lastStopwatch as? StopwatchObjectFixture
+        check(mgr.operation == "resume" && resumeSw?.state == 2 &&
+              (resumeSw?.startDate as Date?) == t1 &&
+              abs((resumeSw?.offset ?? 0) - 3.0) < 0.001, "resumeMutationMatchesMTStopwatchViewModel")
 
         _ = MobileStopwatchBridge.submit(.reset, stopwatch: rawPaused, snapshot: paused, manager: mgr, now: t1)
-        check(mgr.operation == "reset" && mgr.lastStopwatch?.state == 0 &&
-              mgr.lastStopwatch?.startDate == nil &&
-              (mgr.lastStopwatch?.offset ?? -1) == 0 &&
-              (mgr.lastStopwatch?.previousLapsTotalInterval ?? -1) == 0 &&
-              (mgr.lastStopwatch?.laps.count ?? -1) == 0, "resetMutationMatchesMTStopwatchViewModel")
+        let resetSw = mgr.lastStopwatch as? StopwatchObjectFixture
+        check(mgr.operation == "reset" && resetSw?.state == 0 &&
+              resetSw?.startDate == nil &&
+              (resetSw?.offset ?? -1) == 0 &&
+              (resetSw?.previousLapsTotalInterval ?? -1) == 0 &&
+              (resetSw?.laps.count ?? -1) == 0, "resetMutationMatchesMTStopwatchViewModel")
 
         check(MobileStopwatchBridge.submit(.pause, stopwatch: rawRun, snapshot: running, manager: NSObject(), now: t1) == nil,
               "incompatibleManagerFailsClosed")
@@ -205,6 +231,34 @@ private func circleCenter(in image: CGImage, xRange: Range<Int>? = nil,
         // 6. Real MobileTimer ABI compatibility check & fault isolation
         check(MobileStopwatchBridge.compatibilityFailure() == nil, "hostMobileTimerStopwatchABIPasses")
         check(MobileStopwatchBridge.compatibilityFailure(classes: { _ in nil }) != nil, "missingStopwatchClassFailsClosed")
+
+        // Real host MTStopwatch + MTStopwatchManager (isolated via spy connectionProvider, zero daemon IPC):
+        // proves mutableCopyWithZone: works without NSMutableCopying conformance AND sender satisfies MTSource.
+        if let realCls = NSClassFromString("MTStopwatch") as? NSObject.Type,
+           let realMgrCls = NSClassFromString("MTStopwatchManager") as? NSObject.Type {
+            let realSw = realCls.init()
+            check(!(realSw is NSMutableCopying), "realMTStopwatchDoesNotConformToNSMutableCopying")
+            let realFut = MobileStopwatchBridge.submit(.pause, stopwatch: realSw, snapshot: running, manager: mgr, now: t1)
+            check(realFut != nil && (mgr.lastStopwatch?.value(forKey: "state") as? NSNumber)?.int64Value == 1 &&
+                  mgr.lastSourceIdentifier == StopwatchActivityClient.bundleID,
+                  "realMTStopwatchSubmitsWithoutNSMutableCopyingConformance")
+
+            let realMgr = realMgrCls.init()
+            let connSpy = StopwatchConnectionProviderSpy()
+            realMgr.setValue(connSpy, forKey: "connectionProvider")
+            let f1 = MobileStopwatchBridge.submit(.pause, stopwatch: realSw, snapshot: running, manager: realMgr, now: t1)
+            let f2 = MobileStopwatchBridge.submit(.lap, stopwatch: realSw, snapshot: running, manager: realMgr, now: t1)
+            let f3 = MobileStopwatchBridge.submit(.resume, stopwatch: realSw, snapshot: paused, manager: realMgr, now: t1)
+            let f4 = MobileStopwatchBridge.submit(.reset, stopwatch: realSw, snapshot: paused, manager: realMgr, now: t1)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            check(f1 != nil && f2 != nil && f3 != nil && f4 != nil &&
+                  connSpy.proxy.calls == ["pause", "lap", "resume", "reset"],
+                  "realMTStopwatchManagerDispatchesAllFourActionsCleanly")
+        } else {
+            check(false, "realMTStopwatchDoesNotConformToNSMutableCopying")
+            check(false, "realMTStopwatchSubmitsWithoutNSMutableCopyingConformance")
+            check(false, "realMTStopwatchManagerDispatchesAllFourActionsCleanly")
+        }
 
         // 7. Rendered control placement matches hit-test geometry (LTR & RTL, scale 2)
         // Dark-orange 30% accent button fill (~76,45,0) is distinct from bright-orange digits (~255,149,0);
@@ -293,6 +347,51 @@ private func circleCenter(in image: CGImage, xRange: Range<Int>? = nil,
         check(stopwatch.handlePointer(at: resetPt, phase: .began), "debugPointerCapturesResetDown")
         check(stopwatch.handlePointer(at: resetPt, phase: .ended), "debugPointerExecutesResetUp")
         check(registry.activities.isEmpty, "debugResetEndsActivity")
+
+        // 10. Privacy indicator obstruction clearance (LAP 2 + countup text must never sit under the privacy dot)
+        var privacyGeo = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 520, height: 160), scale: 2)
+        privacyGeo.privacyIndicatorDiameter = 7
+        for (label, snap) in [("lap2", running), ("lap1", lap1)] {
+            for rtl in [false, true] {
+                let pvm = StopwatchViewModel(snap, now: t1)
+                pvm.obstruction = privacyGeo.clientObstruction
+                let pSize = StopwatchMetrics.expandedSize(obstruction: pvm.obstruction, isRTL: rtl)
+                let shape = privacyGeo.expanded(content: pSize, type: nil, preference: .liveActivity).shape
+                let dot = privacyGeo.privacyIndicatorCenter.map {
+                    CGPoint(x: $0.x - shape.frame.minX, y: shape.frame.maxY - $0.y)
+                }!
+                let content = StopwatchExpandedView(model: pvm)
+                    .environment(\.layoutDirection, rtl ? .rightToLeft : .leftToRight)
+                    .background(Color.black)
+                let r = ImageRenderer(content: content)
+                r.scale = 2
+                guard let img = r.cgImage else { check(false, "privacyRender.\(label).rtl\(rtl)"); continue }
+                let rep = NSBitmapImageRep(cgImage: img)
+                var covered = 0
+                let radius = privacyGeo.privacyIndicatorDiameter / 2
+                for y in Int((dot.y - radius) * 2)...Int((dot.y + radius) * 2) {
+                    for x in Int((dot.x - radius) * 2)...Int((dot.x + radius) * 2) {
+                        let pt = CGPoint(x: (Double(x) + 0.5) / 2, y: (Double(y) + 0.5) / 2)
+                        guard hypot(pt.x - dot.x, pt.y - dot.y) < radius,
+                              let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        if max(c.redComponent, c.greenComponent, c.blueComponent) > 0.12 { covered += 1 }
+                    }
+                }
+                check(covered == 0, "privacyDiskClear.\(label).rtl\(rtl).covered=\(covered)")
+            }
+        }
+        // Client publishes resized expanded surface + updated interactive rects when privacy dot appears/clears
+        stopwatch.apply(running)
+        stopwatch.updateExpandedGeometry(privacyGeo)
+        let grownSurface = stopwatch.view(for: .expanded)!.frame.size
+        check(grownSurface.width > StopwatchMetrics.expandedSize.width &&
+              registry.activities.first?.surfaces[.expanded]?.width == grownSurface.width,
+              "privacyGeometryResizesPublishedExpandedSurface")
+        privacyGeo.privacyIndicatorDiameter = 0
+        stopwatch.updateExpandedGeometry(privacyGeo)
+        let restoredSurface = stopwatch.view(for: .expanded)!.frame.size
+        check(restoredSurface.width < grownSurface.width, "privacyRemovalShrinksExpandedSurface")
+        stopwatch.apply(nil)
 
         print(failures == 0 ? "ALL STOPWATCH TESTS PASSED" : "STOPWATCH TESTS FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

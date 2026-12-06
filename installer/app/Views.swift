@@ -155,7 +155,7 @@ struct ContentView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollEdgeEffectStyle(.hard, for: .top)
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     @ViewBuilder
@@ -620,8 +620,8 @@ private struct L10n {
     }
     var dynamicIslandFooter: String {
         vi
-            ? "Bao gồm điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh và Số đếm ngược cuộn áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
-            : "Includes camera and microphone controls, screen sharing and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately; toggling Dynamic Island requires Restart System Interfaces."
+            ? "Bao gồm Phát phương tiện, AirDrop, cuộc gọi FaceTime, hẹn giờ, báo thức và bấm giờ Đồng hồ, điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh và Số đếm ngược cuộn áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
+            : "Includes Now Playing, AirDrop, FaceTime calls, Clock timers, alarms and stopwatch, camera and microphone controls, screen sharing, and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately; toggling Dynamic Island requires Restart System Interfaces."
     }
 
     var effectsFooter: String {

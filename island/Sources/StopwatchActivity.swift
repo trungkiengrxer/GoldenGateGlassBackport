@@ -206,11 +206,27 @@ enum StopwatchMetrics {
         return String(format: "%02d:%02d.%02d", m, s, cs)
     }
 
+    private static func roundedMonospacedFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let base = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+    }
+
     static func compactTrailingWidth(for timeString: String, obstructed: Bool = false) -> CGFloat {
         let size = obstructed ? compactObstructedBigFontSize : compactBigFontSize
-        let base = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium)
-        let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+        let font = roundedMonospacedFont(size: size, weight: .medium)
         return ceil((timeString as NSString).size(withAttributes: [.font: font]).width) + compactPadding + 2
+    }
+
+    static func expandedTrailingWidth(for snapshot: StopwatchSnapshot?, at now: Date = Date()) -> CGFloat {
+        let totalFont = roundedMonospacedFont(size: expandedCountupFontSize, weight: .light)
+        let totalText = snapshot.map { formatExpanded($0.totalInterval(at: now)) } ?? "00:00.00"
+        let totalW = ceil((totalText as NSString).size(withAttributes: [.font: totalFont]).width)
+        guard let snap = snapshot, snap.showsLapRow else { return totalW }
+        let lapFont = roundedMonospacedFont(size: expandedLapFontSize, weight: .light)
+        let lapLabelW = ceil(("LAP \(snap.lapNumber)" as NSString).size(withAttributes: [.font: lapFont]).width)
+        let lapTimeW = ceil((formatExpanded(snap.currentLapInterval(at: now)) as NSString)
+            .size(withAttributes: [.font: lapFont]).width)
+        return max(totalW, lapLabelW + expandedLapSpacing + lapTimeW)
     }
 
     static func primaryButtonFrame(in size: CGSize = expandedSize, isRTL: Bool = false) -> CGRect {
@@ -223,15 +239,22 @@ enum StopwatchMetrics {
         return primaryButtonFrame(in: size, isRTL: isRTL).offsetBy(dx: isRTL ? -step : step, dy: 0)
     }
 
-    static func expandedSize(obstruction: CGRect?, isRTL: Bool) -> CGSize {
+    static func expandedSize(for snapshot: StopwatchSnapshot? = nil, at now: Date = Date(),
+                             obstruction: CGRect?, isRTL: Bool) -> CGSize {
         guard let obstruction else { return expandedSize }
-        let y = (expandedSize.height - buttonSize) / 2
-        guard obstruction.maxY > y, obstruction.minY < y + buttonSize else { return expandedSize }
+        let contentMargin: CGFloat = 10
+        guard obstruction.maxY > contentMargin, obstruction.minY < expandedSize.height - contentMargin else {
+            return expandedSize
+        }
         let controlsWidth = 2 * buttonSize + buttonSpacing
-        let extent = isRTL ? obstruction.maxX : -obstruction.minX
+        let textWidth = expandedTrailingWidth(for: snapshot, at: now)
+        let controlsExtent = isRTL ? obstruction.maxX : -obstruction.minX
+        let textExtent = isRTL ? -obstruction.minX : obstruction.maxX
+        let controlsRequired = 2 * (controlsExtent + expandedHorizontalPadding + controlsWidth)
+        let textRequired = 2 * (textExtent + expandedHorizontalPadding + textWidth + PrivacyIndicatorMetrics.padding)
         return CGSize(
             width: min(IslandGeometry.maximumExpandedWidth,
-                       max(expandedSize.width, 2 * (extent + expandedHorizontalPadding + controlsWidth))),
+                       ceil(max(expandedSize.width, max(controlsRequired, textRequired)))),
             height: expandedSize.height
         )
     }
@@ -361,7 +384,8 @@ struct StopwatchExpandedView: View {
 
     var body: some View {
         let s = model.snapshot
-        let size = StopwatchMetrics.expandedSize(obstruction: model.obstruction, isRTL: direction == .rightToLeft)
+        let size = StopwatchMetrics.expandedSize(for: s, at: model.now, obstruction: model.obstruction,
+                                                 isRTL: direction == .rightToLeft)
         let isRunning = s.phase == .running
         let primarySymbol = isRunning ? "pause.fill" : "play.fill"
         let secondarySymbol = isRunning ? "arrow.trianglehead.clockwise" : "xmark"
@@ -415,10 +439,16 @@ struct StopwatchExpandedView: View {
 
 // MARK: - 26.5-26.x MobileTimer (MTStopwatchManager) Bridge
 
+/// Conforms structurally to MobileTimer's MTSource protocol expected by MTStopwatchManager `sender:`.
+@objc private final class StopwatchSource: NSObject {
+    @objc func sourceIdentifier() -> NSString { StopwatchActivityClient.bundleID as NSString }
+}
+
 /// Event-driven observer/controller for macOS 26.5-26.x MobileTimer (MTStopwatchManager).
 /// Uses MobileTimer.framework directly (present on all 10 retained 26.x builds) without requiring MobileTimerSupport.
 final class MobileStopwatchBridge {
     private static let handle = dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY)
+    private static let source = StopwatchSource()
     static let notificationNames = [
         "MTStopwatchManagerStopwatchCreated",
         "MTStopwatchManagerStopwatchUpdated",
@@ -576,8 +606,17 @@ final class MobileStopwatchBridge {
         case .lap: selectorName = "didLapLapTimerForStopwatch:sender:"
         case .reset: selectorName = "didResetLapTimerForStopwatch:sender:"
         }
+        let copySel = NSSelectorFromString("mutableCopyWithZone:")
+        let copyEncodingOK = ggMethodFailure(type(of: stopwatch), "mutableCopyWithZone:", "@24@0:8^{_NSZone=}16") == nil
+            || ggMethodFailure(type(of: stopwatch), "mutableCopyWithZone:", "@24@0:8^v16") == nil
         guard ggMethodFailure(type(of: manager), selectorName, "@32@0:8@16@24") == nil,
-              let copy = (stopwatch as? NSMutableCopying)?.mutableCopy(with: nil) as? NSObject,
+              copyEncodingOK,
+              let copyMethod = class_getInstanceMethod(type(of: stopwatch), copySel) else { return nil }
+        // Real MTStopwatch implements mutableCopyWithZone: without declaring NSMutableCopying conformance.
+        typealias MutableCopyFn = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer?) -> Unmanaged<AnyObject>?
+        guard let copy = unsafeBitCast(method_getImplementation(copyMethod), to: MutableCopyFn.self)(
+            stopwatch, copySel, nil
+        )?.takeRetainedValue() as? NSObject,
               ggMethodsFailure(type(of: copy), stopwatchSetters) == nil else { return nil }
 
         // Apply checked ObjC setter IMPs directly (avoids KVC/key-path assumptions).
@@ -611,7 +650,7 @@ final class MobileStopwatchBridge {
         guard let method = class_getInstanceMethod(type(of: manager), sel) else { return nil }
         typealias DispatchFn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject?) -> AnyObject?
         return unsafeBitCast(method_getImplementation(method), to: DispatchFn.self)(
-            manager, sel, copy, StopwatchActivityClient.bundleID as NSString
+            manager, sel, copy, source
         ) as? NSObject
     }
 }
@@ -819,7 +858,8 @@ final class StopwatchActivityClient {
         lastTrailingWidth = trailingW
 
         let isRTL = expandedView.userInterfaceLayoutDirection == .rightToLeft
-        expandedView.frame.size = StopwatchMetrics.expandedSize(obstruction: viewModel.obstruction, isRTL: isRTL)
+        expandedView.frame.size = StopwatchMetrics.expandedSize(for: snap, at: now,
+                                                                obstruction: viewModel.obstruction, isRTL: isRTL)
 
         let surfaces = buildSurfaces(trailingWidth: trailingW)
         let controls = [
@@ -878,10 +918,19 @@ final class StopwatchActivityClient {
         viewModel.now = now
         let timeStr = StopwatchMetrics.formatCompact(viewModel.snapshot.totalInterval(at: now))
         let w = StopwatchMetrics.compactTrailingWidth(for: timeStr)
-        if abs(w - lastTrailingWidth) >= 2 {
-            lastTrailingWidth = w
-            trailingView.frame.size = CGSize(width: w, height: sensorHeight)
-            let isRTL = expandedView.userInterfaceLayoutDirection == .rightToLeft
+        let isRTL = expandedView.userInterfaceLayoutDirection == .rightToLeft
+        let newExpandedSize = StopwatchMetrics.expandedSize(for: viewModel.snapshot, at: now,
+                                                            obstruction: viewModel.obstruction, isRTL: isRTL)
+        let compactChanged = abs(w - lastTrailingWidth) >= 2
+        let expandedChanged = newExpandedSize != expandedView.frame.size
+        if compactChanged || expandedChanged {
+            if compactChanged {
+                lastTrailingWidth = w
+                trailingView.frame.size = CGSize(width: w, height: sensorHeight)
+            }
+            if expandedChanged {
+                expandedView.frame.size = newExpandedSize
+            }
             let controls = [
                 StopwatchMetrics.primaryButtonFrame(in: expandedView.frame.size, isRTL: isRTL),
                 StopwatchMetrics.secondaryButtonFrame(in: expandedView.frame.size, isRTL: isRTL),
@@ -889,7 +938,7 @@ final class StopwatchActivityClient {
             let rects = controls.map { ActivityRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
             _ = registry.handle(ActivityMessage.update.rawValue, encodeActivity(
                 UpdateRequest(token: token, activityID: Self.rawID,
-                              surfaces: buildSurfaces(trailingWidth: w),
+                              surfaces: buildSurfaces(trailingWidth: lastTrailingWidth),
                               interactiveRects: [ActivityVariant.expanded.rawValue: rects])))
         }
     }

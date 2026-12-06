@@ -411,7 +411,22 @@ appRecipes|CABackdropLayer|captureOnly|c16@0:8
 appRecipes|CABackdropLayer|groupName|@16@0:8
 toolbarPress|CAPresentationModifier|initWithKeyPath:initialValue:additive:|@36@0:8@16@24c32
 toolbarPress|CAPresentationModifier|setValue:|v24@0:8@16
-toolbarPress|CALayer|addPresentationModifier:|v24@0:8@16""",
+toolbarPress|CALayer|addPresentationModifier:|v24@0:8@16
+trafficLights|CASDFLayer|setEffect:|v24@0:8@16
+trafficLights|CASDFLayer|setEffectOffset:|v24@0:8d16
+trafficLights|CASDFElementLayer|setMode:|v24@0:8@16
+trafficLights|CASDFElementLayer|setOperation:|v24@0:8@16
+trafficLights|CASDFFillEffect|setColor:|v24@0:8^{CGColor=}16
+trafficLights|CASDFShadowEffect|setColor:|v24@0:8^{CGColor=}16
+trafficLights|CASDFShadowEffect|setRadius:|v24@0:8d16
+trafficLights|CASDFShadowEffect|setOffset:|v32@0:8{CGSize=dd}16
+trafficLights|CASDFGlassHighlightEffect|setColor:|v24@0:8^{CGColor=}16
+trafficLights|CASDFGlassHighlightEffect|setAngle:|v24@0:8d16
+trafficLights|CASDFGlassHighlightEffect|setSpread:|v24@0:8d16
+trafficLights|CASDFGlassHighlightEffect|setHeight:|v24@0:8d16
+trafficLights|CASDFGlassHighlightEffect|setCurvature:|v24@0:8d16
+trafficLights|CASDFGlassHighlightEffect|setAmount:|v24@0:8d16
+trafficLights|CASDFGlassHighlightEffect|setGlobal:|v20@0:8B16""",
             "ExtensionFoundation": """appex|_EXLaunchConfiguration|additionalEnvironmentVariables|@16@0:8
 appex|_EXHostConfiguration|additionalEnvironmentVariables|@16@0:8
 appex|_EXLaunchConfiguration|encodeWithCoder:|v24@0:8@16

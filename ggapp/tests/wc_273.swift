@@ -7,8 +7,10 @@ import SwiftUI
 let ggTrace = false
 func ggLog(_ s: String) {}
 func ggFeatureLog(_ name: String, _ on: Bool, _ reason: String) {}
+var stubCatalyst = false
 @_cdecl("gg_wc_hook") func gg_wc_hook() -> Bool { false }
 @_cdecl("gg_wc_spi_check") func gg_wc_spi_check() -> Bool { false }
+@_cdecl("gg_wc_use_catalyst") func gg_wc_use_catalyst() -> Bool { stubCatalyst }
 
 var fail = 0
 func check(_ ok: Bool, _ name: String) {
@@ -76,5 +78,33 @@ ggWCUpdate(host, 27, false, false, 4, true, 1)
 check(host.model.glyph == "WindowControls/FullScreenEnter", "zoomKind 1 selects FullScreenEnter glyph")
 ggWCUpdate(host, 25, true, false, 4, true, 0)
 check(host.model.glyph == "WindowControls/CloseUnsaved", "close edited selects CloseUnsaved glyph")
+
+// 6. Catalyst QuartzCore renderer fallback (no NSHostingView): creation, visuals, drag/disabled guard, hitTest.
+stubCatalyst = true
+let catView = ggWCMake()
+check(catView is GGWCCatalystHost, "Catalyst mode returns GGWCCatalystHost instead of NSHostingView")
+let cat = catView as! GGWCCatalystHost
+cat.frame = NSRect(x: 0, y: 0, width: 14, height: 14)
+cat.appearance = NSAppearance(named: .aqua)
+ggWCUpdate(cat, 25, false, false, 0, true, 1)
+check(cat.hitTest(NSPoint(x: 7, y: 7)) == nil, "Catalyst host hitTest returns nil")
+check(cat.glyphLayer.opacity == 0, "Catalyst host hides glyph in normal state 0")
+ggWCUpdate(cat, 25, false, false, 4, true, 1)
+check(cat.glyphLayer.opacity == 1 && cat.glyphLayer.contents != nil, "Catalyst host shows tinted glyph on rollover state 4")
+check((cat.glyphLayer.compositingFilter as? String) == "plusD", "Catalyst host uses plusD glyph blend in normal contrast")
+ggWCUpdate(cat, 25, false, true, 4, true, 1)
+check(cat.content.opacity == 0, "Catalyst host hides content when obscured")
+ggWCUpdate(cat, 25, false, false, 0, true, 1)
+ggWCDrag(cat, NSPoint(x: 7, y: 7), 0)
+ggWCDrag(cat, NSPoint(x: 307, y: 7), 1)
+let xf = cat.content.transform
+check(abs(xf.m11 - (16.0 / 14.0 + expectedK)) < 1e-5 && abs(xf.m22 - (16.0 / 14.0 - expectedK)) < 1e-5
+      && abs(xf.m41 - expectedK * 14.0) < 1e-5 && abs(xf.m42) < 1e-5, "Catalyst host applies exact 27.3 FlexInteraction transform")
+ggWCDrag(cat, .zero, 2)
+check(CATransform3DEqualToTransform(cat.content.transform, CATransform3DIdentity), "Catalyst host resets transform on drag end")
+ggWCUpdate(cat, 25, false, false, 1, true, 1)
+ggWCDrag(cat, NSPoint(x: 7, y: 7), 0)
+check(CATransform3DEqualToTransform(cat.content.transform, CATransform3DIdentity), "Catalyst host ignores drag flex when disabled (state 1)")
+ggWCDrag(cat, .zero, 2)
 
 exit(Int32(fail))

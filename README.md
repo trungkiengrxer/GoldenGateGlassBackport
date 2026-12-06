@@ -25,18 +25,27 @@ ggapp is loaded into GUI apps and brings over the macOS 27 behavior that lives i
 | Feature | What changes |
 |---|---|
 | Interactive glass buttons | glass buttons flex and glow when pressed, including SwiftUI `.glass` button styles |
-| Window controls | macOS 27 close, minimize and zoom buttons |
+| Window controls | macOS 27 close, minimize and zoom buttons, including a QuartzCore Catalyst fallback (`GGWCCatalystHost`) |
 | Toolbar button press | toolbar buttons get the 27 glass press highlight |
 | Scroll edge effect | the 27 scroll pocket under toolbars and titlebars (ThinFilm, Conditional and Hard styles chosen like 27) |
-| Sidebar | not floating, 27 icon and text colors, semibold selected row, glass search field; Catalyst apps (Podcasts, Books) edge to edge like 27 |
+| Sidebar | not floating, 27 icon and text colors, semibold selected row, glass search field; Catalyst apps (FaceTime, Podcasts, Books) edge to edge like 27 |
 | Interactive menus | glass highlight follows the pointer in menus |
 | Window corners | macOS 27 window corner radius |
-| Glass transparency slider | the macOS 27 Liquid Glass slider in System Settings > Appearance, with the 27 preview; apps, Dock, Control Center, Notification Center and Spotlight follow it |
+| Glass transparency slider | the macOS 27 Liquid Glass slider in System Settings > Appearance, localized across 43 languages with the 27 preview; apps, Dock, Control Center, Notification Center and Spotlight follow it |
 | Per-glass recipes | each glass surface gets the macOS 27 recipe (regular, clear, sidebar, menu, Dock, Control Center, widgets, notifications) |
+
+### Dynamic Island (island)
+
+`GGIsland.dylib` runs inside Control Center across single and multi-display setups, with Mission Control obstruction geometry, Lock Screen hosting, and press/hold/swipe gestures matching macOS 27.3:
+
+- **System HUDs and banners:** volume, mute, display brightness, keyboard brightness, Focus mode (with interactive Focus picker), Low Power Mode, battery/charging, and AirPods/Bluetooth accessories.
+- **Live Activities:** Now Playing (artwork color extraction and scrubber), Clock timers, alarms, and stopwatch, FaceTime calls and FaceTime Links ("Waiting for Others", incoming answer/decline, active controls), incoming and Share Sheet outgoing AirDrop transfers, Voice Memos waveform, Screen Recording countdown/stop (`screencaptureui`), and camera/microphone/ScreenCaptureKit sharing controls.
+- **Duplicate UI suppression:** replaces Control Center OSD banners, suppresses redundant Notification Center XPC banners (keeping sounds and interactive prompts), and transiently hides duplicate Control Center Menu Bar items.
+- **Activity API:** client apps can present compact, minimal, and expanded activities via the **Island Activity API** documented in [island/README.md](island/README.md).
 
 ### Management app (Golden Gate Glass)
 
-A small app in Applications shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its Feature Status section groups each feature's last reported on/off status, including reports from sandboxed apps and standalone system UI hosts; hovering a row shows its technical reason and process ID. These reports describe the last check, not whether a host is still running. It has switches for supported effects, including Mac Catalyst sidebars, lists apps excluded after crashes (with "Allow Again"), opens the logs, turns everything off or on, and uninstalls. Dynamic Island controls include on/off, Always Show When Idle and Timer Rolling Digits. Restart System Interfaces applies pending changes to the affected Dock, WindowManager, Control Center and other system hosts; failed restarts remain pending for retry. Voice Memos Live Activity has no separate toggle.
+A 5-pane native SwiftUI app in Applications (**Overview**, **Dynamic Island**, **Effects**, **Feature Status**, **Diagnostics**) shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its **Feature Status** pane filters and groups each feature's last reported on/off status, including reports from sandboxed apps and standalone system UI hosts; hovering a row shows its technical reason and process ID. It provides grouped switches for all supported effects (including Mac Catalyst sidebars), **Dynamic Island** controls (on/off, **Always Show When Idle**, and **Timer Rolling Digits** off by default), live English / Vietnamese UI switching, **Logging** modes (`Errors Only`, `Standard`, `Verbose`), **Excluded after crashes** recovery with "Allow Again", inline **Restart System Interfaces** prompts, log access, global on/off toggles, and an uninstaller. Voice Memos Live Activity has no separate toggle.
 
 ## Install
 

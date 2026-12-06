@@ -345,6 +345,8 @@ func featureDisplayName(_ key: String, language: UILanguage = .english) -> Strin
     case ("notification-suppression", .vietnamese): return "Ẩn trùng lặp Trung tâm thông báo"
     case ("notification-suppression-dnd", .english): return "AirDrop Notification Matching"
     case ("notification-suppression-dnd", .vietnamese): return "Khớp thông báo AirDrop"
+    case ("airdrop-transfers", .english): return "AirDrop Transfers"
+    case ("airdrop-transfers", .vietnamese): return "Chuyển tệp AirDrop"
     case (_, .english): return "Additional Feature"
     case (_, .vietnamese): return "Tính năng bổ sung"
     }

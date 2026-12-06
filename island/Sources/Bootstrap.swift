@@ -233,12 +233,18 @@ func effectiveMediaActivities(_ media: [MediaActivity], clientBundles: [String],
     }
 }
 
+func attachedAVBundles(for clientBundleID: String) -> [String] {
+    clientBundleID == "com.apple.InCallService"
+        ? ["com.apple.InCallService", "com.apple.FaceTime"]
+        : [clientBundleID]
+}
+
 func shouldHideAttachedAVModule(activities: [ClientActivity], hiddenClientIDs: Set<String>,
                                 activeAVBundles: Set<String>) -> Bool {
     guard !activeAVBundles.isEmpty else { return false }
     let hidingBundles = Set(activities.filter {
         $0.hidesAttachedAVModule && !hiddenClientIDs.contains($0.id) && !$0.bundleID.isEmpty
-    }.map(\.bundleID))
+    }.flatMap { attachedAVBundles(for: $0.bundleID) })
     return activeAVBundles.isSubset(of: hidingBundles)
 }
 

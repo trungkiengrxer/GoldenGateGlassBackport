@@ -59,6 +59,13 @@ private func check(_ value: Bool, _ name: String) {
     }
 }
 
+@objc final class FaceTimeConversationManagerFixture: NSObject {
+    var leftUUID: UUID?
+    @objc(leaveConversationWithUUID:) func leaveConversation(_ uuid: NSUUID) {
+        leftUUID = uuid as UUID
+    }
+}
+
 @main enum AlarmFaceTimeTests {
     static func main() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -279,7 +286,9 @@ private func check(_ value: Bool, _ name: String) {
         let probedLive = FaceTimeCapabilities.probe()
         check(probedLive.canAnswer && probedLive.canHoldAndAnswer && probedLive.canHold && probedLive.canUnhold
             && probedLive.canSwap && probedLive.canReadSendingVideo && probedLive.canToggleVideo
-            && probedLive.canReadSharingScreen && probedLive.canReadCallerNameFromNetwork,
+            && probedLive.canReadSharingScreen && probedLive.canReadCallerNameFromNetwork
+            && probedLive.canReadAudioAndVideoCalls && probedLive.canObserveConversations
+            && probedLive.canLeaveConversation,
             "liveMacOS26OptionalSelectorsPresent")
         let probedMissing = FaceTimeCapabilities.probe(classes: { _ in NSObject.self })
         check(probedMissing == .minimal, "missingOptionalSelectorsDegradeCleanly")
@@ -311,6 +320,65 @@ private func check(_ value: Bool, _ name: String) {
             && ftCall.sendingVideoValue == 1, "executeToggleVideoTurnsOnSendingVideo")
         check(!FaceTimeBridge.execute(.mute, snapshot: call, call: NSObject(), center: ftCenter),
             "executeRejectsIncompatibleCallTarget")
+
+        // Conversation (FaceTime Link / Group FaceTime) mapper, policy, hit rects, and leave dispatch
+        let convUUID = UUID()
+        let waitingConv = FaceTimeConversationMapper.map(
+            uuid: convUUID, isFaceTimeProvider: true, hasJoined: true, onCurrentDevice: true,
+            video: true, videoEnabled: true, videoPaused: false, audioEnabled: true,
+            screenEnabled: false, remoteParticipantCount: 0, timebase: now, name: "  "
+        )!
+        check(waitingConv.id == "conv:\(convUUID.uuidString)" && waitingConv.name == "FaceTime"
+            && waitingConv.waitingForOthers && waitingConv.isConversationOnly && waitingConv.connectedAt == nil
+            && FaceTimeMetrics.subtitle(waitingConv, now: now.addingTimeInterval(40)) == "Waiting for Others",
+            "conversationWaitingForOthersUsesWaitingSubtitleWithoutTimer")
+        let activeConv = FaceTimeConversationMapper.map(
+            uuid: convUUID, isFaceTimeProvider: true, hasJoined: true, onCurrentDevice: true,
+            video: true, videoEnabled: true, videoPaused: false, audioEnabled: false,
+            screenEnabled: true, remoteParticipantCount: 2, timebase: now, name: "Team Sync"
+        )!
+        check(!activeConv.waitingForOthers && activeConv.muted && activeConv.sharingScreen
+            && activeConv.connectedAt == now
+            && FaceTimeMetrics.subtitle(activeConv, now: now.addingTimeInterval(65)) == "FaceTime Video - 1:05",
+            "conversationWithRemoteParticipantsShowsElapsedTime")
+        check(FaceTimeConversationMapper.map(
+            uuid: convUUID, isFaceTimeProvider: true, hasJoined: false, onCurrentDevice: true,
+            video: true, videoEnabled: true, videoPaused: false, audioEnabled: true,
+            screenEnabled: false, remoteParticipantCount: 0, timebase: nil, name: nil
+        ) == nil, "unjoinedConversationIgnored")
+        check(FaceTimeConversationMapper.map(
+            uuid: convUUID, isFaceTimeProvider: true, hasJoined: true, onCurrentDevice: false,
+            video: true, videoEnabled: true, videoPaused: false, audioEnabled: true,
+            screenEnabled: false, remoteParticipantCount: 0, timebase: nil, name: nil
+        ) == nil, "otherDeviceConversationIgnored")
+        check(FaceTimeConversationMapper.map(
+            uuid: convUUID, isFaceTimeProvider: false, hasJoined: true, onCurrentDevice: true,
+            video: true, videoEnabled: true, videoPaused: false, audioEnabled: true,
+            screenEnabled: false, remoteParticipantCount: 0, timebase: nil, name: nil
+        ) == nil, "nonFaceTimeConversationProviderIgnored")
+        check(FaceTimeActionPolicy.allows(.end, expected: waitingConv, current: waitingConv, locked: false)
+            && FaceTimeActionPolicy.allows(.openFaceTime, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.mute, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.toggleVideo, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.holdOrSwap, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.answer, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.decline, expected: waitingConv, current: waitingConv, locked: false)
+            && !FaceTimeActionPolicy.allows(.end, expected: waitingConv, current: waitingConv, locked: true)
+            && !FaceTimeActionPolicy.allows(.end, expected: waitingConv, current: waitingConv, locked: false, capabilities: .minimal),
+            "conversationActionPolicyAllowsOnlyEndAndOpenFaceTime")
+        let convRects = FaceTimeMetrics.interactiveRects(for: waitingConv, sensorHeight: 34)
+        check(convRects.count == 3
+            && convRects.contains(FaceTimeMetrics.headerFrame(sensorHeight: 34))
+            && convRects.contains(FaceTimeMetrics.buttonFrame(3, sensorHeight: 34))
+            && convRects.contains(FaceTimeMetrics.buttonFrame(4, sensorHeight: 34)),
+            "conversationInteractiveRectsExposeHeaderOpenAndEndOnly")
+        let convManagerFixture = FaceTimeConversationManagerFixture()
+        check(FaceTimeBridge.executeConversation(.end, uuid: convUUID, conversationManager: convManagerFixture)
+            && convManagerFixture.leftUUID == convUUID,
+            "executeConversationEndDispatchesLeaveConversationWithUUID")
+        check(!FaceTimeBridge.executeConversation(.mute, uuid: convUUID, conversationManager: convManagerFixture)
+            && !FaceTimeBridge.executeConversation(.end, uuid: convUUID, conversationManager: NSObject()),
+            "executeConversationRejectsNonEndAndIncompatibleTarget")
 
         var wrongNotification: CFString = "NotTheNativeNotification" as CFString
         withUnsafeMutablePointer(to: &wrongNotification) { pointer in
@@ -368,11 +436,12 @@ private func check(_ value: Bool, _ name: String) {
         faceTime!.openFaceTimeHandler = { openedFaceTimeCount += 1; return true }
         faceTime!.isLocked = { false }
 
-        // Incoming .ringing shows in island, auto-expands when unlocked, stays hidden on lock screen
+        // Incoming .ringing shows in island, auto-expands when unlocked, stays hidden on lock screen, and keeps AV module visible
         faceTime!.apply(incomingVideo)
         check(registry.activities.count == 1 && registry.activities.first?.showsOnLockScreen == false
-            && registry.activities.first?.allowsLockScreenExpansion == false,
-            "incomingCallPublishesWithoutLockScreenLeak")
+            && registry.activities.first?.allowsLockScreenExpansion == false
+            && registry.activities.first?.hidesAttachedAVModule == false,
+            "incomingCallPublishesWithoutLockScreenLeakOrHidingAV")
         check(expandRequests.last?.1 == true, "incomingRingingRequestsExpansionWhenUnlocked")
         check(registry.activities.first?.surfaces[.compactTrailing]?.width == 24
             && faceTime!.view(for: .compactTrailing) != nil, "ringingShowsGreenTrailingBadge")
@@ -390,11 +459,11 @@ private func check(_ value: Bool, _ name: String) {
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
         check(registry.activities.count == 1, "workspaceNotificationRestoresImmediatelyWhenLeavingFaceTime")
 
-        // Connected without screen share -> true 0-width compactTrailing [FT-3]
+        // Connected without screen share -> true 0-width compactTrailing [FT-3] and hides attached AV module
         faceTime!.apply(call)
         check(registry.activities.count == 1 && registry.activities.first?.bundleID == "com.apple.InCallService",
             "backgroundFaceTimeUsesNativeClientIdentity")
-        check(registry.activities.first?.hidesAttachedAVModule == false, "unverifiedCallPolicyNeverHidesPrivacyModule")
+        check(registry.activities.first?.hidesAttachedAVModule == true, "activeCallHidesAttachedAVModule")
         check(registry.activities.first?.showsOnLockScreen == false, "callIdentityNeverLeaksOnLockScreen")
         check(registry.activities.first?.surfaces[.compactTrailing]?.width == 0
             && faceTime!.view(for: .compactTrailing) == nil, "connectedWithoutScreenShareUsesZeroWidthTrailing")
