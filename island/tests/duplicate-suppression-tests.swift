@@ -13,7 +13,7 @@ private final class AudioVideoModule {
 }
 
 private final class FakeStatusItem: NSObject {
-    @objc var autosaveName: String?
+    @objc dynamic var autosaveName: String?
     var module: AnyObject?
     private var hiddenFromBar = false
     private var visible = true
@@ -34,8 +34,21 @@ private final class FakeStatusItem: NSObject {
     }
 }
 
+private final class FakeObjCSelectorStatusItem: NSObject {
+    private let mod: AnyObject
+    private var hiddenFromBar = false
+    private var visible = true
+    init(module: AnyObject) { self.mod = module }
+    @objc dynamic func autosaveName() -> String? { nil }
+    @objc dynamic func module() -> AnyObject? { mod }
+    @objc dynamic func _setHideFromBar(_ flag: ObjCBool) { hiddenFromBar = flag.boolValue }
+    @objc dynamic func _hideFromBar() -> ObjCBool { ObjCBool(hiddenFromBar) }
+    @objc dynamic func isVisible() -> ObjCBool { ObjCBool(visible) }
+    @objc dynamic func setVisible(_ flag: ObjCBool) { visible = flag.boolValue }
+}
+
 private final class FakeStatusBar: NSObject {
-    var items: [FakeStatusItem] = []
+    var items: [AnyObject] = []
     @objc func _statusItems() -> [Any] { items }
 }
 
@@ -140,6 +153,28 @@ private final class FakeStatusBar: NSObject {
         check(timer._hideFromBar().boolValue && ft._hideFromBar().boolValue, "bothHiddenBeforeDisable")
         coord.setEnabled(false)
         check(!timer._hideFromBar().boolValue && !ft._hideFromBar().boolValue, "disabledRestoresHiddenItems")
+
+        // Late-assigned autosaveName is suppressed immediately via setAutosaveName: hook.
+        coord.setEnabled(true)
+        let lateItem = FakeStatusItem(name: nil)
+        bar.items = [lateItem]
+        coord.sync(suppressedNames: Set(["Timer"]))
+        check(!lateItem._hideFromBar().boolValue, "unnamedItemNotHiddenBeforeAutosaveAssignment")
+        lateItem.autosaveName = "Timer"
+        check(lateItem._hideFromBar().boolValue, "lateAutosaveNameSuppressedImmediately")
+        lateItem.autosaveName = "Clock"
+        check(!lateItem._hideFromBar().boolValue, "reassignedAutosaveNameRestoredImmediately")
+
+        // Pure ObjC selectors module / identifier (neither visible to Mirror).
+        let modCls: AnyClass = objc_allocateClassPair(NSObject.self, "GGObjCAudioVideoModule", 0)!
+        let idBlock: @convention(block) (AnyObject) -> NSString = { _ in "AudioVideoModule" }
+        class_addMethod(modCls, NSSelectorFromString("identifier"), imp_implementationWithBlock(idBlock), "@16@0:8")
+        objc_registerClassPair(modCls)
+        let modInstance = (modCls as! NSObject.Type).init()
+        let objcItem = FakeObjCSelectorStatusItem(module: modInstance)
+        bar.items = [objcItem]
+        coord.sync(suppressedNames: Set(["AudioVideoModule"]))
+        check(objcItem._hideFromBar().boolValue, "objcModuleAndIdentifierSelectorsMatched")
     }
 
     static func testRealSystemStatusBarPointerArray() {
@@ -163,6 +198,13 @@ private final class FakeStatusBar: NSObject {
 
         coord.sync(suppressedNames: [])
         check(!realIsHiddenFromBar(item), "realSystemStatusBarRestoresItem")
+
+        let lateReal = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        defer { NSStatusBar.system.removeStatusItem(lateReal) }
+        coord.sync(suppressedNames: Set([MenuBarCoordinator.timerAutosaveName]))
+        check(!realIsHiddenFromBar(lateReal), "realSystemStatusBarUnnamedNotHidden")
+        lateReal.autosaveName = MenuBarCoordinator.timerAutosaveName
+        check(realIsHiddenFromBar(lateReal), "realSystemStatusBarLateAutosaveSuppressedImmediately")
     }
 
     static func testMenuBarHostABICompatibility() {

@@ -28,14 +28,16 @@ enum NowPlayingTests {
     @MainActor static func rowHeights() {
         func height<V: View>(_ v: V) -> CGFloat { NSHostingController(rootView: v).sizeThatFits(in: CGSize(width: 500, height: 500)).height }
         let label = height(Text("0:00").font(.caption2.weight(.medium).monospacedDigit()))
-        let glyph = max(height(Image(systemName: "play.fill").font(.system(size: 30))),
-                        height(Image(systemName: "pause.fill").font(.system(size: 30))))
+        // 27.3 sub_2a15fa7ac: center control uses "stop.fill" (32 x 28 @ 30 pt), side controls use
+        // "30.arrow.trianglehead.clockwise" (28 x 31 @ 24 pt); HStack height is max(28, 31) = 31.
+        let glyph = max(height(Image(systemName: NowPlayingMetrics.sizingSymbol("stop.fill")).font(.system(size: 30))),
+                        height(Image(systemName: NowPlayingMetrics.sizingSymbol("backward.fill")).font(.system(size: 24))))
         // SwiftUI on macOS 26 makes the caption2 label line 15 tall; the footage fits 13 (drlYGnbWurM 775.9 s: track
         // centre 84, arrows 113...129, bottom 151.8 for margins 16 and artwork 50), so the row is 2 shorter than it.
         ok(NowPlayingMetrics.timelineRow == 13 && label - NowPlayingMetrics.timelineRow == 2,
            "timelineRowFootage (\(NowPlayingMetrics.timelineRow) vs label \(label))")
-        ok(NowPlayingMetrics.controlsRow == glyph, "controlsRowIsGlyphHeight (\(NowPlayingMetrics.controlsRow) vs \(glyph))")
-        let sum = 16 + 50 + 12 + 13 + 15 + glyph + 16   // 151 (footage 151.8, Apple's image 151.2)
+        ok(NowPlayingMetrics.controlsRow == glyph && glyph == 31, "controlsRowIsGlyphHeight (\(NowPlayingMetrics.controlsRow) vs \(glyph))")
+        let sum = 16 + 50 + 12 + 13 + 15 + glyph + 16   // 153
         ok(NowPlayingMetrics.expandedHeight == sum, "expandedHeightFromRows (\(NowPlayingMetrics.expandedHeight) vs \(sum))")
         // Metadata lines are 16 apart in the footage (baseline pitch 15.8 in drlYGnbWurM 775.9 s, 15.4 in Apple's image);
         // SwiftUI on macOS 26 lays a 13 pt line out 18 tall with the glyphs at its top, so a 16 pt top-aligned frame
@@ -142,8 +144,12 @@ enum NowPlayingTests {
                                             artwork: nil), isPlaying: false, bundleID: nil))
         let track = M.trackFrame(duration: 200)
         ok(track.minX > M.margin && track.maxX < M.expandedWidth - M.margin && track.height == 10, "trackFrame")
-        ok(M.timelineHit(CGPoint(x: track.midX, y: track.midY)), "timelineHit")
-        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY + 30)), "timelineMissBelow")
+        ok(M.timelineHit(CGPoint(x: track.midX, y: track.midY), duration: 200), "timelineHit")
+        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY + 30), duration: 200), "timelineMissBelow")
+        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY), duration: nil), "timelineNilDurationDoesNotSwallow")
+        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY), duration: 0), "timelineZeroDurationDoesNotSwallow")
+        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY), duration: -5), "timelineNegativeDurationDoesNotSwallow")
+        ok(!M.timelineHit(CGPoint(x: track.midX, y: track.midY), duration: .nan), "timelineNaNDurationDoesNotSwallow")
         m.beginScrub(x: 100, now: t0)
         ok(near(m.scrub ?? -1, 0.25), "scrubStartsAtCurrentProgress")
         m.moveScrub(x: 100 + track.width * 0.25)
@@ -154,6 +160,38 @@ enum NowPlayingTests {
         let seek = m.endScrub(now: t0)
         ok(near(seek ?? -1, 100) && m.scrub == nil, "scrubCommitsOnRelease")
         ok(near(m.info?.elapsed(at: t0.addingTimeInterval(5)) ?? -1, 100), "optimisticElapsedAfterSeek")
+
+        // Scrubbing while paused, track change mid-scrub, cancelScrub, and unseekable tracks.
+        m.beginScrub(x: 100, now: t0)
+        m.update(.init(info: NowPlayingInfo(title: "b", artist: nil, duration: 150, elapsed: 0, rate: 1, timestamp: t0, artwork: nil),
+                       isPlaying: true, bundleID: nil))
+        ok(m.scrub == nil && m.endScrub(now: t0) == nil, "trackChangeCancelsScrub")
+        m.beginScrub(x: 100, now: t0)
+        m.moveScrub(x: 100 + track.width * 0.2)
+        m.cancelScrub()
+        ok(m.scrub == nil && near(m.info?.elapsed ?? -1, 0), "cancelScrubDoesNotMutateElapsed")
+        m.update(.init(info: NowPlayingInfo(title: "live", artist: nil, duration: nil, elapsed: 42, rate: 1, timestamp: t0, artwork: nil),
+                       isPlaying: true, bundleID: nil))
+        m.beginScrub(x: 100, now: t0)
+        ok(m.scrub == nil && m.endScrub(now: t0) == nil, "nilDurationIgnoresScrub")
+        ok(M.labelWidths(duration: -10) == M.labelWidths(duration: 0), "labelWidthsClampsNegativeDuration")
+        ok(M.labelWidths(duration: .nan) == M.labelWidths(duration: 0), "labelWidthsSafeOnNaN")
+        MainActor.assumeIsolated { unseekableExpandedRendersCleanly() }
+    }
+
+    @MainActor static func unseekableExpandedRendersCleanly() {
+        for dur in [nil, Optional(0.0), Optional(-5.0), Optional(Double.nan)] {
+            let m = NowPlayingModel()
+            m.update(.init(info: NowPlayingInfo(title: "Live Radio", artist: "Station", duration: dur, elapsed: 42,
+                                                rate: 1, timestamp: Date(), artwork: nil),
+                           isPlaying: true, bundleID: "com.apple.Safari"))
+            let view = NowPlayingExpanded(model: m)
+            let fit = NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: 500, height: 500))
+            ok(fit.width == NowPlayingMetrics.expandedWidth && fit.height == NowPlayingMetrics.expandedHeight,
+               "unseekableExpandedLayout(\(String(describing: dur)) -> \(fit))")
+            let img = ImageRenderer(content: view).cgImage
+            ok(img != nil, "unseekableExpandedRenders(\(String(describing: dur)))")
+        }
     }
 
     /// TransportControlDefaultStyle 0x2a163f3f4 / 0x2a163f6f8: press scale 0.8, highlight circle 1.5 / 1.75.
@@ -167,8 +205,65 @@ enum NowPlayingTests {
         ok(m.release() == .nextTrack && m.pressed == nil && m.skipCount[.nextTrack] == 1, "releaseFiresAndBounces")
         ok(m.release() == nil, "releaseWithoutPress")
 
+        // Waveform rapid toggle should ramp smoothly from current amplitude instead of jumping to 1.0.
+        let wm = NowPlayingModel()
+        wm.update(.init(info: NowPlayingInfo(title: "a", artist: nil, duration: 100, elapsed: 0, rate: 1, timestamp: Date(), artwork: nil),
+                        isPlaying: true, bundleID: nil))
+        let midRamp = wm.waveformAmplitude(at: wm.playChange.addingTimeInterval(0.05))
+        ok(midRamp > 0 && midRamp < 0.5, "waveformRampsUp(\(midRamp))")
+        wm.update(.init(info: NowPlayingInfo(title: "a", artist: nil, duration: 100, elapsed: 0, rate: 0, timestamp: Date(), artwork: nil),
+                        isPlaying: false, bundleID: nil))
+        let atToggle = wm.waveformAmplitude(at: wm.playChange)
+        ok(atToggle < 0.5, "waveformRapidToggleNoJump(\(atToggle))")
+
+        // Stale artwork carryover must stay within same bundleID & track.
+        let prev = NowPlayingSource.State(
+            info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 10, rate: 1, timestamp: Date(), artwork: Data([9])),
+            isPlaying: true, bundleID: "com.apple.Music"
+        )
+        let sameApp = NowPlayingSource.resolveState(
+            info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 12, rate: 1, timestamp: Date(), artwork: nil),
+            isPlaying: true, bundleID: "com.apple.Music", previous: prev
+        )
+        ok(sameApp.info?.artwork == Data([9]), "artworkCarryOverSameTrackAndApp")
+        let otherApp = NowPlayingSource.resolveState(
+            info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 12, rate: 1, timestamp: Date(), artwork: nil),
+            isPlaying: true, bundleID: "com.apple.Safari", previous: prev
+        )
+        ok(otherApp.info?.artwork == nil, "noArtworkCarryOverAcrossApps")
+
         packages()
         flip()
+        MainActor.assumeIsolated { transportBoxesConstantAcrossPlayPause() }
+    }
+
+    @MainActor static func transportBoxesConstantAcrossPlayPause() {
+        let model = NowPlayingModel()
+        func packageBoxes(playing: Bool) -> [CGSize] {
+            model.update(.init(info: NowPlayingInfo(title: "T", artist: "A", duration: 180, elapsed: 30, rate: playing ? 1 : 0,
+                                                    timestamp: Date(), artwork: nil),
+                               isPlaying: playing, bundleID: "com.apple.Music"))
+            let hc = NSHostingController(rootView: NowPlayingExpanded(model: model))
+            hc.view.frame = NSRect(origin: .zero, size: CGSize(width: NowPlayingMetrics.expandedWidth,
+                                                                height: NowPlayingMetrics.expandedHeight))
+            hc.view.layoutSubtreeIfNeeded()
+            var boxes: [CGSize] = []
+            func walk(_ v: NSView) {
+                if v is PackageHostView { boxes.append(v.frame.size) }
+                v.subviews.forEach(walk)
+            }
+            walk(hc.view)
+            return boxes
+        }
+        let playingBoxes = packageBoxes(playing: true)
+        let pausedBoxes = packageBoxes(playing: false)
+        ok(playingBoxes.count == 3 && playingBoxes == pausedBoxes, "packageBoxesUnchangedOnPlayPause(\(playingBoxes) vs \(pausedBoxes))")
+        if playingBoxes.count == 3 {
+            ok(playingBoxes[0] == CGSize(width: 28, height: 31)
+               && playingBoxes[1] == CGSize(width: 32, height: 28)
+               && playingBoxes[2] == CGSize(width: 28, height: 31),
+               "packageBoxesMatch27_3SizingSymbols(\(playingBoxes))")
+        }
     }
 
     /// FlippingArtworkView (27.3): AnimatableFlipRotation 0x2a160de78 / 0x2a160da34, FlipModel.reactTo / flipEdge
@@ -318,6 +413,12 @@ enum NowPlayingTests {
         var fast = i; fast.rate = 2
         ok(near(fast.elapsed(at: t0.addingTimeInterval(5)), 20), "elapsedUsesRate")
         ok(near(i.progress(at: t0.addingTimeInterval(40)), 0.5), "progress")
+        // Negative elapsed, future timestamp, and non-positive duration edge cases.
+        let neg = NowPlayingInfo(title: "n", artist: nil, duration: 100, elapsed: -10, rate: 0, timestamp: t0, artwork: nil)
+        ok(neg.elapsed(at: t0) == 0 && neg.progress(at: t0) == 0, "negativeElapsedClamped")
+        ok(near(i.elapsed(at: t0.addingTimeInterval(-20)), 10), "futureTimestampDoesNotRewind")
+        let negDur = NowPlayingInfo(title: "nd", artist: nil, duration: -5, elapsed: 12, rate: 1, timestamp: t0, artwork: nil)
+        ok(near(negDur.elapsed(at: t0.addingTimeInterval(3)), 15) && negDur.progress(at: t0) == 0, "nonPositiveDurationDoesNotClampNegative")
     }
 
     static func timeLabels() {
@@ -326,6 +427,7 @@ enum NowPlayingTests {
         ok(NowPlayingInfo.label(3725) == "1:02:05", "labelHours")
         // Remaining time uses U+2212: the dash is 5.6 pt wide at caption2 in drlYGnbWurM 775.9 s (a hyphen is ~3).
         ok(NowPlayingInfo.label(-198) == "\u{2212}3:18", "labelRemaining")
+        ok(NowPlayingInfo.label(.nan) == "0:00" && NowPlayingInfo.label(.infinity) == "0:00", "labelNonFiniteSafe")
     }
 
     static func presence() {
@@ -423,18 +525,26 @@ enum NowPlayingTests {
         ok(NowPlayingMetrics.expandedWidth == 286, "expandedWidth")
         let h = NowPlayingMetrics.expandedHeight
         ok(h > 91 && h <= 160, "expandedHeightInHIGRange (\(h))")
-        // Controls row y = 16 + 50 + 12 + 15 + 15 = 108...137. Each TransportControl is as wide as its glyph (a hidden
-        // Image sizes it), spaced 45: centers are glyph-width dependent, the row is centered in 286.
+        // 27.3 sub_2a15fa7ac: constant hidden sizing symbols ("stop.fill" 32 x 28 @ 30 pt;
+        // "30.arrow.trianglehead.clockwise" 28 x 31 @ 24 pt), spacing 45 -> constant centers 68 / 143 / 218.
+        ok(NowPlayingMetrics.sizingSymbol("play.fill") == "stop.fill"
+           && NowPlayingMetrics.sizingSymbol("pause.fill") == "stop.fill"
+           && NowPlayingMetrics.sizingSymbol("stop.fill") == "stop.fill"
+           && NowPlayingMetrics.sizingSymbol("backward.fill") == "30.arrow.trianglehead.clockwise"
+           && NowPlayingMetrics.sizingSymbol("forward.fill") == "30.arrow.trianglehead.clockwise"
+           && NowPlayingMetrics.sizingSymbol("15.arrow.trianglehead.counterclockwise") == "30.arrow.trianglehead.clockwise"
+           && NowPlayingMetrics.sizingSymbol("music.note") == "music.note",
+           "sub_2a15fa7acSizingSymbols")
         let y = 121.0
         for playing in [true, false] {
             let c = NowPlayingMetrics.controlCenters(isPlaying: playing)
-            let side = NowPlayingMetrics.glyphWidth(NowPlayingMetrics.playPauseSymbol(playing), NowPlayingMetrics.centerControlFont) / 2
-                + NowPlayingMetrics.controlSpacing + NowPlayingMetrics.glyphWidth("backward.fill", NowPlayingMetrics.controlFont) / 2
-            ok(near(c[1], 143) && near(c[0] + c[2], 286) && near(c[2] - c[1], side), "controlCentersFromGlyphs(\(playing))")
+            ok(near(c[0], 68) && near(c[1], 143) && near(c[2], 218), "constantControlCenters(\(playing) -> \(c))")
             ok(NowPlayingMetrics.control(at: CGPoint(x: c[1], y: y), isPlaying: playing) == .togglePlayPause, "hitPlayPause(\(playing))")
             ok(NowPlayingMetrics.control(at: CGPoint(x: c[0], y: y), isPlaying: playing) == .previousTrack, "hitPrevious(\(playing))")
             ok(NowPlayingMetrics.control(at: CGPoint(x: c[2], y: y), isPlaying: playing) == .nextTrack, "hitNext(\(playing))")
         }
+        ok(NowPlayingMetrics.controlCenters(isPlaying: true) == NowPlayingMetrics.controlCenters(isPlaying: false),
+           "playPauseNeverShiftsButtons")
         ok(NowPlayingMetrics.glyphWidth("backward.fill", 24) > 24, "glyphWiderThanPointSize")
         ok(NowPlayingMetrics.control(at: CGPoint(x: 143, y: 30), isPlaying: true) == nil, "hitOutsideControls")
         ok(NowPlayingMetrics.control(at: CGPoint(x: 20, y: y), isPlaying: true) == nil, "hitBesideControls")

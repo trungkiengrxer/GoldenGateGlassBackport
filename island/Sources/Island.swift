@@ -347,8 +347,12 @@ final class IslandPanel: NSPanel {
     /// Privacy indicator dot, fixed on screen at the sensor's maxX + 6 (WindowServer draws it there on 27.3).
     private let privacyDot = CALayer()
     private var privacyDiameter: CGFloat
+    private var privacyKind: PrivacyIndicatorKind?
+    private var privacyFadingOut = false
     private let captureView: NSVisualEffectView
     private var privacyExit: DispatchWorkItem?
+    private var appearanceObservation: NSKeyValueObservation?
+    private var accessibilityObserver: NSObjectProtocol?
     private var link: CADisplayLink!
     private var lastTimestamp: CFTimeInterval?
     let displayID: CGDirectDisplayID
@@ -453,8 +457,25 @@ final class IslandPanel: NSPanel {
         link = island.displayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
         link.isPaused = true
+        appearanceObservation = NSApp?.observe(\.effectiveAppearance, options: []) { [weak self] _, _ in
+            if Thread.isMainThread { self?.refreshPrivacyIndicatorStyle() }
+            else { DispatchQueue.main.async { self?.refreshPrivacyIndicatorStyle() } }
+        }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshPrivacyIndicatorStyle()
+        }
         hidden = idleHidden(.inert, showWhenIdle: showsIdlePill(), settled: true)
         render(animator.current)
+    }
+
+    deinit {
+        appearanceObservation?.invalidate()
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     /// Updates frame, geometry, filter scale, and indicator density when display resolution/arrangement changes.
@@ -666,16 +687,18 @@ final class IslandPanel: NSPanel {
             return
         }
         let appearing = geometry.privacyIndicatorDiameter == 0
+        let cancellingExit = privacyFadingOut
+        privacyFadingOut = false
+        privacyKind = kind
         geometry.privacyIndicatorDiameter = privacyDiameter
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Context.appearance is the menu bar's appearance; the app's effective appearance stands in for it [I].
-        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        PrivacyIndicatorMetrics.style(privacyDot, kind: kind, diameter: privacyDiameter, dark: dark,
-                                      differentiateWithoutColor: NSWorkspace.shared.accessibilityDisplayShouldDifferentiateWithoutColor)
+        applyPrivacyDotStyle(kind: kind)
         if let c = geometry.privacyIndicatorCenter { privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY) }
-        privacyDot.removeAllAnimations()
-        privacyDot.opacity = 1
+        if appearing || cancellingExit {
+            privacyDot.removeAllAnimations()
+            privacyDot.opacity = 1
+        }
         if appearing { fadePrivacyDot(from: 0, to: 1, delay: PrivacyIndicatorMetrics.appearDelay, duration: PrivacyIndicatorMetrics.appearDuration) }
         CATransaction.commit()
         if appearing {
@@ -684,8 +707,26 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    private func applyPrivacyDotStyle(kind: PrivacyIndicatorKind) {
+        // Context.appearance is the menu bar's appearance; the app's effective appearance stands in for it [I].
+        let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        PrivacyIndicatorMetrics.style(privacyDot, kind: kind, diameter: privacyDiameter, dark: dark,
+                                      differentiateWithoutColor: NSWorkspace.shared.accessibilityDisplayShouldDifferentiateWithoutColor)
+    }
+
+    private func refreshPrivacyIndicatorStyle() {
+        guard let kind = privacyKind, geometry.privacyIndicatorDiameter > 0, !privacyFadingOut else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyPrivacyDotStyle(kind: kind)
+        CATransaction.commit()
+    }
+
     private func removePrivacyIndicator() {
         privacyExit = nil
+        privacyKind = nil
+        privacyFadingOut = true
         geometry.privacyIndicatorDiameter = 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)

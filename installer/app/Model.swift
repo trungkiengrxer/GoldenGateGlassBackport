@@ -144,7 +144,7 @@ enum EffectGroup: String, CaseIterable, Identifiable {
 let islandEffects = [
     Effect(key: "island", title: "Dynamic Island", detail: "Show the macOS 27 Dynamic Island in Control Center.", defaultOn: true),
     Effect(key: "showWhenIdle", prefKey: "GGIsland.showWhenIdle", title: "Always Show When Idle", detail: "Keep the idle pill visible at the top of the screen when no activity is active.", defaultOn: false),
-    Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: true),
+    Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: false),
 ]
 
 var allEffects: [Effect] { effects + islandEffects }
@@ -307,6 +307,8 @@ func featureDisplayName(_ key: String, language: UILanguage = .english) -> Strin
     case ("timers", .vietnamese): return "Hẹn giờ Đồng hồ"
     case ("clock-alarm", .english): return "Clock Alarms"
     case ("clock-alarm", .vietnamese): return "Báo thức Đồng hồ"
+    case ("clock-stopwatch", .english): return "Clock Stopwatch"
+    case ("clock-stopwatch", .vietnamese): return "Bấm giờ Đồng hồ"
     case ("facetime-call", .english): return "FaceTime Calls"
     case ("facetime-call", .vietnamese): return "Cuộc gọi FaceTime"
     case ("now-playing", .english): return "Media Playback"

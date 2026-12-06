@@ -15,8 +15,9 @@ The ten builds 25F71, 25F80, 25F84, 25G72, 25G76, 25G83, 25G229, 25G241, 25G332 
 | `tools/cc-once.sh` | loads `GGIsland.dylib` into ControlCenter for one launch (`sudo launchctl debug`, then restart); `cc-once.sh restore` restarts it without the bridge. Nothing is installed |
 | `tests/tests.swift`, `tests/run-tests.sh` | window-free tests |
 | `Sources/ActivityWire.swift`, `ActivityRegistry.swift`, `ActivityServer.swift`, `LayerHostView.swift` | Island Activity API host side (CFMessagePort server, surface clamp, CALayerHost views) |
-| `Sources/TimerActivity.swift` | Clock Timer Live Activity (27.3 `ClockAngel` layout/metrics, checked `MobileTimer` `MTTimerManager` observer, in-process `ActivityRegistry` client; disable rolling digit transition with `defaults write -g GGIsland.timerNumericTransition -bool NO`) |
+| `Sources/TimerActivity.swift` | Clock Timer Live Activity (27.3 `ClockAngel` layout/metrics, checked `MobileTimer` `MTTimerManager` observer, in-process `ActivityRegistry` client; enable rolling digit transition with `defaults write -g GGIsland.timerNumericTransition -bool YES`) |
 | `Sources/AlarmActivity.swift` | Checked MobileTimer Alarm observer, distinct firing/snoozed state, occurrence-validated snooze/dismiss actions and local ClockAngel surfaces |
+| `Sources/StopwatchActivity.swift` | Clock Stopwatch Live Activity (27.3 `ClockAngel` layout/metrics/`StopwatchShape`, checked `MobileTimer` `MTStopwatchManager` observer/actions across 10 retained 26.x builds, Alarm > Timer > Stopwatch slot arbitration, fail-closed lock screen) |
 | `Sources/FaceTimeActivity.swift` | Checked TelephonyUtilities call observer and local InCallService surfaces; limited reconstructed expanded call card, separate from the generic AV panel |
 | `Sources/Focus.swift`, `FocusControls.swift` | Compact/expanded Focus content, installed system localization resources, checked native actions and release-matched controls |
 | `Sources/LockScreen.swift` | Lock screen support (27.3 `LockScreenStateObserver` state machine, lock-screen interaction/security policy, checked SkyLight space level 400 delegation) |

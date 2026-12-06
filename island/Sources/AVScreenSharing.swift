@@ -122,6 +122,24 @@ enum AVScreenSharingControls {
         } }
         return refresh(apps, streams: values, legacyBundleIDs: object(manager, "legacyStreamBundleIdentifiers") as? [String] ?? [])
     }
+    private static func streamBundleID(_ raw: NSObject) -> (id: String, bundleID: String)? {
+        guard let id = object(raw, "streamID") as? String, !id.isEmpty,
+              let bundleID = object(raw, "mainAppBundleID") as? String, !bundleID.isEmpty,
+              bundleID != "com.apple.screencaptureui",
+              bundleID != "com.apple.systemuiserver",
+              !bundleID.hasPrefix("/usr/sbin/screencapture.") else { return nil }
+        return (id, bundleID)
+    }
+    static var hasActiveSharing: Bool {
+        guard let manager else { return false }
+        return hasActiveSharing(
+            streams: object(manager, "streams") as? [NSObject] ?? [],
+            legacyBundleIDs: object(manager, "legacyStreamBundleIdentifiers") as? [String] ?? []
+        )
+    }
+    static func hasActiveSharing(streams values: [NSObject], legacyBundleIDs: [String] = []) -> Bool {
+        values.contains { streamBundleID($0) != nil } || !legacyBundleIDs.isEmpty
+    }
     static func refresh(_ apps: [AVAppState], streams values: [NSObject], legacyBundleIDs: [String] = []) -> [AVAppState] {
         var result = apps.map { app in
             var app = app
@@ -136,11 +154,7 @@ enum AVScreenSharingControls {
         }
         // 26.x can omit sharing-only applications from AudioVideoController.applications.
         for raw in values {
-            guard let id = object(raw, "streamID") as? String, !id.isEmpty,
-                  let bundleID = object(raw, "mainAppBundleID") as? String, !bundleID.isEmpty,
-                  bundleID != "com.apple.screencaptureui",
-                  bundleID != "com.apple.systemuiserver",
-                  !bundleID.hasPrefix("/usr/sbin/screencapture."),
+            guard let (id, bundleID) = streamBundleID(raw),
                   !result.contains(where: { $0.streams.contains(where: { $0.id == id && $0.bundleID == bundleID }) }) else { continue }
             let content: AVSharedContent
             if let filter = object(raw, "streamContentFilter") as? SCContentFilter {
@@ -208,25 +222,31 @@ final class AVScreenPreview: NSView {
     required init?(coder: NSCoder) { nil }
     override func layout() { super.layout(); display.frame = bounds }
     override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); display.frame = bounds }
-    func stop() {
+    func pause() {
         generation = UUID()
         if let preview, ggMethodFailure(type(of: preview), "stopWithCompletionHandler:", "v24@0:8@?16") == nil {
             let done: @convention(block) (NSObject?) -> Void = { _ in }
             preview.perform(NSSelectorFromString("stopWithCompletionHandler:"), with: unsafeBitCast(done, to: AnyObject.self))
         }
         preview = nil
-        stream = nil
         hasFrame = false
         display.removeFromSuperlayer()
         display = CALayer()
         display.frame = bounds
         layer?.addSublayer(display)
     }
+    func stop() {
+        stream = nil
+        pause()
+    }
+    func resume() {
+        startIfAttached()
+    }
     func show(_ stream: AVSharedStream) {
         if self.stream?.id == stream.id, self.stream?.bundleID == stream.bundleID, preview != nil { return }
-        stop()
+        pause()
         self.stream = stream
-        startIfAttached()
+        resume()
     }
     private func startIfAttached() {
         guard preview == nil, let stream, let window,
@@ -272,11 +292,7 @@ final class AVScreenPreview: NSView {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil {
-            let requested = stream
-            stop()
-            stream = requested
-        } else { startIfAttached() }
+        if window == nil { pause() } else { resume() }
     }
 }
 

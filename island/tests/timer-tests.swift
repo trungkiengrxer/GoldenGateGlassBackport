@@ -52,14 +52,21 @@ struct TimerTests {
         check(TimerMetrics.compactTrailingFontSize(hasHours: true) == 12, "compact trailing >=1h is 12pt")
         approx(TimerMetrics.tickInterval, 0.05, "tick interval 0.05s matches ClockAngel 0x100058f60")
 
+        final class EmptyDefaults: UserDefaults {
+            override func bool(forKey _: String) -> Bool { false }
+        }
+        check(!TimerMetrics.numericTransitionEnabled(EmptyDefaults()), "numeric transition disabled when unset")
+
         let suiteName = "gg.test.timer.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        check(TimerMetrics.numericTransitionEnabled(defaults), "numeric transition enabled by default")
-        defaults.set(false, forKey: TimerMetrics.numericTransitionKey)
-        check(!TimerMetrics.numericTransitionEnabled(defaults), "numeric transition can be disabled via UserDefaults")
+        // A suite inherits NSGlobalDomain, including a user's existing preference when set.
+        let globalDefault = UserDefaults.standard.bool(forKey: TimerMetrics.numericTransitionKey)
+        check(TimerMetrics.numericTransitionEnabled(defaults) == globalDefault, "numeric transition inherits global default")
         defaults.set(true, forKey: TimerMetrics.numericTransitionKey)
-        check(TimerMetrics.numericTransitionEnabled(defaults), "numeric transition can be re-enabled via UserDefaults")
+        check(TimerMetrics.numericTransitionEnabled(defaults), "numeric transition can be enabled via UserDefaults")
+        defaults.set(false, forKey: TimerMetrics.numericTransitionKey)
+        check(!TimerMetrics.numericTransitionEnabled(defaults), "numeric transition can be disabled again via UserDefaults")
     }
 
     // 2. Ring countdown progress fraction (0..1 clamped, running/paused/firing)

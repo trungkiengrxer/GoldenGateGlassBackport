@@ -27,6 +27,8 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-facetime-
 $b/alarm-facetime-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-obstruction-tests ${here:h}/Sources/*.swift(N) $here/alarm-obstruction-tests.swift
 $b/alarm-obstruction-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/stopwatch-tests ${here:h}/Sources/*.swift(N) $here/stopwatch-tests.swift
+$b/stopwatch-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lockscreen-tests ${here:h}/Sources/*.swift(N) $here/lockscreen-tests.swift
 $b/lockscreen-tests
 clang -arch x86_64 -dynamiclib -framework CoreFoundation -o $b/hosting-fault.dylib $here/hosting-fault.c

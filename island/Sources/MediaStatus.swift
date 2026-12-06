@@ -149,6 +149,7 @@ final class MediaStatusMonitor {
     private(set) var cameraBundles: [String] = []
     private(set) var microphoneBundles: [String] = []
     private(set) var screenBundles: [String] = []
+    private(set) var sharingBundles: [String] = []
     private(set) var hasSharingActivity = false
     private var nativeApplications: [AVAppState]?
     private var observers: [NSObjectProtocol] = []
@@ -225,15 +226,34 @@ final class MediaStatusMonitor {
         }
         let effectiveScreen = screen.filter { $0 != "com.apple.systemuiserver" || systemUIServerConfirmed }
         // Eligibility comes from AVFoundation, independently of the unfiltered privacy attributions.
-        let micWithModes = nativeApplications.map { apps in
-            apps.filter { $0.usesMicrophone && $0.microphone?.modes.isEmpty == false }.map(\.id).sorted()
-        } ?? Set(mic).filter { MicrophoneModes.supportsActivity(bundleID: $0) }.sorted()
+        let micWithModes = Self.microphoneBundlesWithModes(mic: mic, nativeApplications: nativeApplications)
+        let sharing = (nativeApplications ?? []).filter { !$0.streams.isEmpty || $0.isSharingViaLegacyAPI }.map(\.id).sorted()
         cameraBundles = camera
         microphoneBundles = micWithModes
         screenBundles = effectiveScreen
-        hasSharingActivity = nativeApplications?.contains { !$0.streams.isEmpty || $0.isSharingViaLegacyAPI } == true
+        sharingBundles = sharing
+        hasSharingActivity = !sharing.isEmpty
         onChange?(mediaActivities(camera: camera, mic: micWithModes, screen: effectiveScreen, sharing: hasSharingActivity),
                   privacyKinds(camera: camera, mic: mic, screen: screen, systemAudio: audio))
+    }
+
+    static func microphoneBundlesWithModes(
+        mic: [String],
+        nativeApplications: [AVAppState]?,
+        supportsActivity: (String) -> Bool = MicrophoneModes.supportsActivity(bundleID:)
+    ) -> [String] {
+        let activeMic = Set(mic)
+        guard !activeMic.isEmpty else { return [] }
+        guard let apps = nativeApplications else {
+            return activeMic.filter(supportsActivity).sorted()
+        }
+        let nativeByID = Dictionary(apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return activeMic.filter { id in
+            if let app = nativeByID[id] {
+                return app.usesMicrophone && app.microphone?.modes.isEmpty == false
+            }
+            return supportsActivity(id)
+        }.sorted()
     }
 
     /// Read identity and user-visible names from the same SystemStatus snapshot as the privacy dots.

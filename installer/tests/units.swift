@@ -51,7 +51,7 @@ enum ModelTests {
         check(Set(allEffects.map(\.key)).count == 18 && Set(allEffects.map(\.prefKey)).count == 18, "all 18 settings have unique keys and prefKeys")
         check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition"], "island settings use exact global defaults keys")
         check(!allEffects.contains { $0.key == "voiceMemosWaveform" }, "Voice Memos integration is not exposed as an app setting")
-        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle"], "only showWhenIdle is off by default among island settings")
+        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition"], "showWhenIdle and timerNumericTransition are off by default among island settings")
         check(effects.allSatisfy { $0.prefKey == "GGApp." + $0.key }, "existing effects keep GGApp prefix")
         check(!isIslandSubtoggleDisabled(key: "island", appOff: false, islandOn: false), "island master stays enabled when island is off")
         check(isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: false), "island sub-toggle disabled when island is off")
@@ -104,6 +104,7 @@ enum ModelTests {
         check(featureDisplayName("notification-suppression-dnd") == "AirDrop Notification Matching", "AirDrop notification matching has a readable name")
         check(featureDisplayName("keyboard-brightness") == "Keyboard Brightness", "keyboard brightness has a readable name")
         check(featureDisplayName("clock-alarm") == "Clock Alarms", "clock alarm has a readable name")
+        check(featureDisplayName("clock-stopwatch") == "Clock Stopwatch", "clock stopwatch has a readable name")
         check(featureDisplayName("facetime-call") == "FaceTime Calls", "FaceTime call has a readable name")
         check(featureDisplayName("focus-controls") == "Focus Controls", "focus controls has a readable name")
         check(featureDisplayName("futureFeature") == "Additional Feature", "unknown features never expose internal identifiers")
@@ -230,7 +231,7 @@ enum ModelTests {
         let nonEffectFeatureKeys = [
             "sidebarIcon", "searchField", "settingsMoof", "settingsToolbarStyle", "voiceMemosWaveform", "screenRecording",
             "coordinatedGlass", "constantAccessors", "glassShaders", "highlightSuppression", "osd-hooks", "banner-window",
-            "focus", "focus-controls", "media-status", "timers", "clock-alarm", "facetime-call", "now-playing",
+            "focus", "focus-controls", "media-status", "timers", "clock-alarm", "clock-stopwatch", "facetime-call", "now-playing",
             "now-playing-ca", "now-playing-colormatrix", "private-symbols", "display-brightness", "keyboard-brightness",
             "energy-mode", "lock-screen", "centerhud-hosting", "island-obstruction", "mission-control-policy",
             "keyline-backdrop", "client-layer-host", "menu-bar-suppression", "low-battery-notification",

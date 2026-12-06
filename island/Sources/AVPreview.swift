@@ -22,6 +22,7 @@ final class AVCameraPreview: NSView {
     private let display = AVSampleBufferDisplayLayer()
     private var receiver: NSObject?
     private var key: String?
+    private var requested: (camera: AVCameraState, bundleID: String)?
     private var generation = UUID()
     private var frameCount = 0
     var diagnostic: String { "receiver=\(receiver != nil) frames=\(frameCount) status=\(display.sampleBufferRenderer.status.rawValue) bounds=\(bounds) layer=\(display.frame) error=\(String(describing: display.sampleBufferRenderer.error))" }
@@ -38,17 +39,30 @@ final class AVCameraPreview: NSView {
         super.setFrameSize(newSize)
         display.frame = bounds
     }
-    func stop() {
+    func pause() {
         generation = UUID()
         receiver = nil
         key = nil
         frameCount = 0
         display.sampleBufferRenderer.flush(removingDisplayedImage: true)
     }
+    func stop() {
+        requested = nil
+        pause()
+    }
+    func resume() {
+        guard window != nil, receiver == nil, let (camera, bundleID) = requested else { return }
+        start(camera: camera, bundleID: bundleID)
+    }
     func show(camera: AVCameraState, bundleID: String) {
         let nextKey = "\(bundleID):\(camera.id):\(camera.frameSenderID ?? "")"
+        requested = (camera, bundleID)
         if key == nextKey, receiver != nil { return }
-        stop()
+        pause()
+        resume()
+    }
+    private func start(camera: AVCameraState, bundleID: String) {
+        let nextKey = "\(bundleID):\(camera.id):\(camera.frameSenderID ?? "")"
         guard let cls = NSClassFromString("CMCaptureFrameReceiver") as? NSObject.Type,
               ggMethodFailure(cls, "availableFrameSenderEndpointsByPID", "@16@0:8", classMethod: true) == nil,
               ggMethodFailure(cls, "initWithFrameSenderServerEndpoint:frameReceiverHandler:", "@32@0:8@16@?24") == nil,
@@ -98,7 +112,10 @@ final class AVCameraPreview: NSView {
             NSSelectorFromString("initWithFrameSenderServerEndpoint:frameReceiverHandler:"), endpoint, unsafeBitCast(block, to: AnyObject.self))?.takeRetainedValue()
         if receiver != nil { key = nextKey }
     }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { stop() } }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { pause() } else { resume() }
+    }
 }
 
 struct AVPreviewView: NSViewRepresentable {

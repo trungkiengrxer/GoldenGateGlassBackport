@@ -90,7 +90,7 @@ enum LockScreenPolicy {
         case .nowPlaying, .media:
             return true
         case .client:
-            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" { return true }
+            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" && activityKind != "stopwatch" { return true }
             return showLiveActivities && showsOnLockScreen
         }
     }
@@ -106,8 +106,8 @@ enum LockScreenPolicy {
         case .nowPlaying:
             return true
         case .client:
-            // ClockAngel also owns Alarm; the Timer exception must not grant new Alarm controls lock-screen access.
-            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" { return true }
+            // ClockAngel also owns Alarm and Stopwatch; the Timer exception must not grant their controls lock-screen access.
+            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" && activityKind != "stopwatch" { return true }
             return showLiveActivities && showsOnLockScreen && allowsLockScreenExpansion
         case .airDrop, .media:
             return false

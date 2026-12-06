@@ -547,6 +547,58 @@ def main():
             failures.append(f"{build}: wrong STMediaStatusDomain superclass")
         else:
             total += 1
+        # Clock Stopwatch (MobileTimer.framework): classes, methods/encodings, and 11 notification constants across 10 builds.
+        try:
+            mt = images["MobileTimer"]
+            for cls in ("MTStopwatchManager", "MTStopwatch", "MTMutableStopwatch"):
+                assert isinstance(mt.exports.get(f"_OBJC_CLASS_$_{cls}"), int), f"missing {cls}"
+                total += 1
+            sw_methods = (
+                ("-[MTStopwatchManager init]", "@16@0:8"),
+                ("-[MTStopwatchManager notificationCenter]", "@16@0:8"),
+                ("-[MTStopwatchManager getStopwatches]", "@16@0:8"),
+                ("-[MTStopwatchManager didPauseLapTimerForStopwatch:sender:]", "@32@0:8@16@24"),
+                ("-[MTStopwatchManager didResumeLapTimerForStopwatch:sender:]", "@32@0:8@16@24"),
+                ("-[MTStopwatchManager didLapLapTimerForStopwatch:sender:]", "@32@0:8@16@24"),
+                ("-[MTStopwatchManager didResetLapTimerForStopwatch:sender:]", "@32@0:8@16@24"),
+                ("-[MTStopwatch identifier]", "@16@0:8"),
+                ("-[MTStopwatch state]", "q16@0:8"),
+                ("-[MTStopwatch startDate]", "@16@0:8"),
+                ("-[MTStopwatch offset]", "d16@0:8"),
+                ("-[MTStopwatch currentInterval]", "d16@0:8"),
+                ("-[MTStopwatch previousLapsTotalInterval]", "d16@0:8"),
+                ("-[MTStopwatch laps]", "@16@0:8"),
+                ("-[MTStopwatch title]", "@16@0:8"),
+                ("-[MTStopwatch mutableCopyWithZone:]", "@24@0:8^{_NSZone=}16"),
+                ("-[MTStopwatch setState:]", "v24@0:8q16"),
+                ("-[MTStopwatch setStartDate:]", "v24@0:8@16"),
+                ("-[MTStopwatch setOffset:]", "v24@0:8d16"),
+                ("-[MTStopwatch setCurrentInterval:]", "v24@0:8d16"),
+                ("-[MTStopwatch setPreviousLapsTotalInterval:]", "v24@0:8d16"),
+                ("-[MTStopwatch setLaps:]", "v24@0:8@16"),
+            )
+            for mname, enc in sw_methods:
+                imp = mt.named_methods.get(mname)
+                assert isinstance(imp, int), f"missing method {mname}"
+                assert enc in mt.types.get(imp, set()), f"method encoding {mname}: {mt.types.get(imp)} != {enc}"
+                total += 1
+            sw_notifs = (
+                "MTStopwatchManagerStopwatchCreated", "MTStopwatchManagerStopwatchUpdated",
+                "MTStopwatchManagerStopwatchDeleted", "MTStopwatchManagerStateReset",
+                "MTStopwatchManagerDidStartLapTimer", "MTStopwatchManagerDidPauseLapTimer",
+                "MTStopwatchManagerDidResumeLapTimer", "MTStopwatchManagerDidLapLapTimer",
+                "MTStopwatchManagerDidResetLapTimer", "MTStopwatchManagerLapAdded",
+                "MTStopwatchManagerDidClearAllLaps",
+            )
+            for sym in sw_notifs:
+                addr = mt.exports.get("_" + sym)
+                assert isinstance(addr, int), f"missing {sym}"
+                cf = mt.pointer(addr)
+                assert mt.cstring(mt.pointer(cf + 16)) == sym, f"wrong CFString literal for {sym}"
+                total += 1
+            print(f"OK   offline.{build}.clock-stopwatch=on")
+        except (AssertionError, ValueError, KeyError) as error:
+            failures.append(f"{build} clock-stopwatch: {error}")
         # A byte mutation of a real image must fail its owning check without changing an independent image.
         row = next(row for row in selected if row["name"] == "DisplayServicesGetBrightness")
         image = images["DisplayServices"]

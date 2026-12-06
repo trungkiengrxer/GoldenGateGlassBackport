@@ -111,6 +111,43 @@ private final class AttributionSnapshot: NSObject {
            "av.rawPrivacyAttributionDoesNotInventSharingStream")
         ok(effectiveMediaActivities([.screenRecording, .av(.sharingContent)], clientBundles: ["com.apple.screencaptureui"])
            == [.av(.sharingContent)], "av.nativeRecordingClientReplacesFallbackOnly")
+
+        let nativeMicApp = AVAppState(id: "test.existing", name: "Existing", cameras: [],
+                                      microphone: AVMicrophoneState(modes: [.standard], unsupported: [], selected: .standard),
+                                      usesMicrophone: true)
+        let nativeNoModesApp = AVAppState(id: "test.nomodes", name: "NoModes", cameras: [],
+                                          microphone: nil, usesMicrophone: true)
+        ok(MediaStatusMonitor.microphoneBundlesWithModes(mic: [], nativeApplications: [nativeMicApp], supportsActivity: { _ in true }).isEmpty,
+           "av.emptyMicClearsStaleNativeApplications")
+        ok(MediaStatusMonitor.microphoneBundlesWithModes(mic: ["test.existing", "test.new", "test.nomodes"],
+                                                         nativeApplications: [nativeMicApp, nativeNoModesApp],
+                                                         supportsActivity: { $0 == "test.new" || $0 == "test.nomodes" })
+           == ["test.existing", "test.new"],
+           "av.micFallsBackImmediatelyForNewBundleWhileRespectingNative")
+
+        let ftActivity = ClientActivity(token: 1, pid: 10, bundleID: "com.apple.FaceTime", activityID: "ft", kind: "call",
+                                        priority: .high, surfaces: [:], order: 0, hidesAttachedAVModule: true)
+        ok(shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [], activeAVBundles: ["com.apple.FaceTime"]),
+           "av.hidesAttachedModuleForOwnBundle")
+        ok(!shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [], activeAVBundles: ["com.apple.PhotoBooth"]),
+           "av.preservesAttachedModuleForOtherBundle")
+        ok(!shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [],
+                                        activeAVBundles: ["com.apple.FaceTime", "com.apple.PhotoBooth"]),
+           "av.preservesAttachedModuleWhenMixedBundlesActive")
+        ok(!shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [ftActivity.id],
+                                        activeAVBundles: ["com.apple.FaceTime"]),
+           "av.preservesAttachedModuleWhenClientSwipeHidden")
+        ok(!shouldHideAttachedAVModule(activities: [ftActivity], hiddenClientIDs: [], activeAVBundles: []),
+           "av.doesNotHideWhenNoActiveAVBundles")
+
+        let countdownRec = ClientActivity(token: 2, pid: 11, bundleID: "com.apple.screencaptureui", activityID: "sr",
+                                          kind: "screenRecording", priority: .high,
+                                          surfaces: [.compactTrailing: ActivitySurface(contextID: 1, width: 16, height: 34)], order: 1)
+        let activeRec = ClientActivity(token: 2, pid: 11, bundleID: "com.apple.screencaptureui", activityID: "sr",
+                                       kind: "screenRecording", priority: .high,
+                                       surfaces: [.compactTrailing: ActivitySurface(contextID: 1, width: 0, height: 34)], order: 1)
+        ok(!isCompactScreenRecordingActivity(countdownRec) && isCompactScreenRecordingActivity(activeRec),
+           "recording.countdownDoesNotTriggerStopTip")
     }
 
     static func attributionSnapshot() {
@@ -596,6 +633,33 @@ private final class AttributionSnapshot: NSObject {
             ok(dot != nil && dot!.zPosition > contentDepth,
                "privacy.cameraAboveOpaqueExpandedContent")
             panel.close()
+
+            let animPanel = IslandPanel(screen: screen)
+            let savedAppearance = NSApp.appearance
+            NSApp.appearance = NSAppearance(named: .aqua)
+            animPanel.setPrivacyIndicators([.microphone])
+            let privacyLayer = animPanel.contentView?.layer?.sublayers?.last
+            let hadFade = privacyLayer?.animation(forKey: "fade") != nil
+            animPanel.setPrivacyIndicators([.camera])
+            let keptFade = privacyLayer?.animation(forKey: "fade") != nil
+            let lightRGB = PrivacyIndicatorKind.camera.rgb(dark: false)
+            let lightColor = privacyLayer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }
+            let isLightGreen = lightColor.map {
+                abs($0.redComponent - CGFloat(lightRGB.r) / 255) < 0.02
+                && abs($0.greenComponent - CGFloat(lightRGB.g) / 255) < 0.02
+            } ?? false
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            let darkRGB = PrivacyIndicatorKind.camera.rgb(dark: true)
+            let darkColor = privacyLayer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }
+            let isDarkGreen = darkColor.map {
+                abs($0.redComponent - CGFloat(darkRGB.r) / 255) < 0.02
+                && abs($0.greenComponent - CGFloat(darkRGB.g) / 255) < 0.02
+            } ?? false
+            let stillHasFade = privacyLayer?.animation(forKey: "fade") != nil
+            NSApp.appearance = savedAppearance
+            ok(hadFade && keptFade, "privacy.updatePreservesFadeInAnimation")
+            ok(isLightGreen && isDarkGreen && stillHasFade, "privacy.appearanceChangeRefreshesDotWithoutCancellingFade")
+            animPanel.close()
         } else { ok(false, "privacy.cameraAboveOpaqueExpandedContent.noScreen") }
     }
 

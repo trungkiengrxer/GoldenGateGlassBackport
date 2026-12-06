@@ -230,13 +230,17 @@ final class PackageHostView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    override var intrinsicContentSize: NSSize { box }
+
     func apply(state: String, box: CGSize, flipped: Bool) {
         if state != current {
             glyph?.setState(state, animated: current != nil)
             current = state
         }
+        guard self.box != box || mirrored != flipped else { return }
         self.box = box
         mirrored = flipped
+        invalidateIntrinsicContentSize()
         needsLayout = true
     }
 

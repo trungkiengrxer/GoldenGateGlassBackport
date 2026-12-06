@@ -1,5 +1,15 @@
 import AppKit
 
+private final class FakeHiderStatusItem: NSObject {
+    var hidden = false
+    @objc func _setHidden(_ flag: Bool) { hidden = flag }
+    @objc func _isHidden() -> Bool { hidden }
+}
+
+private final class FakeHiderSession: NSObject {
+    @objc var statusItem: FakeHiderStatusItem? = FakeHiderStatusItem()
+}
+
 private var failures = 0
 private func check(_ value: Bool, _ name: String) {
     print("\(value ? "OK  " : "FAIL") screenRecordingRender.\(name)")
@@ -102,6 +112,27 @@ private func check(_ value: Bool, _ name: String) {
         let minimalLabel = minimal.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }
         check(minimalLabel?.font?.pointSize == 10, "countdownMinimalFontIs10pt")
         check(minimal.intrinsicContentSize.width == 17, "minimalMatchesNativeWidth")
+
+        check(!shouldHideScreenshotStatusItem(state: .countdown(remaining: 3, total: 5), hasActivity: true, hostMode: .compact),
+              "countdownDoesNotHideStatusItem")
+        check(shouldHideScreenshotStatusItem(state: .recording(elapsed: 1), hasActivity: true, hostMode: .compact),
+              "recordingHidesStatusItemInCompact")
+        check(!shouldHideScreenshotStatusItem(state: .recording(elapsed: 1), hasActivity: true, hostMode: .hidden),
+              "swipeHiddenRecordingRestoresStatusItem")
+        check(shouldHideScreenshotStatusItem(state: .recording(elapsed: 1), hasActivity: true, hostMode: .expanded),
+              "expandedRecordingHidesStatusItem")
+        let session = FakeHiderSession()
+        let hider = ScreenshotStatusItemHider(statusItemClass: FakeHiderStatusItem.self)
+        let recState = ScreenshotState.recording(elapsed: 5)
+        let activeCompact = shouldHideScreenshotStatusItem(state: recState, hasActivity: true, hostMode: .compact)
+        hider.update(session: activeCompact ? session : nil, active: activeCompact)
+        check(session.statusItem?.hidden == true, "hiderHidesOnCompactRecording")
+        let activeHidden = shouldHideScreenshotStatusItem(state: recState, hasActivity: true, hostMode: .hidden)
+        hider.update(session: activeHidden ? session : nil, active: activeHidden)
+        check(session.statusItem?.hidden == false, "hiderRestoresOnSwipeHide")
+        let activeReShown = shouldHideScreenshotStatusItem(state: recState, hasActivity: true, hostMode: .minimal)
+        hider.update(session: activeReShown ? session : nil, active: activeReShown)
+        check(session.statusItem?.hidden == true, "hiderReHidesOnSwipeReveal")
         exit(failures == 0 ? 0 : 1)
     }
 }

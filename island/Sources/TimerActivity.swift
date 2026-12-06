@@ -87,10 +87,10 @@ enum TimerMetrics {
     static let numericTransitionDuration: Double = 0.5     // ClockAngel RunningCountdownView 0x10005910c [V]
     static let numericTransitionKey = "GGIsland.timerNumericTransition"
 
-    /// Enables `.contentTransition(.numericText(countsDown: true))` on countdown digits (default true; disable with
-    /// `defaults write -g GGIsland.timerNumericTransition -bool NO` for 27.3 ClockAngel's instant tick).
+    /// Enables `.contentTransition(.numericText(countsDown: true))` on countdown digits (default false, matching
+    /// 27.3 ClockAngel's instant tick; enable with `defaults write -g GGIsland.timerNumericTransition -bool YES`).
     static func numericTransitionEnabled(_ d: UserDefaults = .standard) -> Bool {
-        d.object(forKey: numericTransitionKey) == nil ? true : d.bool(forKey: numericTransitionKey)
+        d.bool(forKey: numericTransitionKey)
     }
 
     /// Countdown string matching Clock.app 26.6 (`_round` 0x100025cc2) and ClockAngel 27.3 (`fcvtau`/`frinta`
@@ -512,6 +512,7 @@ final class TimerActivityClient {
     private let expandedView: NSHostingView<TimerExpandedView>
 
     var onAutoExpand: ((String) -> Void)?
+    var onPresenceChange: ((Bool) -> Void)?
 
     var activityID: String? { token > 0 ? "\(token)/\(Self.rawActivityID)" : nil }
 
@@ -647,10 +648,13 @@ final class TimerActivityClient {
                 updateTicking()
                 _ = registry.handle(ActivityMessage.end.rawValue,
                                     encodeActivity(EndRequest(token: token, activityID: Self.rawActivityID, dismissAfter: 0)))
+                onPresenceChange?(false)
             }
             return
         }
         let now = Date()
+        let becameActive = !active
+        if becameActive { onPresenceChange?(true) }
         let becameFiring = snap.phase == .firing && lastPhase != .firing
         let priorityChanged = (lastPhase == .firing) != (snap.phase == .firing)
         lastPhase = snap.phase

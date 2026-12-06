@@ -318,13 +318,13 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(adjunctBesideExpanded(expanded: .nowPlaying, elements: [.client(ordAct.id), .nowPlaying],
                                      consequentialClientIDs: conseq) == nil,
                "ordinaryClientStillRecombinesBesideExpanded")
-        expect(shouldShowStopRecordingTip(alreadyShown: false, isCompactScreenRecording: true)
-               && !shouldShowStopRecordingTip(alreadyShown: true, isCompactScreenRecording: true)
-               && !shouldShowStopRecordingTip(alreadyShown: false, isCompactScreenRecording: false),
-               "stopRecordingTipShowsOnceOnCompact")
-        expect(stopRecordingTipText(language: "en") == "Click to stop screen recording"
-               && !stopRecordingTipText(language: "vi").isEmpty,
-               "stopRecordingTipText")
+        expect(shouldShowScreenRecordingTip(alreadyShown: false, isCompactScreenRecording: true)
+               && !shouldShowScreenRecordingTip(alreadyShown: true, isCompactScreenRecording: true)
+               && !shouldShowScreenRecordingTip(alreadyShown: false, isCompactScreenRecording: false),
+               "screenRecordingTipShowsOnceOnCompact")
+        expect(screenRecordingTipText(language: "en") == "Click to stop screen recording"
+               && !screenRecordingTipText(language: "vi").isEmpty,
+               "screenRecordingTipText")
         // The user-expanded element outranks the split while it is still present.
         expect(userExpandedElement(airDrop: false, airDropExpanded: false, media: [.screenRecording, .av(.mic)],
                                    mediaExpanded: .screenRecording, nowPlayingExpanded: false) == .media(.screenRecording),

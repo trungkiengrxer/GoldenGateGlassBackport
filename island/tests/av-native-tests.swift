@@ -136,6 +136,11 @@ private final class RawSharedStream: NSObject {
         check(AVScreenSharingControls.match(shared[0].streams[0], in: [rawStream]) == nil, "missingMainApplicationIdentityFailsClosed")
         check(AVScreenSharingControls.refresh([], streams: [rawStream]).isEmpty, "missingMainAppDoesNotCreateHelperTab")
         rawStream.mainAppBundleID = "com.apple.FaceTime"
+        check(AVScreenSharingControls.hasActiveSharing(streams: [rawStream], legacyBundleIDs: []), "hasActiveSharingDetectsNativeStream")
+        check(AVScreenSharingControls.hasActiveSharing(streams: [], legacyBundleIDs: ["us.zoom.xos"]), "hasActiveSharingDetectsLegacyStream")
+        rawStream.mainAppBundleID = "com.apple.screencaptureui"
+        check(!AVScreenSharingControls.hasActiveSharing(streams: [rawStream], legacyBundleIDs: []), "hasActiveSharingIgnoresScreenCaptureUI")
+        rawStream.mainAppBundleID = "com.apple.FaceTime"
         check(AVScreenSharingControls.match(shared[0].streams[0], in: [rawStream, rawStream]) == nil, "ambiguousNativeStreamFailsClosed")
         rawStream.canReplace = 0
         check(AVScreenSharingControls.actions(shared[0].streams[0], raw: rawStream) == [.stop], "nativeCapabilitiesRemoveUnsupportedActions")
@@ -272,6 +277,16 @@ private final class RawSharedStream: NSObject {
             let preview = AVCameraPreview(frame: .zero)
             preview.setFrameSize(CGSize(width: 257, height: 144))
             check(preview.layer?.sublayers?.first?.frame.size == preview.bounds.size, "previewLayerFollowsSwiftUIFrameWithoutAutolayout")
+            preview.show(camera: decoded[0].cameras[0], bundleID: decoded[0].id)
+            preview.pause()
+            preview.resume()
+            preview.stop()
+            let screenPreview = AVScreenPreview(frame: .zero)
+            screenPreview.show(shared[0].streams[0])
+            screenPreview.pause()
+            screenPreview.resume()
+            screenPreview.stop()
+            check(true, "previewPauseResumeStopSafeWithoutWindow")
         }
         exit(failures == 0 ? 0 : 1)
     }

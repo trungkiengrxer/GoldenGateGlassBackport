@@ -27,19 +27,25 @@ struct NowPlayingInfo: Equatable {
     }
 
     func elapsed(at date: Date) -> Double {
-        let e = max(elapsed + rate * date.timeIntervalSince(timestamp), 0)
-        return duration.map { min(e, $0) } ?? e
+        guard elapsed.isFinite else { return 0 }
+        let r = rate.isFinite ? rate : 0
+        let dt = max(date.timeIntervalSince(timestamp), 0)
+        let e = max(elapsed + r * dt, 0)
+        guard let d = duration, d.isFinite, d > 0 else { return e }
+        return min(e, d)
     }
 
     func progress(at date: Date) -> Double {
-        guard let d = duration, d > 0 else { return 0 }
-        return elapsed(at: date) / d
+        guard let d = duration, d.isFinite, d > 0 else { return 0 }
+        return min(max(elapsed(at: date) / d, 0), 1)
     }
 
     /// AVTimeFormatter style used by the 27.3 timeline labels: m:ss, h:mm:ss, U+2212 for remaining time (the dash is
     /// 5.6 pt wide at caption2 in drlYGnbWurM 775.9 s; a hyphen is about 3).
     static func label(_ seconds: Double) -> String {
-        let s = Int(abs(seconds).rounded(.down)), sign = seconds < 0 ? "\u{2212}" : ""
+        guard seconds.isFinite else { return "0:00" }
+        let clamped = min(abs(seconds), 999 * 3600)
+        let s = Int(clamped.rounded(.down)), sign = seconds < 0 ? "\u{2212}" : ""
         return s >= 3600 ? String(format: "%@%d:%02d:%02d", sign, s / 3600, s / 60 % 60, s % 60)
                          : String(format: "%@%d:%02d", sign, s / 60, s % 60)
     }
@@ -146,6 +152,7 @@ final class NowPlayingSource {
     var onChange: ((State) -> Void)?
     private let mr: MediaRemote
     private var observers: [NSObjectProtocol] = []
+    private var generation: UInt64 = 0
 
     init?() {
         guard let mr = MediaRemote.shared else { return nil }
@@ -159,18 +166,31 @@ final class NowPlayingSource {
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
+    /// Resolves incoming MediaRemote fields against previous state; carries artwork across only for the same track & app.
+    static func resolveState(info: NowPlayingInfo?, isPlaying: Bool, bundleID: String?, previous: State) -> State {
+        var resolved = info
+        if var cur = resolved, cur.artwork == nil,
+           let old = previous.info, bundleID == previous.bundleID,
+           cur.title == old.title, cur.artist == old.artist,
+           cur.title != nil || cur.artist != nil {
+            cur.artwork = old.artwork
+            resolved = cur
+        }
+        return State(info: resolved, isPlaying: isPlaying, bundleID: bundleID)
+    }
+
     func refresh() {
+        generation &+= 1
+        let gen = generation
         mr.getInfo(.main) { [weak self] d in
-            guard let self else { return }
-            var info = (d as? [String: Any]).flatMap { NowPlayingInfo(mediaRemote: $0) }
-            // Artwork often arrives in a later notification than the text: keep it for the same track.
-            if let old = self.state.info, info?.artwork == nil, info?.title == old.title, info?.artist == old.artist {
-                info?.artwork = old.artwork
-            }
-            self.mr.getPlaying(.main) { playing in
-                self.mr.getPID(.main) { pid in
+            guard let self, self.generation == gen else { return }
+            let info = (d as? [String: Any]).flatMap { NowPlayingInfo(mediaRemote: $0) }
+            self.mr.getPlaying(.main) { [weak self] playing in
+                guard let self, self.generation == gen else { return }
+                self.mr.getPID(.main) { [weak self] pid in
+                    guard let self, self.generation == gen else { return }
                     let bundle = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
-                    let s = State(info: info, isPlaying: playing.boolValue, bundleID: bundle)
+                    let s = Self.resolveState(info: info, isPlaying: playing.boolValue, bundleID: bundle, previous: self.state)
                     guard s != self.state else { return }
                     self.state = s
                     self.onChange?(s)

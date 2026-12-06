@@ -151,10 +151,19 @@ enum NowPlayingMetrics {
         return -x
     }
     static let controlFont: CGFloat = 24, centerControlFont: CGFloat = 30, controlSpacing: CGFloat = 45   // (24, 30) (18, 45)
-    /// Controls row = the hidden Image of the 30 pt center glyph (TransportControl.Body; the HStack spacing is 45, its
-    /// height the tallest control): 29 for play.fill / pause.fill.
-    static let controlsRow: CGFloat = max(glyphSize("play.fill", centerControlFont).height,
-                                          glyphSize("pause.fill", centerControlFont).height)
+    /// 27.3 sub_2a15fa7ac: hidden sizing symbols keep every transport control at a constant layout box
+    /// ("stop.fill" @ 30 pt = 32 x 28; "30.arrow.trianglehead.clockwise" @ 24 pt = 28 x 31).
+    static func sizingSymbol(_ name: String) -> String {
+        switch name {
+        case "play.fill", "pause.fill", "stop.fill": return "stop.fill"
+        case "forward.fill", "backward.fill": return "30.arrow.trianglehead.clockwise"
+        default:
+            return name.contains(".arrow.trianglehead.") ? "30.arrow.trianglehead.clockwise" : name
+        }
+    }
+    /// Controls row = tallest TransportControl hidden sizing Image in the HStack (31 for side controls).
+    static let controlsRow: CGFloat = max(glyphSize(sizingSymbol("stop.fill"), centerControlFont).height,
+                                          glyphSize(sizingSymbol("backward.fill"), controlFont).height)
     // TransportControlDefaultStyle (0x2a163f3f4, background 0x2a163f6f8): glyph scale 0.8 while pressed; a Circle of
     // white @ 0.1 (dark scheme) behind it at scale 1.5 and opacity 1 while pressed, 1.75 and 0 otherwise; pressing animates
     // linear(0.2), releasing interpolatingSpring(mass 1, stiffness 845.74, damping 58.163); hit area inset -10.
@@ -214,16 +223,16 @@ enum NowPlayingMetrics {
             .withSymbolConfiguration(.init(pointSize: size, weight: .regular))?.size.width ?? size
     }
 
-    /// x centers of previous, play/pause, next in the expanded content (width 286): glyph widths, spacing 45, centered.
-    static func controlCenters(isPlaying: Bool) -> [CGFloat] {
-        let side = glyphWidth("backward.fill", controlFont), mid = glyphWidth(playPauseSymbol(isPlaying), centerControlFont)
+    /// x centers of previous, play/pause, next in the expanded content (width 286): constant sizing symbols, spacing 45.
+    static func controlCenters(isPlaying: Bool = true) -> [CGFloat] {
+        let side = glyphWidth(sizingSymbol("backward.fill"), controlFont)
+        let mid = glyphWidth(sizingSymbol(playPauseSymbol(isPlaying)), centerControlFont)
         let x0 = (expandedWidth - (side + controlSpacing + mid + controlSpacing + side)) / 2
         return [x0 + side / 2, x0 + side + controlSpacing + mid / 2, x0 + side + controlSpacing + mid + controlSpacing + side / 2]
     }
 
     /// Transport control under a point of the expanded content (origin top-left, width 286). The hosted SwiftUI views
-    /// do not take the mouse (the island view does), so the host maps clicks with this. Pass the model's isPlaying:
-    /// play.fill and pause.fill differ in width, which shifts the outer centers slightly.
+    /// do not take the mouse (the island view does), so the host maps clicks with this.
     static func control(at p: CGPoint, isPlaying: Bool = true) -> NowPlayingCommand? {
         let top = margin + artwork + timelineTop + timelineRow + controlsTop
         guard p.y >= top, p.y <= top + controlsRow else { return nil }
@@ -253,10 +262,11 @@ enum NowPlayingMetrics {
     /// the duration's digit count: the elapsed label starts at the margin in the footage (drlYGnbWurM 775.9 s, Apple's
     /// image), so it is not padded to the wider remaining label. [I] w per label.
     static func labelWidths(duration: Double) -> (elapsed: CGFloat, remaining: CGFloat) {
+        let d = (duration.isFinite && duration > 0) ? duration : 0
         let size = NSFont.preferredFont(forTextStyle: .caption2).pointSize
         let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium)
         func w(_ s: String) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: font]).width) }
-        return (w(NowPlayingInfo.label(duration)), w(NowPlayingInfo.label(-duration)))
+        return (w(NowPlayingInfo.label(d)), w(NowPlayingInfo.label(-d)))
     }
 
     /// Capsule track in the expanded content (origin top-left, width 286).
@@ -264,11 +274,12 @@ enum NowPlayingMetrics {
         let w = labelWidths(duration: duration)
         let x = margin + w.elapsed + timelineSpacing
         return CGRect(x: x, y: margin + artwork + timelineTop + (timelineRow - capsuleHeight) / 2,
-                      width: expandedWidth - margin - w.remaining - timelineSpacing - x, height: capsuleHeight)
+                      width: max(0, expandedWidth - margin - w.remaining - timelineSpacing - x), height: capsuleHeight)
     }
 
-    /// The whole slider row is draggable (DraggableViewModifier wraps the HStack of labels and track).
-    static func timelineHit(_ p: CGPoint) -> Bool {
+    /// The whole slider row is draggable when duration is known and positive (livestreams/unknown duration do not swallow clicks).
+    static func timelineHit(_ p: CGPoint, duration: Double?) -> Bool {
+        guard let d = duration, d.isFinite, d > 0 else { return false }
         let top = margin + artwork + timelineTop
         return p.x >= margin && p.x <= expandedWidth - margin
             && p.y >= top - timelineHitSlop && p.y <= top + timelineRow + timelineHitSlop
@@ -390,8 +401,17 @@ final class NowPlayingModel: ObservableObject {
     private(set) var appIcon: NSImage?
     private(set) var treatment = ArtworkTreatment.neutral
     private(set) var playChange = Date.distantPast
+    private var playStartAmplitude = 0.0
+    private var settleWork: DispatchWorkItem?
     /// BouncyBarsAsset variant, chosen at random once per waveform owner (WaveformLayer, 0x2268f4fb0).
     let waveformVariant = Int.random(in: 0..<3)
+
+    func waveformAmplitude(at date: Date = Date(), ramp: Double = 0.25) -> Double {
+        let dt = max(date.timeIntervalSince(playChange), 0)
+        let target = isPlaying ? 1.0 : 0.0
+        let t = ramp > 0 ? min(dt / ramp, 1) : 1
+        return playStartAmplitude + (target - playStartAmplitude) * t
+    }
 
     func update(_ s: NowPlayingSource.State) {
         if s.info?.artwork != info?.artwork {
@@ -402,10 +422,27 @@ final class NowPlayingModel: ObservableObject {
             appIcon = s.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
                 .map { NSWorkspace.shared.icon(forFile: $0.path) }
         }
+        if scrubStart != nil {
+            let validDuration = s.info?.duration.map { $0.isFinite && $0 > 0 } ?? false
+            if s.info?.title != info?.title || s.info?.artist != info?.artist || !validDuration {
+                cancelScrub()
+            }
+        }
         if s.isPlaying != isPlaying {
-            playChange = Date()
-            // Re-render once the bars have settled so the paused waveform's timeline can stop.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.objectWillChange.send() }
+            let now = Date()
+            playStartAmplitude = waveformAmplitude(at: now)
+            playChange = now
+            settleWork?.cancel()
+            settleWork = nil
+            if !s.isPlaying {
+                // Re-render once the bars have settled so the paused waveform's timeline can stop.
+                let w = DispatchWorkItem { [weak self] in
+                    guard let self, !self.isPlaying else { return }
+                    self.objectWillChange.send()
+                }
+                settleWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
+            }
         }
         info = s.info
         isPlaying = s.isPlaying
@@ -421,22 +458,26 @@ final class NowPlayingModel: ObservableObject {
     var scrubValue: Double? { scrub.map { min(max($0, 0), 1) } }
 
     func beginScrub(x: CGFloat, now: Date = Date()) {
-        guard let i = info, let d = i.duration, d > 0 else { return }
+        guard x.isFinite, let i = info, let d = i.duration, d.isFinite, d > 0 else { return }
         let v = i.progress(at: now)
         scrubStart = (x, v)
         scrub = v
     }
 
     func moveScrub(x: CGFloat) {
-        guard let s = scrubStart, let d = info?.duration else { return }
-        scrub = NowPlayingMetrics.rubberBand(s.value + Double(x - s.x) / Double(NowPlayingMetrics.trackFrame(duration: d).width))
+        guard x.isFinite, let s = scrubStart, let d = info?.duration, d.isFinite, d > 0 else { return }
+        let trackWidth = Double(NowPlayingMetrics.trackFrame(duration: d).width)
+        guard trackWidth > 0 else { return }
+        scrub = NowPlayingMetrics.rubberBand(s.value + Double(x - s.x) / trackWidth)
     }
+
+    func cancelScrub() { scrubStart = nil; scrub = nil }
 
     /// Ends the drag; returns the seek target in seconds. The elapsed time jumps there at once (optimistic, like
     /// TimelineProgressInterpolatingView.__optimisticSeekValue) until MediaRemote reports the new position.
     func endScrub(now: Date = Date()) -> Double? {
         defer { scrubStart = nil; scrub = nil }
-        guard scrubStart != nil, let v = scrubValue, var i = info, let d = i.duration else { return nil }
+        guard scrubStart != nil, let v = scrubValue, var i = info, let d = i.duration, d.isFinite, d > 0 else { return nil }
         i.elapsed = v * d
         i.timestamp = now
         info = i
@@ -603,7 +644,7 @@ struct NowPlayingMarquee<Content: View>: View {
                     }
                 }
             }
-            .onDisappear { onCycle(0) }
+            .onDisappear { distance = 0; onCycle(0) }
         }
     }
 }
@@ -618,14 +659,15 @@ struct NowPlayingWaveform: View {
 
     var body: some View {
         let settled = !model.isPlaying && Date().timeIntervalSince(model.playChange) > Self.ramp
+        let sc = max(scale, 1)
         TimelineView(.animation(minimumInterval: 1 / NowPlayingMetrics.waveformMaxFPS, paused: settled)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate, dt = tl.date.timeIntervalSince(model.playChange)
-            let a = model.isPlaying ? min(dt / Self.ramp, 1) : max(1 - dt / Self.ramp, 0)
+            let t = tl.date.timeIntervalSinceReferenceDate
+            let a = model.waveformAmplitude(at: tl.date, ramp: Self.ramp)
             let values = (0..<6).map { NowPlayingMetrics.bounce(t, bar: $0, variant: model.waveformVariant) * a }
             fill.mask {
                 Canvas { ctx, _ in
-                    for r in NowPlayingMetrics.waveformBars(side: side, values: values, scale: scale) {
-                        let radius = (r.width / 2 * scale).rounded() / scale
+                    for r in NowPlayingMetrics.waveformBars(side: side, values: values, scale: sc) {
+                        let radius = (r.width / 2 * sc).rounded() / sc
                         ctx.fill(Path(roundedRect: r, cornerRadius: radius), with: .color(.white))
                     }
                 }
@@ -709,13 +751,16 @@ struct NowPlayingExpanded: View {
                 // MetadataView: a MetadataMarquee per line, CoordinatedMarquees (both loop with the longer cycle). Text
                 // changes are not animated (no contentTransition in NowPlayingUI).
                 VStack(alignment: .leading, spacing: 0) {
+                    let title = model.info?.title ?? "", artist = model.info?.artist ?? ""
                     NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { titleCycle = $0 }) {
-                        Text(model.info?.title ?? "").font(.headline).foregroundStyle(.primary)
+                        Text(title).font(.headline).foregroundStyle(.primary)
                     }
+                    .id(title)
                     .frame(height: M.metadataLine, alignment: .top)
                     NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { artistCycle = $0 }) {
-                        Text(model.info?.artist ?? "").font(.body).foregroundStyle(.secondary)
+                        Text(artist).font(.body).foregroundStyle(.secondary)
                     }
+                    .id(artist)
                     .frame(height: M.metadataLine, alignment: .top)
                 }
                 .lineLimit(1)
@@ -738,17 +783,21 @@ struct NowPlayingExpanded: View {
     private var timeline: some View {
         TimelineView(.animation(minimumInterval: nil,
                                 paused: M.timelinePaused(isPlaying: model.isPlaying, scrubbing: model.scrub != nil))) { tl in
-            let info = model.info, d = info?.duration ?? 0, scrubbing = model.scrub != nil
-            let p = model.scrubValue ?? info?.progress(at: tl.date) ?? 0
-            let e = scrubbing ? p * d : info?.elapsed(at: tl.date) ?? 0
-            let st = M.stretch(model.scrub ?? p), w = M.labelWidths(duration: d)
+            let info = model.info
+            let rawDuration = info?.duration
+            let d = (rawDuration.map { $0.isFinite && $0 > 0 } == true) ? (rawDuration ?? 0) : 0
+            let scrubbing = d > 0 && model.scrub != nil
+            let p = d > 0 ? min(max(model.scrubValue ?? info?.progress(at: tl.date) ?? 0, 0), 1) : 0
+            let e = scrubbing ? p * d : (info?.elapsed(at: tl.date) ?? 0)
+            let remaining = d > 0 ? -(d - e) : 0
+            let st = M.stretch(scrubbing ? (model.scrub ?? p) : p), w = M.labelWidths(duration: max(d, e, 0))
             HStack(spacing: M.timelineSpacing) {
                 Text(NowPlayingInfo.label(e)).frame(width: w.elapsed, alignment: .trailing)
                 GeometryReader { g in
                     ZStack(alignment: .leading) {
                         Rectangle().fill(.quaternary)
                         Rectangle().fill(scrubbing ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.secondary))
-                            .frame(width: g.size.width * p)
+                            .frame(width: max(0, g.size.width * p))
                     }
                     .frame(height: M.capsuleHeight)
                     .clipShape(Capsule())
@@ -756,7 +805,7 @@ struct NowPlayingExpanded: View {
                     .animation(scrubbing ? nil : M.snapBack, value: st.x)
                     .frame(maxHeight: .infinity)
                 }
-                Text(NowPlayingInfo.label(-(d - e))).frame(width: w.remaining, alignment: .leading)
+                Text(NowPlayingInfo.label(remaining)).frame(width: w.remaining, alignment: .leading)
             }
             .font(.caption2.weight(.medium).monospacedDigit())
             .foregroundStyle(scrubbing ? Color.primary : Color.secondary)
@@ -765,46 +814,47 @@ struct NowPlayingExpanded: View {
     }
 
     private var controls: some View {
-        HStack(spacing: M.controlSpacing) {
-            control(.previousTrack, width: M.glyphWidth("backward.fill", M.controlFont)) {
+        let sideBox = M.glyphSize(M.sizingSymbol("backward.fill"), M.controlFont)
+        let centerBox = M.glyphSize(M.sizingSymbol(M.playPauseSymbol(model.isPlaying)), M.centerControlFont)
+        return HStack(spacing: M.controlSpacing) {
+            control(.previousTrack, box: sideBox) {
                 glyph(.nextPrevious, M.nextPreviousState(taps: model.skipCount[.previousTrack, default: 0]),
-                      symbol: "backward.fill", size: M.controlFont, flipped: true)
+                      symbol: "backward.fill", size: M.controlFont, box: sideBox, flipped: true)
             }
-            control(.togglePlayPause, width: M.glyphWidth(M.playPauseSymbol(model.isPlaying), M.centerControlFont)) {
+            control(.togglePlayPause, box: centerBox) {
                 glyph(.playPause, model.isPlaying ? "pause" : "play", symbol: M.playPauseSymbol(model.isPlaying),
-                      size: M.centerControlFont, flipped: false)
+                      size: M.centerControlFont, box: centerBox, flipped: false)
             }
-            control(.nextTrack, width: M.glyphWidth("forward.fill", M.controlFont)) {
+            control(.nextTrack, box: sideBox) {
                 glyph(.nextPrevious, M.nextPreviousState(taps: model.skipCount[.nextTrack, default: 0]),
-                      symbol: "forward.fill", size: M.controlFont, flipped: false)
+                      symbol: "forward.fill", size: M.controlFont, box: sideBox, flipped: false)
             }
         }
         .foregroundStyle(.primary)
     }
 
-    /// The system package when it loads (PackageView), the plain SF Symbol otherwise.
+    /// The system package when it loads (PackageView), the plain SF Symbol otherwise; sized to the constant 27.3 box.
     @ViewBuilder
-    private func glyph(_ file: PackageGlyph.File, _ state: String, symbol: String, size: CGFloat, flipped: Bool) -> some View {
-        let box = M.glyphSize(symbol, size)
+    private func glyph(_ file: PackageGlyph.File, _ state: String, symbol: String, size: CGFloat, box: CGSize, flipped: Bool) -> some View {
         if PackageGlyph.isAvailable(file) {
             PackageGlyphView(file: file, state: state, box: box, flipped: flipped).frame(width: box.width, height: box.height)
         } else {
-            Image(systemName: symbol).font(.system(size: size))
+            Image(systemName: symbol).font(.system(size: size)).frame(width: box.width, height: box.height)
         }
     }
 
-    /// TransportControlsStyle font: Font.system(size:) with no weight (0x2a1643278); the control is as wide as its glyph
-    /// (TransportControl sizes itself with a hidden Image), with the TransportControlDefaultStyle press feedback.
-    private func control<G: View>(_ c: NowPlayingCommand, width: CGFloat, @ViewBuilder glyph: () -> G) -> some View {
+    /// TransportControlsStyle font: Font.system(size:) with no weight (0x2a1643278); TransportControlDefaultStyle
+    /// (0x2a163f3f4): scale 0.8 on label, then highlight Circle behind it (scale 1.5 / 1.75), then press/release animation.
+    private func control<G: View>(_ c: NowPlayingCommand, box: CGSize, @ViewBuilder glyph: () -> G) -> some View {
         let pressed = model.pressed == c
         return glyph()
-            .frame(width: width)
+            .frame(width: box.width, height: box.height)
+            .scaleEffect(pressed ? M.pressedScale : 1)
             .background {
                 Circle().fill(Color.white.opacity(M.highlightOpacity))
                     .scaleEffect(M.highlightScale(pressed: pressed))
                     .opacity(pressed ? 1 : 0)
             }
-            .scaleEffect(pressed ? M.pressedScale : 1)
             .animation(pressed ? M.pressAnimation : M.releaseAnimation, value: pressed)
             .frame(height: M.controlsRow)
     }

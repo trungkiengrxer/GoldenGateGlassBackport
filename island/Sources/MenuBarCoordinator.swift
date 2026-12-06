@@ -15,6 +15,7 @@ final class MenuBarCoordinator {
     private typealias SetHideFromBarFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
     private typealias HideFromBarFn = @convention(c) (AnyObject, Selector) -> ObjCBool
     private typealias SetVisibleFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+    private typealias SetAutosaveNameFn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
     private typealias AutosaveFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
 
     private struct HookState {
@@ -123,6 +124,31 @@ final class MenuBarCoordinator {
             }
         }
         method_setImplementation(m, imp_implementationWithBlock(block))
+
+        let autosaveSel = NSSelectorFromString("setAutosaveName:")
+        if let am = class_getInstanceMethod(cls, autosaveSel),
+           let aenc = method_getTypeEncoding(am), String(cString: aenc) == "v24@0:8@16" {
+            let aorig = method_getImplementation(am)
+            let aorigFn = unsafeBitCast(aorig, to: SetAutosaveNameFn.self)
+            let ablock: @convention(block) (AnyObject, AnyObject?) -> Void = { item, name in
+                aorigFn(item, autosaveSel, name)
+                if Thread.isMainThread {
+                    Self.handleAutosaveNameChanged(classKey: key, item: item)
+                } else {
+                    DispatchQueue.main.async {
+                        Self.handleAutosaveNameChanged(classKey: key, item: item)
+                    }
+                }
+            }
+            method_setImplementation(am, imp_implementationWithBlock(ablock))
+        }
+    }
+
+    private static func handleAutosaveNameChanged(classKey: ObjectIdentifier, item: AnyObject) {
+        guard let coordinators = hooksByClass[classKey]?.coordinators.allObjects else { return }
+        for c in coordinators where c.enabled {
+            c.applySuppression(to: item)
+        }
     }
 
     private static func handleSetVisible(classKey: ObjectIdentifier, item: AnyObject, visible: Bool) {
@@ -145,15 +171,19 @@ final class MenuBarCoordinator {
 
     private func applyAll() {
         for item in statusItems() {
-            if matchesSuppressed(item) {
-                if !isHiddenFromBar(item) {
-                    hiddenByUs.add(item)
-                    setHiddenFromBar(item, true)
-                }
-            } else if hiddenByUs.contains(item) {
-                hiddenByUs.remove(item)
-                setHiddenFromBar(item, false)
+            applySuppression(to: item)
+        }
+    }
+
+    private func applySuppression(to item: AnyObject) {
+        if matchesSuppressed(item) {
+            if !isHiddenFromBar(item) {
+                hiddenByUs.add(item)
+                setHiddenFromBar(item, true)
             }
+        } else if hiddenByUs.contains(item) {
+            hiddenByUs.remove(item)
+            setHiddenFromBar(item, false)
         }
     }
 
@@ -172,13 +202,31 @@ final class MenuBarCoordinator {
         if let name = autosaveName(of: item), !name.isEmpty {
             ids.append(name)
         }
-        if let mod = reflectedChild(named: "module", of: item) {
+        if let mod = reflectedChild(named: "module", of: item) ?? objcObject(of: item, selector: "module") {
             ids.append(String(describing: type(of: mod)))
-            if let modID = reflectedChild(named: "identifier", of: mod) as? String, !modID.isEmpty {
-                ids.append(modID)
-            }
+            let modID = (reflectedChild(named: "identifier", of: mod) as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (objcObject(of: mod, selector: "identifier") as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if let modID { ids.append(modID) }
         }
         return ids
+    }
+
+    private func objcObject(of target: Any, selector name: String) -> AnyObject? {
+        let object: AnyObject
+        if let ns = target as? NSObject {
+            object = ns
+        } else if Mirror(reflecting: target).displayStyle == .class {
+            object = target as AnyObject
+        } else {
+            return nil
+        }
+        let sel = NSSelectorFromString(name)
+        if let ns = object as? NSObject, !ns.responds(to: sel) { return nil }
+        guard let cls = object_getClass(object),
+              class_respondsToSelector(cls, sel),
+              let m = class_getInstanceMethod(cls, sel),
+              let enc = method_getTypeEncoding(m), String(cString: enc) == "@16@0:8" else { return nil }
+        return unsafeBitCast(method_getImplementation(m), to: AutosaveFn.self)(object, sel)?.takeUnretainedValue()
     }
 
     private func reflectedChild(named label: String, of subject: Any) -> Any? {

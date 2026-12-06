@@ -227,6 +227,11 @@ import os
     }
 }
 
+func shouldHideScreenshotStatusItem(state: ScreenshotState?, hasActivity: Bool, hostMode: ActivityMode) -> Bool {
+    guard hasActivity, hostMode != .hidden, case .recording? = state else { return false }
+    return true
+}
+
 @MainActor private final class ScreenshotLiveController {
     static let shared = ScreenshotLiveController()
     private var timer: Timer?
@@ -234,6 +239,8 @@ import os
     private var views: [ScreenshotActivityView] = []
     private var stopping = false
     private var expansionTimestamp: Double?
+    private var hostMode: ActivityMode = .compact
+    private var currentState: ScreenshotState?
     private var retryAfter = Date.distantPast
     private var lastDiagnostic = ""
     private let statusItemHider = ScreenshotStatusItemHider()
@@ -264,12 +271,15 @@ import os
             if activity != nil { log.notice("native recording activity ended") }
             activity?.end()
             activity = nil
+            currentState = nil
+            hostMode = .compact
             statusItemHider.update(session: nil, active: false)
             views = []
             stopping = false
             expansionTimestamp = nil
             return
         }
+        currentState = state
         if activity == nil, Date() >= retryAfter, IslandActivityKit.isAvailable {
             let height = IslandActivity.hostCompactHeight
             let leading = ScreenshotActivityView(variant: .leading, sensorHeight: height)
@@ -286,23 +296,27 @@ import os
             next.interactiveRects = [.expanded: [stopFrame]]
             next.onModeChange = { [weak self] mode in
                 guard let self else { return }
+                self.hostMode = mode
                 self.expansionTimestamp = mode == .expanded ? CACurrentMediaTime() : nil
+                self.syncStatusItem()
             }
             next.onTap = { [weak self] variant, point in
                 if variant == .expanded, stopFrame.contains(point) { self?.stopNative() }
             }
             if next.start() {
                 activity = next
+                hostMode = .compact
                 log.notice("native recording activity started")
             } else { views = []; retryAfter = Date().addingTimeInterval(2) }
         }
         views.forEach { $0.update(state, pressed: stopping) }
         activity?.refreshSizes()
-        if case .recording = state, activity != nil {
-            statusItemHider.update(session: ScreenshotNativeState.session(delegate), active: true)
-        } else {
-            statusItemHider.update(session: nil, active: false)
-        }
+        syncStatusItem(delegate: delegate)
+    }
+    private func syncStatusItem(delegate: AnyObject? = nil) {
+        let active = shouldHideScreenshotStatusItem(state: currentState, hasActivity: activity != nil, hostMode: hostMode)
+        let session = active ? (delegate ?? NSApp?.delegate).flatMap { ScreenshotNativeState.session($0) } : nil
+        statusItemHider.update(session: session, active: active)
     }
     private func stopNative() {
         guard !stopping, let delegate = NSApp.delegate else { return }
