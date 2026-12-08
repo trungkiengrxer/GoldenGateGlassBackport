@@ -750,17 +750,32 @@ func runToolbar() {
                     let heldImg = snap(tw, "\(pname)-\(name)-1")
                     // Compare only around the platter under test (grown 8 pt): 26.6 NSToolbarItemGroup keeps/clears the highlight of a previously pressed segment itself.
                     let d = heldImg.map { imageDiff(idle, $0, in: r.insetBy(dx: -8, dy: -8), of: tw) } ?? (count: 0, w: 0, h: 0, lumaA: 0, lumaB: 0)
-                    let grew = Double(d.w) >= Double(r.width + 1.2) * s && Double(d.h) >= Double(r.height + 1.5) * s
+                    let hi = Double(max(r.width, r.height)), lo = Double(min(r.width, r.height))
+                    let tMax = min(max((hi - 80) / 80, 0), 1), tMin = min(max((lo - 80) / 80, 0), 1)
+                    let expLift = hi < 120 ? 2.5 : (2.25 - 0.25 * tMin)
+                    let expScale = (hi + expLift) / hi
+                    let expBigGlow = hi < 120 ? 0.75 : 0.75 * (1 - tMax)
+                    let expW = Double(r.width) * expScale, expH = Double(r.height) * expScale
+                    let minDW = (expW - Double(r.width)) * s >= 1.5 ? min(1.2, (expW - Double(r.width)) * 0.45) * s : 0
+                    let minDH = (expH - Double(r.height)) * s >= 1.5 ? min(1.2, (expH - Double(r.height)) * 0.45) * s : 0
+                    let grew = Double(d.w) >= Double(r.width) * s + minDW && Double(d.h) >= Double(r.height) * s + minDH
                     if lifts {
                         expect(grew, "[\(pname)] \(name): glass grows while held (platter \(Int(r.width))x\(Int(r.height)) pt, changed area \(d.w)x\(d.h) px, x\(s))")
-                        if let pr = probeRect, let h = heldImg {
+                        if let pr = probeRect, let h = heldImg, expBigGlow > 0.3 {
                             let (a, b) = (lumaIn(idle, pr, tw), lumaIn(h, pr, tw))
                             expect(b - a > 0.04, "[\(pname)] \(name): glow brightens the unpressed part (luma \(String(format: "%.3f -> %.3f", a, b)))")
                         }
-                        // Press spring 0.262/0.625, target 1.069: about 1.047 at 0.075 s (debug only integrates to the latest tick), 1.068 at 0.25 s.
-                        let minScale = hold < 0.2 ? 1.04 : 1.05
-                        expect((dbg["scale"] ?? 1) > minScale, "[\(pname)] \(name): scale > \(minScale) while held (got \(dbg["scale"] ?? -1))")
-                        expect((dbg["bigGlow"] ?? 0) > 0.3, "[\(pname)] \(name): BigGlow > 0.3 while held (got \(dbg["bigGlow"] ?? -1))")
+                        // 27.3 FlexInteraction: scale = (max(w,h) + lift)/max(w,h); at 0.09s about 60% of delta, at 0.25s near target.
+                        let frac = hold < 0.2 ? 0.55 : 0.75
+                        let minScale = 1 + (expScale - 1) * frac
+                        let maxScale = 1 + (expScale - 1) * 1.4
+                        let sc = dbg["scale"] ?? 1
+                        expect(sc > minScale && sc < maxScale, "[\(pname)] \(name): scale in (\(String(format: "%.4f", minScale))..\(String(format: "%.4f", maxScale))) while held (got \(sc), exp \(String(format: "%.4f", expScale)))")
+                        if expBigGlow > 0.05 {
+                            expect((dbg["bigGlow"] ?? 0) > expBigGlow * 0.4, "[\(pname)] \(name): BigGlow > \(String(format: "%.2f", expBigGlow * 0.4)) while held (got \(dbg["bigGlow"] ?? -1))")
+                        } else {
+                            expect((dbg["bigGlow"] ?? 1) < 0.01, "[\(pname)] \(name): BigGlow ~ 0 on wide platter (got \(dbg["bigGlow"] ?? -1))")
+                        }
                         // 27 puts item viewers in the platter glass contentView, so the button grows with the glass.
                         expect((dbg["content"] ?? 0) >= 1, "[\(pname)] \(name): button (item viewer) grows with the glass (got \(dbg["content"] ?? -1) views)")
                         // The real glass is drawn together in NSGlassContainerView (one CASDFElementLayer per platter), not in
@@ -1833,7 +1848,121 @@ extension CALayer {
     func isDescendant(of a: CALayer) -> Bool { var l: CALayer? = self; while let x = l { if x === a { return true }; l = x.superlayer }; return false }
 }
 
+// ---- segmented: 27.3 NSSegmentedControl sliding pill + liquidLens + wide platter sizing (light then dark) ----
+
+func segLensDebug() -> [String: Double] {
+    guard let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "gg_segmented_lens_debug").map({ unsafeBitCast($0, to: DebugFn.self) }),
+          let d = try? JSONSerialization.jsonObject(with: Data(String(cString: f()).utf8)) as? [String: Double] else { return [:] }
+    return d
+}
+
+final class SegTestDelegate: NSObject, NSToolbarDelegate {
+    var seg: NSSegmentedControl!
+    func toolbarDefaultItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .init("tabs"), .flexibleSpace] }
+    func toolbarAllowedItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(t) }
+    func toolbar(_ t: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar: Bool) -> NSToolbarItem? {
+        guard id.rawValue == "tabs" else { return nil }
+        let i = NSToolbarItem(itemIdentifier: id)
+        seg = NSSegmentedControl(labels: ["World Clock", "Alarms", "Stopwatch", "Timers"], trackingMode: .selectOne, target: self, action: #selector(act))
+        seg.selectedSegment = 0
+        i.view = seg
+        return i
+    }
+    @objc func act(_ s: Any?) { print("ACTION seg \((s as? NSSegmentedControl)?.selectedSegment ?? -1)") }
+}
+let segTestDelegate = SegTestDelegate()
+
+func runSegmented() {
+    let w = NSWindow(contentRect: NSRect(x: 150, y: 240, width: 640, height: 220), styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+    let bg = NSView(); bg.wantsLayer = true
+    w.contentView = bg
+    let tb = NSToolbar(identifier: "ggseg"); tb.delegate = segTestDelegate; tb.displayMode = .iconOnly; w.toolbar = tb
+    let st = NSSegmentedControl(labels: ["World Clock", "Alarms", "Stopwatch", "Timers"], trackingMode: .selectOne, target: nil, action: nil)
+    st.selectedSegment = 0
+    st.frame = NSRect(x: 150, y: 70, width: 340, height: 32)
+    bg.addSubview(st)
+    w.makeKeyAndOrderFront(nil)
+
+    var phases: [(String, NSAppearance.Name, NSColor)] = [
+        ("light", .aqua, NSColor(red: 0.90, green: 0.92, blue: 0.95, alpha: 1)),
+        ("dark", .darkAqua, NSColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 1))
+    ]
+    func phase() {
+        guard !phases.isEmpty else { print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed"); exit(bad == 0 ? 0 : 1) }
+        let (pname, ap, col) = phases.removeFirst()
+        w.appearance = NSAppearance(named: ap)
+        bg.layer?.backgroundColor = col.cgColor
+        after(0.6) { whenKey(w) {
+            let seg = segTestDelegate.seg!
+            seg.selectedSegment = 0
+            let r = seg.convert(seg.bounds, to: nil)
+            let p0 = NSPoint(x: r.minX + 45, y: r.midY)
+            let p2 = NSPoint(x: r.minX + r.width * 0.65, y: r.midY)
+            _ = snap(w, "\(pname)-rest")
+
+            // 1. Click & hold on segment 2 ("Stopwatch"): verify outer platter stays at rest (no bounce/glow fighting SegmentedLens) + lens lifts
+            RunLoop.main.add(Timer(timeInterval: 0.18, repeats: false) { _ in
+                let td = toolbarDebug()
+                let sd = segLensDebug()
+                _ = snap(w, "\(pname)-click-hold")
+                expect(abs((td["scale"] ?? 1) - 1) < 0.001 && (td["bigGlow"] ?? 1) < 0.01,
+                       "[\(pname)] .selectOne toolbar segmented platter does not bounce/flash (scale \(td["scale"] ?? -1), bigGlow \(td["bigGlow"] ?? -1))")
+                expect((sd["presses"] ?? 0) >= 1 && (sd["lift"] ?? 0) > 0.35,
+                       "[\(pname)] segmented lens lifts on press (presses \(sd["presses"] ?? -1), lift \(sd["lift"] ?? -1))")
+                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p2, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+            }, forMode: .common)
+            mouse(w, .leftMouseDown, p2)
+
+            after(0.8) {
+                let sd1 = segLensDebug()
+                expect(seg.selectedSegment == 2 && (sd1["active"] ?? 1) == 0 && (sd1["lift"] ?? 1) < 0.01,
+                       "[\(pname)] release commits seg 2 and settles lens to rest (sel \(seg.selectedSegment), active \(sd1["active"] ?? -1), lift \(sd1["lift"] ?? -1))")
+
+                // 2. Press on seg 2 and drag smoothly left to seg 0: verify continuous drag + velocity stretch + commit seg 0
+                RunLoop.main.add(Timer(timeInterval: 0.06, repeats: false) { _ in
+                    let pMid = NSPoint(x: r.minX + r.width * 0.38, y: r.midY)
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: pMid, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                }, forMode: .common)
+                RunLoop.main.add(Timer(timeInterval: 0.14, repeats: false) { _ in
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: p0, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                }, forMode: .common)
+                RunLoop.main.add(Timer(timeInterval: 0.20, repeats: false) { _ in
+                    let sdDrag = segLensDebug()
+                    _ = snap(w, "\(pname)-drag-hold")
+                    expect((sdDrag["drags"] ?? 0) >= 1 && (sdDrag["lift"] ?? 0) > 0.5,
+                           "[\(pname)] drag activates lens tracking (drags \(sdDrag["drags"] ?? -1), lift \(sdDrag["lift"] ?? -1), scaleX \(sdDrag["scaleX"] ?? -1))")
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p0, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                }, forMode: .common)
+                mouse(w, .leftMouseDown, p2)
+
+                after(0.8) {
+                    expect(seg.selectedSegment == 0, "[\(pname)] drag release selects seg 0 (got \(seg.selectedSegment))")
+                    // 3. Programmatic selection change (like Cmd+4): slides resting pill without lifting glass lens
+                    let slidesBefore = segLensDebug()["slides"] ?? 0
+                    seg.selectedSegment = 3
+                    after(0.1) {
+                        let sdProg = segLensDebug()
+                        expect((sdProg["slides"] ?? 0) > slidesBefore && (sdProg["lift"] ?? 1) < 0.01,
+                               "[\(pname)] programmatic selection slides without lens lift (slides \(slidesBefore) -> \(sdProg["slides"] ?? -1), lift \(sdProg["lift"] ?? -1))")
+                        after(0.8) {
+                            let sdEnd = segLensDebug()
+                            expect((sdEnd["active"] ?? 1) == 0, "[\(pname)] programmatic slide settles to rest (active \(sdEnd["active"] ?? -1))")
+                            phase()
+                        }
+                    }
+                }
+            }
+        } }
+    }
+    after(0.4) { phase() }
+}
+
 switch mode {
+case "segmented": runSegmented()
 case "searchfield": runSearchField()
 case "glassflip": runGlassFlip()
 case "settings": runSettings()

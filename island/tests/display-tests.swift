@@ -209,5 +209,23 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         lockSpace.undelegate(windowNumber: 1001)
         lockSpace.undelegate(windowNumber: 1002)
         ok(lockSpace.delegatedWindowCount == 0, "lockSpace.multiWindowTracking")
+
+        // Regression: cycling Spotlight Campo states on IslandPanel must NEVER clear WindowServer's per-pixel
+        // alpha click-through (toggling ignoresMouseEvents = false previously turned the entire 520x480 panel solid).
+        if let screen = NSScreen.main {
+            let livePanel = IslandPanel(screen: screen)
+            livePanel.orderFrontRegardless()
+            let spotFrame = CGRect(x: livePanel.frame.midX - 240, y: livePanel.frame.maxY - 120, width: 480, height: 86)
+            livePanel.setCampoState(.active(frame: spotFrame, cornerRadius: 43))
+            livePanel.setCampoState(.draggingOut(frame: spotFrame, cornerRadius: 43, dragDelta: CGSize(width: 0, height: -20)))
+            livePanel.setCampoState(.dropPreview)
+            livePanel.setCampoState(.idle)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+            let transparentPt = NSPoint(x: livePanel.frame.midX, y: livePanel.frame.minY + 120)
+            let hitWin = NSWindow.windowNumber(at: transparentPt, belowWindowWithWindowNumber: 0)
+            ok(hitWin != livePanel.windowNumber,
+               "panel.campoTransitionsPreserveTransparentClickThrough (win=\(livePanel.windowNumber) hit=\(hitWin))")
+            livePanel.orderOut(nil)
+        }
     }
 }

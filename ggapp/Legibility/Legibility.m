@@ -155,6 +155,7 @@ static int32_t ggCodeFor(id f, CALayer *l) {
     int32_t p = [[f valueForKey:kKey] intValue], flag = 0;
     int r; bool ri, rd; float ra;
     if (!gg_recipe_decode(p, &r, &ri, &rd, &flag, &ra) && !gg_tint_decode(p, NULL, &flag)) flag = p > 0;
+    if (gg_recipe_campo_kind(l) > 0) return gg_tint_encode_app(0.5f, flag, 1);
     int32_t dark = ggLayerDark(l);
     return dark >= 0 ? gg_tint_encode_app(gg_legibility_current(), flag, dark) : gg_tint_encode(gg_legibility_current(), flag);
 }
@@ -511,23 +512,31 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         const char *alt = getenv("GG_PREFS");
         NSDictionary *s = alt ? [NSDictionary dictionaryWithContentsOfFile:@(alt)]
                               : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
-        id systemUI = s[@"GGApp.systemUI"], island = s[@"GGApp.island"];
+        id systemUI = s[@"GGApp.systemUI"], island = s[@"GGApp.island"], spotlightCampo = s[@"GGApp.spotlightCampo"];
         BOOL disabled = [s[@"GGApp.disable"] boolValue];
         BOOL windowManager = strstr(exe, "/WindowManager.app/Contents/MacOS/") != NULL;
         BOOL dock = strstr(exe, "/Dock.app/Contents/MacOS/") != NULL;
         BOOL notificationCenter = strstr(exe, "/NotificationCenter.app/Contents/MacOS/") != NULL;
+        BOOL spotlight = strstr(exe, "/Spotlight.app/Contents/MacOS/") != NULL;
         BOOL on = !windowManager && (systemUI ? [systemUI boolValue] : YES) && !disabled;
         BOOL islandOn = (island ? [island boolValue] : YES) && !disabled;
+        BOOL spotlightCampoOn = (spotlightCampo ? [spotlightCampo boolValue] : YES) && !disabled;
         BOOL obstruction = (windowManager || dock) && islandOn;
         BOOL suppressNotifications = notificationCenter && islandOn;
         // ControlCenter also runs the macOS 27 Dynamic Island (GGIsland.dylib, island/); GGIsland has its own kill switch.
         BOOL loadIsland = strstr(exe, "/ControlCenter.app/Contents/MacOS/") && islandOn;
+        // Spotlight also loads the macOS 27.3 Campo shell (GGSpotlight.dylib) when AppKit is already linked into Spotlight.app.
+        BOOL loadSpotlight = spotlight && spotlightCampoOn
+            && (NSClassFromString(@"NSApplication") != nil || getenv("GG_SPOTLIGHT_FORCE_LOAD") != NULL);
         gLegState = on ? "installed" : "systemui:off";
         if (!on && !disabled && !windowManager) {
             gg_legibility_feature("systemUI", NO, "disabled in settings");
             gg_legibility_feature("appRecipes", NO, "systemUI disabled in settings");
         }
-        if (on || loadIsland || obstruction || suppressNotifications) {
+        if (spotlight && !spotlightCampoOn && !disabled) {
+            gg_legibility_feature("spotlightCampo", NO, "disabled in settings");
+        }
+        if (on || loadIsland || loadSpotlight || obstruction || suppressNotifications) {
             // Crash guard (system processes do not go through GGApp): counts launches that did not live past 60 s; at 3
             // it stops installing. Same guard directory as GGApp, cleared by `ggapp on`.
             const char *home = getenv("GG_HOME");
@@ -555,6 +564,10 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         Dl_info me;
         if (loadIsland && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
             NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGIsland.dylib"];
+            if (!dlopen(p.fileSystemRepresentation, RTLD_NOW)) NSLog(@"GGLegibility: cannot load %@: %s", p, dlerror());
+        }
+        if (loadSpotlight && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
+            NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGSpotlight.dylib"];
             if (!dlopen(p.fileSystemRepresentation, RTLD_NOW)) NSLog(@"GGLegibility: cannot load %@: %s", p, dlerror());
         }
         // Install on the first run loop pass (do not call SkyLight in the constructor, before the process has a WindowServer connection).

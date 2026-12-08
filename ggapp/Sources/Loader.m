@@ -231,6 +231,7 @@ void gg_install_all(void) {
     callInstall("trafficLights", "gg_wc_install", ggSetting(@"GGApp.trafficLights"));
     callInstall("pocket", "gg_pocket_install", ggSetting(@"GGApp.pocket"));
     callInstall("toolbarPress", "gg_toolbar_press_install", ggSetting(@"GGApp.toolbarPress"));
+    callInstall("segmentedLens", "gg_segmented_lens_install", ggSetting(@"GGApp.segmentedLens"));
     // Sidebar subfeatures check independently, even when the AppKit sidebar contract fails.
     callInstall("sidebar", "gg_sidebar_install", ggSetting(@"GGApp.sidebar"));
     callInstall("windowCorners", "gg_corners_install", ggSetting(@"GGApp.windowCorners"));

@@ -43,6 +43,7 @@ final class Store {
 
     var everythingOff: Bool { glassOff && appOff }
     var islandEnabled: Bool { values["island"] ?? true }
+    var spotlightCampoEnabled: Bool { values["spotlightCampo"] ?? true }
 
     func setLanguage(_ newLanguage: UILanguage) {
         language = newLanguage
@@ -90,12 +91,13 @@ final class Store {
             if !pendingSystemRestartKeys.contains(key) {
                 pendingSystemRestartKeys.append(key)
             }
-        } else if !notifiesIslandSettings(key: key) {
+        } else if !notifiesIslandSettings(key: key) && !notifiesSpotlightSettings(key: key) {
             if !pendingAppEffectKeys.contains(key) {
                 pendingAppEffectKeys.append(key)
             }
         }
         if notifiesIslandSettings(key: key) { notify_post(islandSettingsNotificationName) }
+        if notifiesSpotlightSettings(key: key) { notify_post(spotlightSettingsNotificationName) }
     }
 
     func setLogLevel(_ level: LogLevel) {

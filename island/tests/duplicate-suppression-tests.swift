@@ -88,17 +88,19 @@ private final class FakeStatusBar: NSObject {
 
     static func testMenuBarSuppressionMappingAndLifecycle() {
         let suppressed = MenuBarCoordinator.suppressedAutosaveNames(
-            hasTimer: true, hasFaceTime: true, hasMedia: true, hasNowPlaying: true
+            hasTimer: true, hasFaceTime: true, hasMedia: true, hasNowPlaying: true, hasMusicRecognition: true
         )
         check(suppressed.contains("Timer")
               && suppressed.contains("FaceTime")
               && suppressed.contains("AudioVideoModule")
               && suppressed.contains("SensorIndicators")
               && suppressed.contains("NowPlaying")
+              && suppressed.contains("MusicRecognition")
               && suppressed.contains("com.apple.menuextra.timer")
               && suppressed.contains("com.apple.menuextra.faceTime")
               && suppressed.contains("com.apple.menuextra.audiovideo")
-              && suppressed.contains("com.apple.menuextra.now-playing"),
+              && suppressed.contains("com.apple.menuextra.now-playing")
+              && suppressed.contains("com.apple.menuextra.musicrecognition"),
               "mapsAllActiveLiveActivities")
         check(!suppressed.contains("BentoBox-0")
               && !suppressed.contains("Clock")
@@ -139,6 +141,21 @@ private final class FakeStatusBar: NSObject {
         coord.sync(suppressedNames: Set(["Timer"]))
         check(timer._hideFromBar().boolValue && !np._hideFromBar().boolValue && !ft._hideFromBar().boolValue,
               "restoresOnlyUnsuppressedItems")
+
+        // MusicRecognition (Shazam) menu bar suppression & restoration (both autosaveName and module identifier).
+        let shazam = FakeStatusItem(name: "MusicRecognition")
+        let shazamExtra = FakeStatusItem(name: "com.apple.menuextra.musicrecognition")
+        bar.items = [shazam, shazamExtra, clock]
+        coord.sync(suppressedNames: MenuBarCoordinator.suppressedAutosaveNames(
+            hasTimer: false, hasFaceTime: false, hasMedia: false, hasNowPlaying: false, hasMusicRecognition: true
+        ))
+        check(shazam._hideFromBar().boolValue && shazamExtra._hideFromBar().boolValue && !clock._hideFromBar().boolValue,
+              "hidesMusicRecognitionMenuExtra")
+        coord.sync(suppressedNames: MenuBarCoordinator.suppressedAutosaveNames(
+            hasTimer: false, hasFaceTime: false, hasMedia: false, hasNowPlaying: false, hasMusicRecognition: false
+        ))
+        check(!shazam._hideFromBar().boolValue && !shazamExtra._hideFromBar().boolValue,
+              "restoresMusicRecognitionMenuExtra")
 
         // User-hidden items must stay hidden after suppression ends.
         bar.items = [userHidden]

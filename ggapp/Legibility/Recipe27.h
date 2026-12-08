@@ -67,6 +67,8 @@ bool gg_recipe_recode(CALayer *l, float a);
 bool gg_recipe_foreground(id f);
 /// Hooks CABackdropLayer setBounds: and listens for window notifications (only when enabled and ABI = 2).
 void gg_recipe_install(void);
+/// Returns 1 for GGSpotlightTopPlatter, 2 for GGSpotlightResultsPlatter (Campo Spotlight ignores NSGlassTintAmount slider), 0 otherwise.
+int gg_recipe_campo_kind(CALayer *l);
 #endif
 
 #ifdef __cplusplus

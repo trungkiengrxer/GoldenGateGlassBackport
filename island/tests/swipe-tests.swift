@@ -111,11 +111,11 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
            && near(PanMetrics.indirectFlickVelocityThreshold, 2000.0)
            && near(PanMetrics.maxContentBlur, 10.0)
            && near(PanMetrics.indirectSwipeSensitivity, 0.5)
-           && near(PanMetrics.trackingSpring.damping, 0.85)
-           && near(PanMetrics.trackingSpring.response, 0.694)
+           && near(PanMetrics.trackingSpring.damping, 0.694)
+           && near(PanMetrics.trackingSpring.response, 0.85)
            && near(PanMetrics.trackingSpring.retargetImpulse, 0.02)
-           && near(PanMetrics.settleSpring.damping, 0.512)
-           && near(PanMetrics.settleSpring.response, 0.6),
+           && near(PanMetrics.settleSpring.damping, 0.6)
+           && near(PanMetrics.settleSpring.response, 0.512),
            "metrics.constants27_3")
 
         // 0x1002e335c rubberband(lo, hi, limit, val)
@@ -150,6 +150,21 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         deadZone.update(translation: CGPoint(x: -3.5, y: 0), velocityX: -600)
         ok(near(Double(deadZone.visualTranslation.x), 0) && deadZone.releaseDirection(canCollapse: true) == .none,
            "tracker.deadZoneBlocksFlick")
+
+        // X stays raw once outside startSideDeadZone (4 pt); Y subtracts hysteresis (10 pt) per 27.3 sub_100095920 / sub_1000966cc.
+        var passRight = PanTracker(source: .direct)
+        passRight.update(translation: CGPoint(x: 4.5, y: 8), velocityX: 10)
+        var passLeft = PanTracker(source: .direct)
+        passLeft.update(translation: CGPoint(x: -6.0, y: 14), velocityX: -10)
+        var passNegY = PanTracker(source: .direct)
+        passNegY.update(translation: CGPoint(x: 6.0, y: -16), velocityX: 10)
+        var indY = PanTracker(source: .indirect)
+        indY.update(translation: CGPoint(x: -10.0, y: 26), velocityX: -10)
+        ok(near(Double(passRight.visualTranslation.x), 4.5) && near(Double(passRight.visualTranslation.y), 0)
+           && near(Double(passLeft.visualTranslation.x), -6.0) && near(Double(passLeft.visualTranslation.y), 4.0)
+           && near(Double(passNegY.visualTranslation.y), -6.0)
+           && near(Double(indY.visualTranslation.x), -5.0) && near(Double(indY.visualTranslation.y), 3.0),
+           "tracker.exactXYDeadZones27_3")
 
         // Between 4 pt and 10 pt: velocity or peak velocity > 150 commits.
         var peakFlick = PanTracker(source: .direct)
@@ -191,22 +206,39 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         let stretch = PanLayout.primary(resting: rest, sensor: sensor, containerWidth: 1920, translation: CGPoint(x: 80, y: 0))
         ok(stretch.frame.width > rest.width && stretch.frame.width < rest.width * (1 + PanMetrics.xRubberbanding)
            && near(Double(stretch.frame.midX), Double(rest.midX), 0.1)
-           && stretch.contentTransitionProgress > 0 && stretch.direction == .expand,
+           && near(stretch.contentTransitionProgress, 0) && stretch.direction == .expand,
            "layout.primaryStretch")
 
-        let compress = PanLayout.primary(resting: rest, sensor: sensor, containerWidth: 1920, translation: CGPoint(x: -300, y: -40))
+        // Compact 34pt pill has zero excess height over sensor: dy=-40 must NOT collapse height below 34pt (sub_1001fb3e0 / 0x1001fb2a0).
+        let compress = PanLayout.primary(resting: rest, sensor: sensor, containerWidth: 1920, translation: CGPoint(x: -300, y: -40), yFraction: 1.0)
         ok(compress.frame.width < rest.width && compress.frame.width >= sensor.width
            && compress.frame.minX <= sensor.minX + 0.01 && compress.frame.maxX >= sensor.maxX - 0.01
-           && compress.frame.height < rest.height
+           && near(Double(compress.frame.height), Double(rest.height), 0.01)
+           && compress.contentTransitionProgress > 0
            && compress.direction == .collapse,
            "layout.primaryCompressCoversSensor")
+
+        // Tall pill (90pt) sharing top with 34pt sensor DOES compress height smoothly without clipping sensor (sub_1001fb3e0 + formUnion).
+        let tallRest = CGRect(x: 860, y: 983, width: 200, height: 90)
+        let tallCompress = PanLayout.primary(resting: tallRest, sensor: sensor, containerWidth: 1920, translation: CGPoint(x: -40, y: -40), yFraction: 1.0)
+        ok(tallCompress.frame.height < tallRest.height && tallCompress.frame.height >= sensor.height
+           && tallCompress.frame.insetBy(dx: -0.01, dy: -0.01).contains(sensor),
+           "layout.primaryTallPillCompressesWithoutClippingSensor")
+
+        // Asymmetric sensor shifted right (privacy dot): minCoverW = 2 * maxHalf keeps both sides of sensor covered.
+        let shiftedSensor = CGRect(x: 930.5, y: 1039, width: 78, height: 34)
+        let asymCompress = PanLayout.primary(resting: rest, sensor: shiftedSensor, containerWidth: 1920, translation: CGPoint(x: -300, y: 0))
+        ok(asymCompress.frame.minX <= shiftedSensor.minX + 0.01 && asymCompress.frame.maxX >= shiftedSensor.maxX - 0.01,
+           "layout.primaryAsymmetricSensorUsesMaxHalf")
 
         // Vertical upward pull (in AppKit Y-up, +dy) vs downward compression (-dy with upOffsetFactor shift).
         let adjRest = CGRect(x: 1090, y: 1039, width: 34, height: 34)
         let adjStretch = PanLayout.adjunct(resting: adjRest, deltaX: 20)
         let adjCompress = PanLayout.adjunct(resting: adjRest, deltaX: -20)
         ok(adjStretch.width > adjRest.width && adjStretch.width < adjRest.width * (1 + PanMetrics.recombineXRubberbandingStretch)
-           && adjCompress.width < adjRest.width && adjCompress.width > adjRest.width * (1 - PanMetrics.recombineXRubberbandingCompress),
+           && adjCompress.width < adjRest.width && adjCompress.width > adjRest.width * (1 - PanMetrics.recombineXRubberbandingCompress)
+           && near(Double(adjStretch.minX), Double(adjRest.minX))
+           && near(Double(adjCompress.minX), Double(adjRest.minX)),
            "layout.adjunctRecombineScale")
     }
 
@@ -264,18 +296,33 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         if case .panning(let t) = track, t.x < 0 { panVisual = true }
         ok(panVisual && commitHide == .hide(.nowPlaying) && session.hidden.contains(.nowPlaying), "flow.compactSwipeLeftHides")
 
-        // On .inert with hidden = [.nowPlaying], swipe left does nothing, swipe right reveals .nowPlaying!
+        // On .inert with hidden = [.nowPlaying], swipe left clamps dx >= 0 and does nothing; swipe right reveals .nowPlaying!
         let inertCtx = SwipeContext<PassiveElement>(
             zone: .inert, primary: nil, isInteractiveControlHit: false,
             eligibleRaw: Set([.nowPlaying]), lockEligible: Set([.nowPlaying]), isRTL: false)
         _ = session.handleDirect(phase: .began, pointX: 40, pointY: 15, timestamp: 3.0, context: inertCtx)
-        _ = session.handleDirect(phase: .changed, pointX: 15, pointY: 15, timestamp: 3.03, context: inertCtx)
+        let inertLeftPan = session.handleDirect(phase: .changed, pointX: 15, pointY: 15, timestamp: 3.03, context: inertCtx)
+        var inertLeftClamped = false
+        if case .panning(let vt) = inertLeftPan, vt.x == 0 { inertLeftClamped = true }
         let leftOnInert = session.handleDirect(phase: .ended, pointX: 15, pointY: 15, timestamp: 3.05, context: inertCtx)
         _ = session.handleDirect(phase: .began, pointX: 20, pointY: 15, timestamp: 4.0, context: inertCtx)
         _ = session.handleDirect(phase: .changed, pointX: 50, pointY: 15, timestamp: 4.03, context: inertCtx)
         let rightOnInert = session.handleDirect(phase: .ended, pointX: 50, pointY: 15, timestamp: 4.05, context: inertCtx)
-        ok(leftOnInert == .cancelPan && rightOnInert == .reveal(.nowPlaying) && session.hidden.isEmpty,
+        ok(inertLeftClamped && leftOnInert == .cancelPan && rightOnInert == .reveal(.nowPlaying) && session.hidden.isEmpty,
            "flow.inertSwipeRightReveals")
+
+        // Reveal-only unhideable AV pill with hidden item also clamps left pan to 0.
+        var revealAVSession = SwipeInteractionState<PassiveElement>()
+        revealAVSession.hidden.hide(.nowPlaying)
+        let avRevealCtx = SwipeContext<PassiveElement>(
+            zone: .compact, primary: .media(.av(.mic)), isInteractiveControlHit: false,
+            eligibleRaw: Set([.media(.av(.mic)), .nowPlaying]), lockEligible: Set([.media(.av(.mic)), .nowPlaying]), isRTL: false)
+        _ = revealAVSession.handleDirect(phase: .began, pointX: 60, pointY: 15, timestamp: 4.2, context: avRevealCtx)
+        let avLeftPan = revealAVSession.handleDirect(phase: .changed, pointX: 30, pointY: 15, timestamp: 4.23, context: avRevealCtx)
+        _ = revealAVSession.handleDirect(phase: .ended, pointX: 30, pointY: 15, timestamp: 4.25, context: avRevealCtx)
+        var avLeftClamped = false
+        if case .panning(let vt) = avLeftPan, vt.x == 0 { avLeftClamped = true }
+        ok(avLeftClamped, "flow.revealOnlyClampsLeftPan")
 
         // 2-pill split: swipe left hides primary ("timer") while adjunct (.nowPlaying) stays visible; swipe right reveals "timer".
         let splitCtx = SwipeContext<PassiveElement>(
@@ -345,6 +392,57 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
         ok(near(Double(panel.displayedShape.frame.width), Double(restWidth), 0.5),
            "panel.panCancelSettlesBack (\(panel.displayedShape.frame.width) vs \(restWidth))")
+
+        // Active privacy indicator keeps pan compression from clipping the indicator outside the capsule (27.3 sub_100096558).
+        panel.setPrivacyIndicators([.microphone])
+        panel.advance(dt: 1.0 / 60)
+        panel.setPan(translation: CGPoint(x: -300, y: 0))
+        for _ in 0..<30 { panel.advance(dt: 1.0 / 60) }
+        let panWithDot = panel.displayedShape.frame
+        let dotCenter = panel.geometry.privacyIndicatorCenter!
+        let dotRight = dotCenter.x + panel.geometry.privacyIndicatorDiameter / 2
+        ok(panWithDot.minX <= panel.geometry.inert.frame.minX + 0.1
+           && panWithDot.maxX >= panel.geometry.inert.frame.maxX - 0.1
+           && dotRight <= panWithDot.maxX - 0.5,
+           "panel.privacyIndicatorClampsPanCompression (\(panWithDot) dotRight=\(dotRight) inert=\(panel.geometry.inert.frame))")
+        panel.cancelPan()
+        for _ in 0..<60 { panel.advance(dt: 1.0 / 60) }
+        panel.setPrivacyIndicators([])
+        panel.advance(dt: 1.0 / 60)
+
+        // 2-pill split pan: panning Primary keeps 8 pt gap to Adjunct (never huge gap on left, never overlaps on right).
+        let splitLead = NSView(frame: CGRect(x: 0, y: 0, width: 40, height: 34))
+        let splitAdj = NSView(frame: CGRect(x: 0, y: 0, width: 28, height: 34))
+        panel.show(.split(primary: splitLead, adjunct: splitAdj))
+        for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
+        let splitRestPrimary = panel.displayedShape.frame
+        let splitRestAdj = panel.displayedAdjunctShape!.frame
+
+        panel.setPan(translation: CGPoint(x: -30, y: 0), onAdjunct: false)
+        for _ in 0..<20 { panel.advance(dt: 1.0 / 60) }
+        let pLeft = panel.displayedShape.frame, aLeft = panel.displayedAdjunctShape!.frame
+        let gapLeft = aLeft.minX - pLeft.maxX
+        ok(near(Double(pLeft.width), Double(splitRestPrimary.width), 0.5)
+           && pLeft.maxX >= panel.geometry.sensor.maxX - 0.1
+           && near(Double(gapLeft), 8.0, 0.5),
+           "panel.splitPrimaryLeftPanKeeps8PtGap (gap=\(gapLeft) pW=\(pLeft.width) restW=\(splitRestPrimary.width))")
+
+        panel.setPan(translation: CGPoint(x: 60, y: 0), onAdjunct: false)
+        for _ in 0..<20 { panel.advance(dt: 1.0 / 60) }
+        let pRight = panel.displayedShape.frame, aRight = panel.displayedAdjunctShape!.frame
+        let gapRight = aRight.minX - pRight.maxX
+        ok(pRight.width > splitRestPrimary.width + 2 && near(Double(gapRight), 8.0, 0.5),
+           "panel.splitPrimaryRightPanPushesAdjunctWithoutOverlap (gap=\(gapRight) pW=\(pRight.width) restW=\(splitRestPrimary.width))")
+
+        panel.setPan(translation: CGPoint(x: 24, y: 0), onAdjunct: true)
+        for _ in 0..<20 { panel.advance(dt: 1.0 / 60) }
+        let pAdjPan = panel.displayedShape.frame, aAdjPan = panel.displayedAdjunctShape!.frame
+        ok(near(Double(pAdjPan.width), Double(splitRestPrimary.width), 0.5)
+           && aAdjPan.width > splitRestAdj.width + 1
+           && near(Double(aAdjPan.minX - pAdjPan.maxX), 8.0, 0.5),
+           "panel.splitAdjunctPanLeavesPrimaryAndGapIntact (aW=\(aAdjPan.width) restAW=\(splitRestAdj.width) gap=\(aAdjPan.minX - pAdjPan.maxX))")
+        panel.cancelPan()
+        for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
 
         // User-hidden activity keeps inert pill visible & hit-testable even when GGIsland.showWhenIdle is false.
         let prevShowIdle = UserDefaults.standard.object(forKey: "GGIsland.showWhenIdle")
@@ -515,5 +613,66 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         }
         ok(fastPanel.currentShape.frame.width > slowPanel.currentShape.frame.width + 1,
            "panel.longPressResponseScaleFaster (\(fastPanel.currentShape.frame.width) vs \(slowPanel.currentShape.frame.width))")
+
+        // 9. Genuine 27.3 throughInert takeover (Music compact -> ToInert -> Campo) & 2-pill split return:
+        // Opening Spotlight over an active compact Music pill must shrink smoothly on Springs.transition (~200 ms)
+        // instead of snapping to inert in 1 frame, must survive follow-up .active (.frameChanged) calls mid-shrink,
+        // and must reverse smoothly if aborted mid-collapse.
+        let musicPanel = IslandPanel(screen: screen)
+        let albumArt = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+        let waveform = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+        musicPanel.show(.compact(leading: albumArt, trailing: waveform))
+        for _ in 0..<60 { musicPanel.advance(dt: 1.0 / 60) }
+        let musicRestW = musicPanel.displayedShape.frame.width
+        let inertW = musicPanel.geometry.inert.frame.width
+        musicPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        for _ in 0..<3 { musicPanel.advance(dt: 1.0 / 60) }   // 50 ms
+        // Follow-up .frameChanged must NOT abort/snap the smooth ToInert shrink.
+        musicPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        let midShrinkW = musicPanel.displayedShape.frame.width
+        ok(midShrinkW < musicRestW - 5 && midShrinkW > inertW + 20 && albumArt.alphaValue > 0.2,
+           "panel.campoTakeoverSmoothToInertShrink (restW=\(musicRestW) midW=\(midShrinkW) inertW=\(inertW) alpha=\(albumArt.alphaValue))")
+        for _ in 0..<11 { musicPanel.advance(dt: 1.0 / 60) }   // +183 ms -> past collisionProgress (200 ms)
+        ok(abs(musicPanel.displayedShape.frame.width - inertW) < 0.5 && albumArt.alphaValue < 0.01,
+           "panel.campoTakeoverReachesInertAtCollision (w=\(musicPanel.displayedShape.frame.width) inertW=\(inertW) alpha=\(albumArt.alphaValue))")
+
+        // 10. Returning from Campo Spotlight (.active -> .idle) into a 2-pill .split state must re-run 27.3 FromInert +
+        // fresh mitosis (primary content & 2nd pill start at alpha 0, adjunct tucked at 0.5x behind primary, never popping in 1 frame).
+        let splitPanel = IslandPanel(screen: screen)
+        let primaryDot = NSView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        let adjunctArt = NSView(frame: CGRect(x: 0, y: 0, width: 18, height: 18))
+        splitPanel.show(.split(primary: primaryDot, adjunct: adjunctArt))
+        for _ in 0..<60 { splitPanel.advance(dt: 1.0 / 60) }
+        let settledAdjunctW = splitPanel.displayedAdjunctShape?.frame.width ?? 0
+        splitPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        for _ in 0..<15 { splitPanel.advance(dt: 1.0 / 60) }   // complete 200 ms ToInert collapse before dismiss
+        splitPanel.setCampoState(.idle)
+        let frame0AdjunctW = splitPanel.displayedAdjunctShape?.frame.width ?? 0
+        ok(primaryDot.alphaValue < 0.01 && adjunctArt.alphaValue < 0.01
+           && settledAdjunctW > 20 && frame0AdjunctW > 0 && frame0AdjunctW < settledAdjunctW * 0.75,
+           "panel.campoReturnSplitStartsMitosisFromZero (pAlpha=\(primaryDot.alphaValue) aAlpha=\(adjunctArt.alphaValue) w0=\(frame0AdjunctW) wFull=\(settledAdjunctW))")
+        for _ in 0..<60 { splitPanel.advance(dt: 1.0 / 60) }
+        let restoredAdjunctW = splitPanel.displayedAdjunctShape?.frame.width ?? 0
+        ok(primaryDot.alphaValue > 0.98 && adjunctArt.alphaValue > 0.98
+           && abs(restoredAdjunctW - settledAdjunctW) < 0.5,
+           "panel.campoReturnSplitSettlesFullMitosis (pAlpha=\(primaryDot.alphaValue) aAlpha=\(adjunctArt.alphaValue) w=\(restoredAdjunctW))")
+
+        // 11. Redocking from .dropPreview -> .active must stay cleanly pinned to inert without flashing live content,
+        // and dismissing afterward (.idle) must restore Music and allow smooth privacy-indicator animation.
+        let redockPanel = IslandPanel(screen: screen)
+        let redockArt = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+        redockPanel.show(.compact(leading: redockArt, trailing: nil))
+        for _ in 0..<60 { redockPanel.advance(dt: 1.0 / 60) }
+        redockPanel.setCampoState(.dropPreview)
+        redockPanel.advance(dt: 1.0 / 60)
+        redockPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        redockPanel.advance(dt: 1.0 / 60)
+        ok(abs(redockPanel.displayedShape.frame.width - redockPanel.geometry.inert.frame.width) < 0.5
+           && redockArt.alphaValue < 0.01,
+           "panel.campoRedockFromDropPreviewStaysInertNoFlash (w=\(redockPanel.displayedShape.frame.width) alpha=\(redockArt.alphaValue))")
+        redockPanel.setCampoState(.idle)
+        for _ in 0..<60 { redockPanel.advance(dt: 1.0 / 60) }
+        ok(redockArt.alphaValue > 0.98 && redockPanel.displayedShape.frame.width > redockPanel.geometry.inert.frame.width + 20,
+           "panel.campoRedockThenIdleRestoresMusic (w=\(redockPanel.displayedShape.frame.width) alpha=\(redockArt.alphaValue))")
     }
 }

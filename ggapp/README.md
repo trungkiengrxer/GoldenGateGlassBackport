@@ -7,7 +7,8 @@ A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that b
 | Interactive glass buttons (Flexiglass) | Registers a `PlatformGlassInteractionDefinition` for `.appKit` so SwiftUI 26.6 expands glass entries itself; the 27 spring is integrated in-app, two `vibrantColorMatrix` glow layers (backdrop-aware); `.glass`/`.glassProminent` buttons become interactive by pointing DesignLibrary's `_Glass.regular` GOT slot at `_Glass.regular.interactive(true)` |
 | Traffic lights | A `MaterialProvider` stacking SDF layers like 27 `WindowControlMaterialProvider`, in a dedicated `NSHostingView` placed on `_NSThemeWidget`; grows 14 -> 16 pt on press, stretches/drifts with drags (windowControl FlexInteraction) |
 | Scroll pocket | Drops the progressive blur (`variableBlur`) and picks recipes like AppKit 27: sidebar -> ThinFilm over glass, toolbar title text -> ThinFilm, content without a title -> ConditionalPocketRecipe(ThinFilm) (transparent when key, ThinFilm on hover/inactive), hard style -> 27 HardPocket; every recipe replaces the 26.6 drawing, whether 26.6 picked soft or hard |
-| Toolbar press | AppKit toolbar platters grow and glow on press like 27 `NSToolbarPlatterView` |
+| Toolbar press | AppKit toolbar platters grow and glow on press like 27 `NSToolbarPlatterView` (using 27.3 `max(w, h)` sizing and `small -> large` interpolation so wide platters and expanded search fields stay subtle with `BigGlow = 0`) |
+| Segmented control lens | `.selectOne` `NSSegmentedControl` selection pill slides smoothly (`spring 0.35 / 1.0`, critically damped) and lifts into a clear lensing `NSGlassEffectView` (`_variant = 14`, `spring 0.25 / 1.0`, `liquidLens` velocity stretch) during press and drag |
 | Sidebar | No floating sidebars, like AppKit 27 (`wantsFloatingAppearance`/`_hasFloatingAppearance` always NO); AppKit icons tinted with the accent color in key windows, labelColor otherwise; semibold selected row text without accent tint; SwiftUI `List(.sidebar)` icons and Catalyst sidebars like 27; optional 27 `SidebarRecipe` glass parameters (needs the GGGlass shader) |
 | Menu glass | Context/popup menus: a faint LittleGlow spot under the pointer while pressing or dragging in the menu (the 27 `menu` pointer set, no growth), via a `-[NSMenuTrackingSession handleEvent:]` hook in place of 27 `_NSFlexiglassInteractionDriver` |
 | Window corners | 27 radius: 16 pt for every titled window and sheet, 26 for alerts (26.6: 15/16/20/26 by window and toolbar style); window shape and shadow follow |
@@ -25,6 +26,7 @@ A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that b
 | `Sources/WindowControl.swift`, `Sources/WindowControlHook.m` | traffic lights |
 | `Sources/Pocket.m` | scroll pocket |
 | `Sources/ToolbarPress.swift` | AppKit toolbar press |
+| `Sources/SegmentedLens.swift` | 27.3 `NSSegmentedControl` sliding pill and `liquidLens` glass bubble (AppKit + QuartzCore only) |
 | `Sources/Sidebar.m` | 27 sidebar: not floating, icon/text colors per 27 `NSTintConfiguration`, semibold selected row text, `SidebarRecipe` glass parameters (separate key), App Store style glass search field |
 | `Sources/SidebarIcon.swift`, `Sources/SidebarIcon.m` | SwiftUI sidebar icons: a `ColorProvider` picks the environment color. The guarded closure is resolved from `SensoryFeedback.release + 0x620` within loaded SwiftUI TEXT; the App Store search patch uses DesignLibrary's own TEXT + `0x84678` with an exact 19-byte guard |
 | `Sources/SidebarUIKit.m` | Catalyst app sidebars like 27: non-floating tab sidebar (abutted background), 27 metrics (radius, platter insets 0, glass background kept), no extra 8 pt top inset, abutted background for split view sidebar columns |
@@ -52,7 +54,7 @@ ggapp/build.sh
 ggapp/tests/abi.sh && ggapp/tests/run-tests.sh && ggapp/tests/cli.sh
 ```
 
-Window tests (they open windows and may take focus): `ggapp/tests/app.sh <mode> [VAR=value...]`, where mode is one of `flex`, `controls`, `lights`, `pocket`, `toolbar`, `sidebar`, `corners`, `menu`, `legibility`, `recipes`, `settings`, `searchfield`, `glassflip`. For example:
+Window tests (they open windows and may take focus): `ggapp/tests/app.sh <mode> [VAR=value...]`, where mode is one of `flex`, `controls`, `lights`, `pocket`, `toolbar`, `segmented`, `sidebar`, `corners`, `menu`, `legibility`, `recipes`, `settings`, `searchfield`, `glassflip`. For example:
 
 ```bash
 ggapp/tests/app.sh recipes GG_ABI_FAKE=2
@@ -92,6 +94,7 @@ The Settings slider preview uses images and string tables from macOS 27 (Apple a
 | `GGApp.trafficLights` | traffic lights |
 | `GGApp.pocket` | scroll pocket |
 | `GGApp.toolbarPress` | AppKit toolbar press (interactive platter glass) |
+| `GGApp.segmentedLens` | 27.3 `NSSegmentedControl` sliding selection pill and `liquidLens` drag bubble |
 | `GGApp.sidebar` | 27 sidebar (not floating, icon/text colors, semibold selected row text) |
 | `GGApp.sidebarGlass` | **off by default**: writes the 27 `SidebarRecipe` glass parameters into the sidebar filter; enable only when the GGGlass shader recognizes this signature |
 | `GGApp.sidebarCatalyst` | Catalyst app sidebars (Podcasts, Books...) edge to edge from top to bottom, with a glass background, like macOS 27 |

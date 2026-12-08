@@ -112,6 +112,25 @@ static id ggViewOf(CALayer *l) {
     return nil;
 }
 
+/// Identifies macOS 27.3 Campo Spotlight platters so they stay immune to the system NSGlassTintAmount slider
+/// while default Spotlight (when GGApp.spotlightCampo is disabled) continues following the slider normally.
+int gg_recipe_campo_kind(CALayer *l) {
+    id view = ggViewOf(l);
+    if (!view) return 0;
+    SEL selId = sel_registerName("identifier");
+    SEL selSuper = sel_registerName("superview");
+    for (id v = view; v; v = ((id (*)(id, SEL))objc_msgSend)(v, selSuper)) {
+        if ([v respondsToSelector:selId]) {
+            id ident = ((id (*)(id, SEL))objc_msgSend)(v, selId);
+            if ([ident isKindOfClass:[NSString class]]) {
+                if ([(NSString *)ident isEqualToString:@"GGSpotlightTopPlatter"]) return 1;
+                if ([(NSString *)ident isEqualToString:@"GGSpotlightResultsPlatter"]) return 2;
+            }
+        }
+    }
+    return 0;
+}
+
 typedef struct { int recipe; bool dark, inactive, entry; } GGState;
 
 /// Picks the 27 recipe and state. false: unknown, keep the old code (the shader guesses).
@@ -253,8 +272,20 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     float x = ggShortSide(l);
     if (x < 1) return nil;   // before layout: bounds 0, rewritten once bounds exist (setBounds: hook)
     if (ggMixedElements(l)) return nil;
+    int campo = gg_recipe_campo_kind(l);
     GGState s;
-    if (!ggResolve(l, face, &s)) return nil;
+    if (campo == 1) {
+        // Campo top pill: encode GG_R_CLEAR (dark, a=0.5) so GGGlass skips Regular's 8pt blur_fill,
+        // luma_compress (0.46), and ring_shadow while applying exact 27.3 CampoGlass.backdrop keys below.
+        a = 0.5f;
+        s = (GGState){GG_R_CLEAR, true, false, false};
+    } else if (campo == 2) {
+        // Campo results card: standard 27.3 Dark Regular Liquid Glass (unaffected by system slider).
+        a = 0.5f;
+        s = (GGState){GG_R_REGULAR, true, false, false};
+    } else if (!ggResolve(l, face, &s)) {
+        return nil;
+    }
     bool nc = s.recipe == GG_R_CHICLET || s.recipe == GG_R_NOTIF;
     // Notification cards: surfaceSize(.medium) = recipe computed with short side 166; the "x" button (20..24 pt) has no
     // surfaceSize. Simplification: cards and buttons are told apart by a 40 pt threshold, other large regular glass in
@@ -263,6 +294,28 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     // Widgets/cards: the code's inactive bit carries subdued (the shader does not apply inactive to these two recipes).
     int32_t code = gg_recipe_encode(s.recipe, nc ? face.subdued : s.inactive, s.dark, ggFlagOf(f), a);
     GG27Params p = gg27_recipe_params(s.recipe, s.dark, s.inactive, a, x);
+    if (campo == 1) {
+        // Exact macOS 27.3 CampoGlass.backdrop floats decoded from MenuBarAgent.arm64e sub_10058fa24 (0x1005fb110..0x1005fb180).
+        p.faceBlack = 0.0f;
+        p.faceWhite = 1.0f;
+        p.faceSat = 1.2f;
+        p.faceFill[0] = 0.0f; p.faceFill[1] = 0.0f; p.faceFill[2] = 0.0f; p.faceFill[3] = 0.4f;
+        p.blurRadius = 2.0f;
+        p.blurOpacity[0] = 1.0f; p.blurOpacity[1] = 0.0f; p.blurOpacity[2] = 0.75f; p.blurOpacity[3] = 1.0f;
+        p.blurDistance[0] = -224.0f; p.blurDistance[1] = -1.0f; p.blurDistance[2] = 0.0f; p.blurDistance[3] = 0.0f;
+        p.innerAmount = -60.0f;
+        p.innerHeight = 16.66665f;
+        p.outerAmount = 44.8f;
+        p.outerHeight = 28.0f;
+        p.refractionOpacity = 1.0f;
+        p.bleedOpacity = 0.0f;
+    }
+    if (campo > 0) {
+        // Disable in-layer recipe shadow (unpadded SPSpotlightPanel clips recipe shadows into a square box)
+        // while keeping outerAmount and CABackdropLayer.marginWidth intact so partial dirty-rect redraws never seam.
+        p.shadowOpacity = 0.0f;
+        p.shadowRadius = 0.0f;
+    }
     if (s.recipe == GG_R_CHICLET && face.boost && !s.dark && !s.inactive) p.faceWhite = 1;   // flag 0x42000 (Modifier 0x195efe6f0)
     float pl = 1 / (float)fmax(l.contentsScale, 1);
     // RegularBase perceptualBuckets, from the resolved Spec: before subdued (Parameters level) and before the entry field
@@ -278,7 +331,18 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
         for (int i = 0; i < 4; i++) p.blurOpacity[i] = p.blurDistance[i] = 0;
     }
     NSDictionary *v = ggValues(p, code);
-    if (s.recipe == GG_R_CHICLET) {   // ChicletRecipe.Modifier, P branch: resolutionAdequacy
+    if (campo == 1) {
+        NSMutableDictionary *m = [v mutableCopy];
+        m[@"inputRefractionDistance0"] = @(-2.0f);
+        m[@"inputRefractionDistance1"] = @(-1.33333f);
+        v = m;
+    }
+    if (campo == 1) {
+        // Native 1:1 backdrop capture on the 480x90 / 520x86 Campo search pill: prevents 26.6 QuartzCore's
+        // 4x downsample (scale=0.25) from bleeding partial dirty-rect edges (4 px dark vertical seams at
+        // x_cursor +/- 74 pt) and preserves crisp 27.3 CampoGlass clear refraction.
+        scale = 1.0f;
+    } else if (s.recipe == GG_R_CHICLET) {   // ChicletRecipe.Modifier, P branch: resolutionAdequacy
         float fillOp = a > 0.5f ? 2 * (a - 0.5f) : 0;
         scale = gg27_backdrop_scale(p.blurRadius, p.faceFill[3], fillOp, pl);
     }
@@ -344,7 +408,7 @@ bool gg_recipe_apply(id f, CALayer *l, float a) {
     if (!ours) face = ggFaceOf(f);
     face.x = ggShortSide(l);
     ggSetFace(l, face);   // remember -2 too (26.6 animation frame): later rewrites (bounds, window) must not apply the old identity over it
-    if (face.recipe == -2) return false;
+    if (face.recipe == -2 && gg_recipe_campo_kind(l) == 0) return false;
     NSDictionary *v = ggPlan(f, l, face, a);
     if (!v) return false;
     ggApplyPlan(v, f, l, nil);
@@ -393,7 +457,10 @@ bool gg_recipe_recode(CALayer *l, float a) {
     gg_recipe_install();
     if (!ggEnabled()) return false;
     GGFace face;
-    if (!ggGetFace(l, &face)) return false;
+    if (!ggGetFace(l, &face)) {
+        if (gg_recipe_campo_kind(l) == 0) return false;
+        face = (GGFace){GG_R_REGULAR, true, false, 0, false, false, false};
+    }
     BOOL any = NO;
     for (id f in l.filters) {
         if (!ggIsGlassFilter(f)) continue;
@@ -411,7 +478,12 @@ bool gg_recipe_recode(CALayer *l, float a) {
 
 static void ggRecodeTree(CALayer *l, int depth) {
     if (!l || depth > 64) return;
-    gg_recipe_recode(l, gg_legibility_current());
+    // Campo platters (GGSpotlightTopPlatter / GGSpotlightResultsPlatter) are always dark, active, and
+    // slider-independent; once applied, skip synchronous window key/main recoding (e.g. click-outside deactivate).
+    GGFace face;
+    if (!(ggGetFace(l, &face) && gg_recipe_campo_kind(l) > 0)) {
+        gg_recipe_recode(l, gg_legibility_current());
+    }
     for (CALayer *s in l.sublayers) ggRecodeTree(s, depth + 1);
 }
 
@@ -427,6 +499,9 @@ static void hBackdropSetBounds(CALayer *self, SEL _cmd, CGRect b) {
     ((void (*)(id, SEL, CGRect))up)(self, _cmd, b);
     GGFace face;
     if (!ggGetFace(self, &face) || fabsf(ggShortSide(self) - face.x) <= 0.5f) return;
+    // Campo top pill uses fixed, size-independent 27.3 CampoGlass.backdrop parameters; avoid per-frame
+    // filter rewrites while GGSpotlightTopPlatter animates 59x32 <-> 480x90.
+    if (gg_recipe_campo_kind(self) == 1) return;
     __weak CALayer *weak = self;
     dispatch_async(dispatch_get_main_queue(), ^{   // outside the running layout pass
         CALayer *l = weak;

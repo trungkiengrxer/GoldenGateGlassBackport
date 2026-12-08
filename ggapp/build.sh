@@ -49,5 +49,11 @@ swiftc -target x86_64-apple-macos26.0 -O -emit-library -o $b/GGLegibility.dylib 
     -framework Foundation -framework QuartzCore -framework CoreGraphics \
     -F/System/Library/PrivateFrameworks -Xlinker -weak_framework -Xlinker SkyLight \
     ${here:h}/island/Sources/Metrics.swift ${here:h}/island/Sources/ObstructionGeometry.swift $legobjs
-codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib 2>/dev/null
-echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib and $b/GGLegibility.dylib"
+# GGSpotlight.dylib: macOS 27.3 Campo floating Spotlight UI shell (AppKit/QuartzCore only, no SwiftUI SPI).
+clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -c -o $b/obj/spotlight-entry.o $here/Spotlight/SpotlightEntry.m
+swiftc -target x86_64-apple-macos26.0 -O -module-name GGSpotlight -emit-library -o $b/GGSpotlight.dylib \
+    -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGSpotlight.dylib \
+    -framework AppKit -framework QuartzCore -framework CoreGraphics -framework Foundation \
+    $here/Sources/Spring.swift ${here:h}/island/Sources/SpotlightWire.swift $here/Spotlight/SpotlightCampo.swift $b/obj/spotlight-entry.o
+codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib $b/GGSpotlight.dylib 2>/dev/null
+echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib, $b/GGLegibility.dylib and $b/GGSpotlight.dylib"

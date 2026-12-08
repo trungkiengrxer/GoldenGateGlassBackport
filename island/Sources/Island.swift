@@ -286,8 +286,8 @@ final class IslandPanel: NSPanel {
     var onScroll: ((CGPoint, CGFloat, CGFloat) -> Void)?
     /// Direct pointer gesture in panel window coordinates (with optional content-view point and timestamp).
     var onDirectDrag: ((CGPoint, CGPoint?, DragPhase, TimeInterval) -> Void)?
-    /// Scroll gesture in panel window/content coordinates with phase and natural-scroll metadata.
-    var onScrollGesture: ((CGPoint?, NSEvent.Phase, NSEvent.Phase, CGFloat, CGFloat, Bool, TimeInterval) -> Void)?
+    /// Scroll gesture in panel window coordinates, optional content coordinates, phase, deltas, natural-scroll flag, and timestamp.
+    var onScrollGesture: ((CGPoint, CGPoint?, NSEvent.Phase, NSEvent.Phase, CGFloat, CGFloat, Bool, TimeInterval) -> Void)?
     /// True when at least one Live Activity is hidden via swipe so the inert pill stays reachable to swipe-reveal.
     var hasHiddenActivity = false {
         didSet {
@@ -300,6 +300,160 @@ final class IslandPanel: NSPanel {
         setHidden(idleHidden(.inert, showWhenIdle: showsIdle, settled: animator.isSettled))
         render(animator.current)
         wake()
+    }
+
+    private var campoOwnsPrimary: Bool {
+        switch campoState {
+        case .active: return !campoTakeoverCollapsing
+        case .draggingOut: return true
+        case .idle, .preCollapse, .dropPreview: return false
+        }
+    }
+
+    func setCampoState(_ state: SpotlightCampoHostState) {
+        let prev = campoState
+        campoState = state
+        let rest = layout(shown).target
+        let dir = SpotlightCampoPanelPolicy.directive(
+            for: state,
+            inertFrame: geometry.inert.frame,
+            inertCornerRadius: geometry.inert.cornerRadius,
+            sensorFrame: geometry.sensor,
+            restFrame: rest.frame,
+            restCornerRadius: rest.cornerRadius,
+            isInertZone: zone == .inert,
+            restKeyLineOpacity: keyLineOpacity(zone)
+        )
+        // Never toggle ignoresMouseEvents = true/false on a transparent borderless NSPanel: calling
+        // ignoresMouseEvents = false clears WindowServer's per-pixel alpha event shape and makes the entire
+        // 520x480 frame permanently swallow mouse clicks for all apps underneath. Rely on hitPath.
+        alphaValue = dir.alphaValue
+        if dir.forcesSensorBackingVisible {
+            hidden = false
+            hideTime = IdleHide.duration
+        } else if state != .idle {
+            setHidden(false)
+        }
+        if dir.snapsToInert {
+            // Genuine 27.3 CenterHUDPrimaryThroughInertZoneModelComponent Leg 1 (ToInert):
+            // when Spotlight takes over an active Live Activity (e.g. Music compact or 2-pill split),
+            // smoothly shrink the pill, fade/blur its content, and recombine any 2nd pill on
+            // Springs.transition (0.75/0.3843) until Springs.collisionProgress (0.9668, ~200 ms)
+            // instead of snapping to the camera hole in 1 frame.
+            if case .active = state {
+                if campoTakeoverCollapsing {
+                    // Preserve in-progress ToInert collapse across follow-up .frameChanged updates.
+                    wake()
+                    return
+                }
+                let wasAlreadyActive: Bool = {
+                    switch prev {
+                    case .active, .draggingOut, .dropPreview: return true
+                    case .idle, .preCollapse: return false
+                    }
+                }()
+                if !wasAlreadyActive && zone != .inert {
+                    let t = Springs.transition
+                    campoTakeoverCollapsing = true
+                    campoCollapseBoundary = Tween(0)
+                    campoCollapseBoundary.set(1, response: t.response, damping: t.damping)
+                    primaryHover = HoverSpring()
+                    adjHover = HoverSpring()
+                    let current = animator.current
+                    animator.setTarget(geometry.inert, response: t.response, damping: t.damping)
+                    fade.set(0, response: t.response, damping: t.damping)
+                    front.scale.set(Double(contentEntryScale(from: geometry.inert.frame.size, to: current.frame.size)),
+                                    response: t.response, damping: t.damping)
+                    shadowAlpha.set(0, response: t.response, damping: t.damping)
+                    keyLineAlpha.set(0, response: KeyLine.disappearSpring.response, damping: KeyLine.disappearSpring.damping)
+                    if adjunct != nil {
+                        pendingAdjunct = nil
+                        recombine(primary: geometry.inert, current: current, response: t.response)
+                    }
+                    render(animator.current)
+                    wake()
+                    return
+                }
+            }
+            campoTakeoverCollapsing = false
+            campoCollapseBoundary = Tween(1)
+            // SPSpotlightPanel (level 26, above IslandPanel level 25) owns the continuous inert <-> 480x90
+            // morph shell. Keep IslandPanel solid black at exact inertPill (alphaValue = 1.0, no 480x90
+            // expansion, no fade-to-zero, no rim/shadow/content leak) as a rock-solid sensor backing.
+            animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
+            primaryHover = HoverSpring()
+            adjHover = HoverSpring()
+            keyLineAlpha = Tween(dir.keyLineOpacity)
+            shadowAlpha = Tween(0)
+            render(animator.current)
+            wake()
+            return
+        }
+        let wasCollapsing = campoTakeoverCollapsing
+        campoTakeoverCollapsing = false
+        campoCollapseBoundary = Tween(1)
+        switch state {
+        case .preCollapse, .dropPreview:
+            animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
+                               response: 0.4, damping: 0.7)
+            keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
+            wake()
+        case .idle:
+            let returningFromTakeover: Bool = {
+                switch prev {
+                case .active, .draggingOut: return true
+                case .idle, .preCollapse, .dropPreview: return false
+                }
+            }()
+            if returningFromTakeover {
+                let t = Springs.transition
+                animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
+                                   response: t.response, damping: t.damping)
+                shadowAlpha.set(Double(zone.shadow.opacity), response: t.response, damping: t.damping)
+                if zone != .inert {
+                    if wasCollapsing {
+                        // User aborted mid-ToInert collapse: reverse smoothly from current mid-shrink state.
+                        front.scale.set(1, response: t.response, damping: t.damping)
+                        fade.set(1, response: t.response, damping: t.damping)
+                        if let adjView = shown.adjunctView {
+                            divide(adjView, primary: rest, current: animator.current, response: t.response)
+                        }
+                    } else {
+                        // Genuine 27.3 FromInert + Mitosis return: unblur/scale primary content out of inert
+                        // and bud the 2nd pill cleanly from primary's right end instead of popping on screen in 1 frame.
+                        let oldSize = animator.current.frame.size
+                        let newSize = dir.targetFrame.size
+                        front.scale = Tween(Double(contentEntryScale(from: oldSize, to: newSize)))
+                        front.scale.set(1, response: t.response, damping: t.damping)
+                        fade = Tween(0)
+                        fade.set(1, response: t.response, damping: t.damping)
+                        if let adjView = shown.adjunctView {
+                            adjunct = nil
+                            pendingAdjunct = nil
+                            divide(adjView, primary: rest, current: animator.current, response: t.response)
+                        }
+                    }
+                }
+                let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
+                keyLineAlpha.set(dir.keyLineOpacity, response: k.response, damping: k.damping)
+            } else {
+                if prev != .idle {
+                    animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
+                                       response: 0.4, damping: 0.7)
+                    shadowAlpha.set(Double(zone.shadow.opacity), response: 0.4, damping: 0.7)
+                }
+                keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
+            }
+            if zone == .inert {
+                setHidden(idleHidden(.inert, showWhenIdle: showsIdle, settled: animator.isSettled))
+            } else {
+                setHidden(false)
+            }
+            render(animator.current)
+            wake()
+        case .active, .draggingOut:
+            break
+        }
     }
 
     private(set) var expandedType: ExpandedType?
@@ -321,7 +475,12 @@ final class IslandPanel: NSPanel {
     private var fade = Tween(1)
     private var primaryHover = HoverSpring(), adjHover = HoverSpring()
     private var panX = Tween(0), panY = Tween(0)
+    private var panOnAdjunct = false
+    private var panPointerY: CGFloat?
     private var keyLineAlpha = Tween(0), shadowAlpha = Tween(0)
+    private var campoState: SpotlightCampoHostState = .idle
+    private var campoTakeoverCollapsing = false
+    private var campoCollapseBoundary = Tween(1)
     /// User hide when idle (IdleHide): whether the black fill is hidden or hiding, and the time since that last changed.
     private var hidden = false, hideTime = IdleHide.duration
     private var pointer: CGPoint?            // screen point while the pointer is over the island
@@ -363,7 +522,21 @@ final class IslandPanel: NSPanel {
     var currentShape: IslandShape { animator.current }
     /// What is on screen: the current shape with pan rubberbanding, hover scale, and lean applied.
     var displayedShape: IslandShape {
-        primaryHover.apply(to: panned(animator.current, sensor: geometry.sensor).shape)
+        let localShown = splitShapes(for: animator.current).shown
+        let screenFrame = SpotlightCampoPanelPolicy.displayedScreenRect(
+            campoOwnsPrimary: campoOwnsPrimary,
+            inertScreenRect: geometry.inert.frame,
+            localShownRect: localShown.frame,
+            panelFrame: frame
+        )
+        let r = campoOwnsPrimary ? geometry.inert.cornerRadius : localShown.cornerRadius
+        return IslandShape(frame: screenFrame, cornerRadius: r)
+    }
+
+    var displayedAdjunctShape: IslandShape? {
+        guard !campoOwnsPrimary else { return nil }
+        return splitShapes(for: animator.current).adjunct?
+            .offsetBy(dx: frame.minX, dy: frame.minY)
     }
 
     convenience init(screen: NSScreen) {
@@ -576,15 +749,24 @@ final class IslandPanel: NSPanel {
         let t = Springs.transition
         let scale = responseScale ?? (momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale)
         let response = t.response * scale
+        panOnAdjunct = false
+        panPointerY = nil
         panX.set(0, response: response, damping: t.damping)
         panY.set(0, response: response, damping: t.damping)
         let s = zone.shadow
         background.shadowRadius = s.radius
         background.shadowOffset = CGSize(width: 0, height: -s.offsetY)
-        shadowAlpha.set(Double(s.opacity), response: response, damping: t.damping)
-        let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
-        keyLineAlpha.set(keyLineOpacity(zone), response: k.response, damping: k.damping)
-        setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
+        if campoOwnsPrimary {
+            shadowAlpha = Tween(0)
+            keyLineAlpha = Tween(0)
+            hidden = false
+            hideTime = IdleHide.duration
+        } else {
+            shadowAlpha.set(Double(s.opacity), response: response, damping: t.damping)
+            let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
+            keyLineAlpha.set(keyLineOpacity(zone), response: k.response, damping: k.damping)
+            setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
+        }
 
         // Content choreography (sub_10011a8a8, island-re): the new item is set at once to blur 16.666, opacity 0 and
         // scale min(old / new) (sub_10011c0c8), then springs to blur 0, opacity 1, identity on the transition spring;
@@ -612,7 +794,13 @@ final class IslandPanel: NSPanel {
             fade.set(1, response: response, damping: t.damping)
         }
         let current = animator.current, targetChanged = target.frame != animator.targetFrame
-        animator.setTarget(target, response: response, damping: t.damping)
+        if campoOwnsPrimary {
+            animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
+        } else if campoTakeoverCollapsing {
+            animator.setTarget(geometry.inert, response: t.response, damping: t.damping)
+        } else {
+            animator.setTarget(target, response: response, damping: t.damping)
+        }
         if let view = state.adjunctView { divide(view, primary: target, current: current, response: response) }
         else {
             pendingAdjunct = nil
@@ -767,8 +955,10 @@ final class IslandPanel: NSPanel {
     }
 
     /// Tracks live horizontal swipe displacement using 27.3 pan tracking spring (0.694 / 0.85).
-    func setPan(translation: CGPoint) {
+    func setPan(translation: CGPoint, onAdjunct: Bool = false, pointerY: CGFloat? = nil) {
         let s = PanMetrics.trackingSpring
+        panOnAdjunct = onAdjunct
+        panPointerY = pointerY
         panX.set(Double(translation.x), response: s.response, damping: s.damping)
         panY.set(Double(translation.y), response: s.response, damping: s.damping)
         wake()
@@ -784,10 +974,38 @@ final class IslandPanel: NSPanel {
 
     private func panned(_ shape: IslandShape, sensor: CGRect) -> (shape: IslandShape, blur: Double) {
         guard abs(panX.value) > 0.01 || abs(panY.value) > 0.01 else { return (shape, 0) }
+        let yFraction = panPointerY.map {
+            shape.frame.height > 0 ? min(max(Double((shape.frame.maxY - $0) / shape.frame.height), 0), 1) : 0
+        } ?? 0.5
         let res = PanLayout.primary(resting: shape.frame, sensor: sensor, containerWidth: geometry.screen.width,
-                                    translation: CGPoint(x: panX.value, y: panY.value))
+                                    translation: CGPoint(x: panX.value, y: panY.value), yFraction: yFraction)
         return (IslandShape(frame: res.frame, cornerRadius: shape.cornerRadius),
                 res.contentTransitionProgress * PanMetrics.maxContentBlur)
+    }
+
+    private func splitShapes(for shape: IslandShape) -> (
+        local: IslandShape,
+        panLocal: IslandShape,
+        shown: IslandShape,
+        adjunct: IslandShape?,
+        panBlur: Double
+    ) {
+        let local = shape.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let minSensorLocal = geometry.panMinimumSensor.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let panPrimary = (panOnAdjunct && adjunct != nil) ? (local, 0.0) : panned(local, sensor: minSensorLocal)
+        let panLocal = panPrimary.0
+        let shown = primaryHover.apply(to: panLocal)
+        let primaryHoverShiftX = shown.frame.maxX - panLocal.frame.maxX
+        let panWorld = panLocal.offsetBy(dx: frame.minX, dy: frame.minY)
+        let adj = adjunct.map { a -> IslandShape in
+            let s = a.motion.shape(primary: panWorld, in: geometry)
+            var af = s.frame.offsetBy(dx: -frame.minX + primaryHoverShiftX, dy: -frame.minY)
+            if panOnAdjunct, abs(panX.value) > 0.01 {
+                af = PanLayout.adjunct(resting: af, deltaX: panX.value)
+            }
+            return adjHover.apply(to: IslandShape(frame: af, cornerRadius: s.cornerRadius))
+        }
+        return (local, panLocal, shown, adj, panPrimary.1)
     }
 
     private func wake() {
@@ -832,11 +1050,24 @@ final class IslandPanel: NSPanel {
                 show(p.state, momentary: p.momentary, responseScale: p.responseScale)
             }
         }
-        setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
+        if campoTakeoverCollapsing {
+            _ = campoCollapseBoundary.step(dt)
+            if campoCollapseBoundary.value >= Springs.collisionProgress {
+                campoTakeoverCollapsing = false
+                campoCollapseBoundary = Tween(1)
+                animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
+                keyLineAlpha = Tween(0)
+                shadowAlpha = Tween(0)
+            }
+        }
+        if campoState == .idle {
+            setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
+        }
         hideTime = min(hideTime + dt, IdleHide.duration)
         let tweens = [fade.step(dt), primaryHover.step(dt), adjHover.step(dt),
                       panX.step(dt), panY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
-                      front.scale.step(dt), back.scale.step(dt), mitosisProgress.step(dt), hideTime >= IdleHide.duration]
+                      front.scale.step(dt), back.scale.step(dt), mitosisProgress.step(dt),
+                      hideTime >= IdleHide.duration]
         var adjunctSettled = true
         if var a = adjunct {
             let moved = a.motion.step(dt, primary: shape, in: geometry)
@@ -859,8 +1090,12 @@ final class IslandPanel: NSPanel {
         }
         // 0x100107800: mitosis remains enabled until the adjunct transition reports completed.
         if adjunctSettled { mitosis = false }
+        if (panOnAdjunct || panPointerY != nil), tweens[3], tweens[4], abs(panX.value) <= 0.01, abs(panY.value) <= 0.01 {
+            panOnAdjunct = false
+            panPointerY = nil
+        }
         render(shape)
-        if animator.isSettled && !tweens.contains(false) && adjunctSettled {
+        if !campoTakeoverCollapsing && animator.isSettled && !tweens.contains(false) && adjunctSettled {
             for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
             outgoing = []
             link.isPaused = true
@@ -870,31 +1105,42 @@ final class IslandPanel: NSPanel {
     private func render(_ shape: IslandShape) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let local = IslandShape(frame: shape.frame.offsetBy(dx: -frame.minX, dy: -frame.minY), cornerRadius: shape.cornerRadius)
-        let (panLocal, panBlur) = panned(local, sensor: geometry.sensor.offsetBy(dx: -frame.minX, dy: -frame.minY))
+        let layoutShapes = splitShapes(for: shape)
+        let local = layoutShapes.local
+        let panLocal = layoutShapes.panLocal
+        let panBlur = layoutShapes.panBlur
         let k = CGFloat(primaryHover.scale.value), offset = CGPoint(x: primaryHover.x.value, y: primaryHover.y.value)
-        let shown = primaryHover.apply(to: panLocal)
+        let inertLocal = IslandShape(
+            frame: SpotlightCampoPanelPolicy.windowLocalRect(fromScreen: geometry.inert.frame, panelFrame: frame),
+            cornerRadius: geometry.inert.cornerRadius
+        )
+        let shown = campoOwnsPrimary ? inertLocal : layoutShapes.shown
         let path = islandPath(shown)
         // IdleHide shrinks the black fill only: the key line and shadow are already 0 when idle, and the 1 pt capture
         // view must stay as it is to keep the key line backdrop alive.
-        let f = IdleHide.factors(hideTime, hiding: hidden), sf = shown.frame
+        let f = campoOwnsPrimary ? (w: CGFloat(1), h: CGFloat(1)) : IdleHide.factors(hideTime, hiding: hidden), sf = shown.frame
         let w = sf.width * f.w, h = sf.height * f.h
         var fill = f == (1, 1) ? path
             : islandPath(IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2))
-        // Adjunct capsule: keeps interContainerPadding past primary's hovered trailing edge, with its own hover transform.
-        let primaryHoverShiftX = shown.frame.maxX - panLocal.frame.maxX
-        let adj = adjunct.map { a -> IslandShape in
-            let s = a.motion.shape(primary: shape, in: geometry)
-            var af = s.frame.offsetBy(dx: -frame.minX + primaryHoverShiftX, dy: -frame.minY)
-            if abs(panX.value) > 0.01 { af = PanLayout.adjunct(resting: af, deltaX: panX.value) }
-            return adjHover.apply(to: IslandShape(frame: af, cornerRadius: s.cornerRadius))
-        }
+        // Adjunct capsule: keeps interContainerPadding past primary's hovered & panned trailing edge, with its own hover transform.
+        let adj = campoOwnsPrimary ? nil : layoutShapes.adjunct
         var hit = path
         if let adj {
             let both = CGMutablePath(), adjPath = islandPath(adj)
             both.addPath(fill); both.addPath(adjPath)
             fill = both
             let h2 = CGMutablePath(); h2.addPath(path); h2.addPath(adjPath); hit = h2
+        }
+        let campoNeck: SpotlightMitosisNeck? = {
+            guard case let .draggingOut(screenPill, _, dragDelta) = campoState else { return nil }
+            let localPill = screenPill.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            return SpotlightMitosisGeometry.neck(sensorRect: shown.frame, spotlightTopPill: localPill, dragDelta: dragDelta)
+        }()
+        if let neck = campoNeck {
+            let merged = CGMutablePath()
+            merged.addPath(fill)
+            merged.addPath(neck.path)
+            fill = merged
         }
         let joined = mitosis && adj != nil
         // Separate ordinary backgrounds and inset mitosis sources, as in 0x1001b4694..0x1001b46e8.
@@ -909,10 +1155,16 @@ final class IslandPanel: NSPanel {
                 sources.addPath(islandPath(Metaball.source(s, scale: geometry.scale)))
             }
             blob.path = sources
+        } else if let neck = campoNeck {
+            let sources = CGMutablePath()
+            sources.addPath(islandPath(Metaball.source(shown, scale: geometry.scale)))
+            sources.addPath(neck.path)
+            blob.path = sources
         } else {
             blob.path = CGPath(rect: CGRect(x: local.frame.midX, y: local.frame.midY, width: 1, height: 1), transform: nil)
         }
-        background.shadowOpacity = Float(max(shadowAlpha.value, 0))
+        alphaValue = 1
+        background.shadowOpacity = campoOwnsPrimary ? 0 : Float(max(shadowAlpha.value, 0))
         let t = KeyLine.thickness
         let ring = CGMutablePath()
         // The even-odd ring would cut through the primary while the adjunct is still under it: ring it once clear.
@@ -922,10 +1174,13 @@ final class IslandPanel: NSPanel {
             ring.addPath(islandPath(s))
         }
         keyLine.path = ring
-        keyLineGroup.opacity = joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
-            ? 0 : Float(min(max(keyLineAlpha.value, 0), 1))
-        island.hitPath = hidden ? nil : hit   // a hidden island takes no clicks or hover
-        if let a = adjunct, let adj, a.view.superview === island {
+        keyLineGroup.opacity = campoOwnsPrimary ? 0
+            : (joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
+               ? 0 : Float(min(max(keyLineAlpha.value, 0), 1)))
+        island.hitPath = (hidden || campoState != .idle) ? nil : hit   // hidden or Campo-yielded island takes no clicks or hover
+        if campoOwnsPrimary, let a = adjunct, a.view.superview === island {
+            a.view.alphaValue = 0
+        } else if let a = adjunct, let adj, a.view.superview === island {
             let s = a.view.bounds.size, p = min(max(a.fade.value, 0), 1)
             a.view.setFrameOrigin(CGPoint(x: adj.frame.midX - s.width / 2, y: adj.frame.midY - s.height / 2))
             a.view.alphaValue = p
@@ -949,9 +1204,10 @@ final class IslandPanel: NSPanel {
             var inverse = a.inverted()
             c.mask.path = path.copy(using: &inverse)
         }
-        let p = min(max(fade.value, 0), 1)
-        place(incoming, panLocal.frame, alpha: p, followShape: followsShape, extraBlur: panBlur)
-        place(outgoing, panLocal.frame, alpha: 1 - p, followShape: false, extraBlur: panBlur)
+        let campoContentScale = (campoState == .idle || campoState == .preCollapse || campoTakeoverCollapsing) ? 1.0 : 0.0
+        let rawFade = min(max(fade.value, 0), 1)
+        place(incoming, panLocal.frame, alpha: rawFade * campoContentScale, followShape: followsShape, extraBlur: panBlur)
+        place(outgoing, panLocal.frame, alpha: (1 - rawFade) * campoContentScale, followShape: false, extraBlur: panBlur)
         CATransaction.commit()
     }
 
@@ -997,8 +1253,8 @@ final class IslandPanel: NSPanel {
     fileprivate func scrolled(_ event: NSEvent) {
         let cp = contentPoint(event.locationInWindow)
         if let cp { onScroll?(cp, event.scrollingDeltaX, event.scrollingDeltaY) }
-        onScrollGesture?(cp, event.phase, event.momentumPhase, event.scrollingDeltaX, event.scrollingDeltaY,
-                         event.isDirectionInvertedFromDevice, event.timestamp)
+        onScrollGesture?(event.locationInWindow, cp, event.phase, event.momentumPhase, event.scrollingDeltaX,
+                         event.scrollingDeltaY, event.isDirectionInvertedFromDevice, event.timestamp)
     }
     private func contentPoint(_ windowPoint: NSPoint) -> CGPoint? {
         guard let v = incoming.first?.0 else { return nil }

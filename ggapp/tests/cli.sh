@@ -27,6 +27,7 @@ $tool session-on >/dev/null 2>&1 && bad "session-on before install must fail" ||
 mkdir -p ${here:h}/build
 $tool install >/dev/null 2>&1 && [ -f $GG_ROOT/GGApp.dylib ] && [ -f $GG_ROOT/GGAppLoader.dylib ] && ok "install copies both dylibs" || bad "install"
 [ -f $GG_ROOT/GGLegibility.dylib ] && ok "install copies GGLegibility.dylib" || bad "install GGLegibility"
+[ -f $GG_ROOT/GGSpotlight.dylib ] && ok "install copies GGSpotlight.dylib" || bad "install GGSpotlight"
 # Resources/SettingsPreview is extracted from macOS 27 and not shipped in the repository: skip when absent.
 if [ -d ${here:h}/Resources/SettingsPreview ]; then
     [ -f $GG_ROOT/Resources/SettingsPreview/clarus.heic ] && [ -f $GG_ROOT/Resources/SettingsPreview/Localizable.loctable ] && [ -d $GG_ROOT/Resources/SettingsPreview/vi.lproj ] \
@@ -57,6 +58,7 @@ $tool set settingsSlider off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGA
 $tool set settingsMoof on >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.settingsMoof 2>/dev/null)" = 1 ] && ok "set settingsMoof on" || bad "set settingsMoof on"
 $tool set windowCorners off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.windowCorners 2>/dev/null)" = 0 ] && ok "set windowCorners off" || bad "set windowCorners off"
 $tool set menuGlass off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuGlass 2>/dev/null)" = 0 ] && ok "set menuGlass off" || bad "set menuGlass off"
+$tool set spotlightCampo off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.spotlightCampo 2>/dev/null)" = 0 ] && ok "set spotlightCampo off" || bad "set spotlightCampo off"
 $tool set abc on >/dev/null 2>&1 && bad "set with an unknown key must fail" || ok "set with an unknown key fails"
 print "test log line" > $t/home/Library/Logs/GoldenGate/ggapp.log
 out=$($tool status 2>&1); print -r -- "$out" | grep -q "test log line" && print -r -- "$out" | grep -q "GGApp.pocket" && ok "status prints settings and log" || bad "status"

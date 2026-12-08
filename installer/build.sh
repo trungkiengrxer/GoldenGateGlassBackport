@@ -9,7 +9,7 @@ here=${0:A:h}; repo=${here:h}; b=$here/build
 version=${GG_VERSION:-0.0.0}
 app="$b/Golden Gate Glass.app"
 res=${GG_APP_RESOURCES:-$repo/ggapp/Resources}
-for f in $repo/ggapp/build/{GGApp,GGAppLoader,GGLegibility}.dylib $repo/ggglass/build/{GGGlass.dylib,gg27.metallib} $repo/island/build/GGIsland.dylib; do
+for f in $repo/ggapp/build/{GGApp,GGAppLoader,GGLegibility,GGSpotlight}.dylib $repo/ggglass/build/{GGGlass.dylib,gg27.metallib} $repo/island/build/GGIsland.dylib; do
     [[ -f $f ]] || { print -u2 "missing $f: run ggapp/build.sh, ggglass/build.sh and island/build.sh first"; exit 1; }
 done
 rm -rf $b && mkdir -p $b/cache
@@ -32,7 +32,7 @@ r=$b/root; pl=$r/Library/GoldenGate/.payload
 mkdir -p $pl/app $r/Library/LaunchDaemons $r/Library/LaunchAgents $r/Applications
 cp $repo/ggglass/build/GGGlass.dylib $repo/ggglass/build/gg27.metallib $b/ggd $pl/
 cp $repo/glass-harness/shaders/glass26_replica.metal $pl/gg27.metal
-cp $repo/ggapp/build/{GGApp,GGAppLoader,GGLegibility}.dylib $repo/island/build/GGIsland.dylib $pl/app/   # GGAppLoader loads GGIsland in ControlCenter
+cp $repo/ggapp/build/{GGApp,GGAppLoader,GGLegibility,GGSpotlight}.dylib $repo/island/build/GGIsland.dylib $pl/app/   # GGAppLoader loads GGIsland in ControlCenter and GGSpotlight in Spotlight
 if [[ -d $res ]]; then
     cp -R $res $pl/app/Resources
 else

@@ -23,6 +23,10 @@ struct IslandShape: Equatable {
 
     /// Whether this shape's frame holds `other` (half a point of slack for equal edges).
     func covers(_ other: IslandShape) -> Bool { frame.insetBy(dx: -0.5, dy: -0.5).contains(other.frame) }
+
+    func offsetBy(dx: CGFloat, dy: CGFloat) -> IslandShape {
+        IslandShape(frame: frame.offsetBy(dx: dx, dy: dy), cornerRadius: cornerRadius)
+    }
 }
 
 struct Shadow {
@@ -285,6 +289,11 @@ struct IslandGeometry {
         return IslandShape(frame: f, cornerRadius: min(K.defaultMaximumCornerRadius, min(f.width, f.height) / 2))
     }
 
+    /// Minimum capsule rect enclosing both the dynamic sensor and any active privacy indicator (27.3 sub_100096558).
+    var panMinimumSensor: CGRect {
+        privacyIndicatorDiameter > 0 ? sensor.union(inert.frame) : sensor
+    }
+
     var privacyIndicatorCenter: CGPoint? {
         privacyIndicatorDiameter > 0 ? CGPoint(x: sensor.maxX + centerFromSensor, y: sensor.midY) : nil
     }
@@ -486,8 +495,32 @@ enum PanMetrics {
     static let indirectFlickVelocityThreshold = 2000.0
     static let maxContentBlur = 10.0
     static let indirectSwipeSensitivity = 0.5
-    static let trackingSpring = (damping: 0.85, response: 0.694, retargetImpulse: 0.02)
-    static let settleSpring = (damping: 0.512, response: 0.6)
+    static let trackingSpring = (damping: 0.694, response: 0.85, retargetImpulse: 0.02)
+    static let settleSpring = (damping: 0.6, response: 0.512)
+
+    /// Peak undershoot past 0 for unit step x(0)=1, v(0)=0 with retargetImpulse (27.3 sub_100217360).
+    static func springUndershoot(damping: Double, response: Double, retargetImpulse: Double) -> Double {
+        guard response > 0, damping >= 0, damping < 1 else { return 0 }
+        let wn = 2 * .pi / response
+        let beta = damping * wn
+        let wd = wn * sqrt(1 - damping * damping)
+        let v0 = wn * wn * retargetImpulse
+        let b = (beta + v0) / wd
+        var theta = atan2(v0 * wd, wn * wn + beta * v0)
+        if theta <= 0 { theta += .pi }
+        var peak = 0.0
+        for k in 0...1 {
+            let t = (theta + Double(k) * .pi) / wd
+            let x = exp(-beta * t) * (cos(wd * t) + b * sin(wd * t))
+            if -x > peak { peak = -x }
+        }
+        return peak
+    }
+
+    static let maxPanSpringOvershoot = max(
+        springUndershoot(damping: trackingSpring.damping, response: trackingSpring.response, retargetImpulse: trackingSpring.retargetImpulse),
+        springUndershoot(damping: settleSpring.damping, response: settleSpring.response, retargetImpulse: 0)
+    )
 
     /// 27.3 symmetric rubberband easing (sub_1002e335c).
     static func rubberBand(lo: Double = 0, hi: Double = 0, limit: Double, value: Double) -> Double {
@@ -531,11 +564,15 @@ struct PanTracker {
         if abs(nv) > abs(peakVelocityX) { peakVelocityX = nv }
     }
 
-    /// Scaled translation for visual pan feedback; stays 0 inside startSideDeadZone until engaged.
+    /// Scaled translation for visual pan feedback (27.3 sub_100095920 / sub_100096434 / sub_1000966cc).
     var visualTranslation: CGPoint {
         let sx = normalizedX(Double(rawTranslation.x))
         guard didCrossHysteresis || abs(sx) >= PanMetrics.startSideDeadZone else { return .zero }
-        return CGPoint(x: sx, y: Double(rawTranslation.y) * scale)
+        let sy = Double(rawTranslation.y) * scale
+        let hy = source == .indirect ? PanMetrics.indirectHysteresis : PanMetrics.hysteresis
+        let magY = abs(sy) - hy
+        let adjustedY = magY > 0 ? (sy < 0 ? -magY : magY) : 0
+        return CGPoint(x: sx, y: adjustedY)
     }
 
     /// Release decision (0x1000961bc & 0x100096434).
@@ -564,33 +601,63 @@ enum PanLayout {
         let direction: PanDirection
     }
 
-    static func primary(resting: CGRect, sensor: CGRect, containerWidth: CGFloat, translation: CGPoint) -> PrimaryResult {
+    static func primary(resting: CGRect, sensor: CGRect, containerWidth: CGFloat, translation: CGPoint, yFraction: Double = 0.5) -> PrimaryResult {
         let dx = Double(translation.x), dy = Double(translation.y)
         let w = Double(resting.width), h = Double(resting.height)
         guard w > 0, h > 0 else { return PrimaryResult(frame: resting, contentTransitionProgress: 0, direction: .none) }
 
+        // 0x1001fb098..0x1001fb0c0: minimum symmetric width around resting.midX covering sensor.
+        let maxHalf = max(Double(resting.midX - sensor.minX), Double(sensor.maxX - resting.midX))
+        let minCoverW = 2 * maxHalf
+
         let rawScaleX = (w + dx * PanMetrics.outwardResizeGain) / w
         let roomX: Double
         if rawScaleX < 1 {
-            let minHalf = min(Double(resting.midX - sensor.minX), Double(sensor.maxX - resting.midX))
-            roomX = max(min(1 - (2 * minHalf * PanMetrics.sensorXSafetyMargin) / w, 1), 0)
+            roomX = max(min(1 - (minCoverW * PanMetrics.sensorXSafetyMargin) / w, 1), 0)
         } else {
             let avail = Double(containerWidth)
-            roomX = avail > 0 ? max(1 - (w + 2 * PanMetrics.minEdgePadding) / avail, 0) : PanMetrics.xRubberbanding
+            roomX = avail > 0 ? max(1 - (w + 2 * PanMetrics.minEdgePadding) / avail, 0) : 0
         }
         let xLimit = min(PanMetrics.xRubberbanding, roomX)
         let adjScaleX = 1 + PanMetrics.rubberBand(limit: xLimit, value: rawScaleX - 1)
 
-        let rawScaleY = (h + dy * PanMetrics.outwardResizeGain) / h
-        let yLimit = rawScaleY < 1 ? PanMetrics.yRubberbandingCompress : PanMetrics.yRubberbandingStretch
-        let adjScaleY = 1 + PanMetrics.rubberBand(limit: yLimit, value: rawScaleY - 1)
+        // 0x1001fb178..0x1001fb230, sub_1001fb3e0, sub_1001fb44c: Y scale & room-clamped compression.
+        let clampedYFrac = min(max(yFraction, 0), 1)
+        let rawScaleY = (h + dy * clampedYFrac) / h
+        let denom = (h + PanMetrics.upOffsetFactor) * (1 + max(0, PanMetrics.maxPanSpringOvershoot))
+        let excessHeight = max(0, Double(sensor.minY - resting.minY))
+        let minScaleY = denom > 0 ? min(max(1 - excessHeight / denom, 0), 1) : 1
 
+        let floorScale = PanMetrics.yRangeBeginTracking - PanMetrics.yRubberbandingCompress
+        let effectiveLo: Double
+        let effectiveCompressLimit: Double
+        if minScaleY > floorScale {
+            let span = 1 - floorScale
+            if span > 0 {
+                let t = max(0, 1 - minScaleY) / span
+                effectiveLo = 1 - (1 - PanMetrics.yRangeBeginTracking) * t
+                effectiveCompressLimit = PanMetrics.yRubberbandingCompress * t
+            } else {
+                effectiveLo = 1
+                effectiveCompressLimit = 0
+            }
+        } else {
+            effectiveLo = PanMetrics.yRangeBeginTracking
+            effectiveCompressLimit = PanMetrics.yRubberbandingCompress
+        }
+        let yLimit = rawScaleY < 1 ? effectiveCompressLimit : PanMetrics.yRubberbandingStretch
+        let adjScaleY = PanMetrics.rubberBand(lo: effectiveLo, hi: PanMetrics.yRangeEndTracking, limit: yLimit, value: rawScaleY)
+
+        // 0x1001fb234..0x1001fb2a4: top-pinned vertical scaling with upOffsetFactor, then Rect.formUnion(minimumRect).
         let newW = CGFloat(w * adjScaleX), newH = CGFloat(h * adjScaleY)
-        let upOffset = CGFloat(adjScaleY < 1 ? PanMetrics.upOffsetFactor * (1 - adjScaleY) : 0)
-        let rawMinX = min(resting.midX - newW / 2, sensor.minX)
-        let rawMaxX = max(resting.midX + newW / 2, sensor.maxX)
-        let frame = CGRect(x: rawMinX, y: resting.midY - newH / 2 + upOffset, width: rawMaxX - rawMinX, height: newH)
-        let progress = xLimit > 0 ? min(max(abs(adjScaleX - 1) / xLimit, 0), 1) : 0
+        let upOffset = CGFloat(adjScaleY <= 1 ? PanMetrics.upOffsetFactor * (1 - adjScaleY) : 0)
+        let newCenterY = resting.midY + CGFloat(0.5 * h * (1 - adjScaleY)) + upOffset
+        let rawFrame = CGRect(x: resting.midX - newW / 2, y: newCenterY - newH / 2, width: newW, height: newH)
+        let frame = rawFrame.union(sensor)
+
+        // sub_1001fb39c: content transition progress on horizontal shrink only.
+        let shrinkRoom = w - min(minCoverW, w)
+        let progress = shrinkRoom > 0 ? min(max((w - Double(newW)) / shrinkRoom, 0), 1) : 0
         let dir: PanDirection = dx == 0 ? .none : (dx < 0 ? .collapse : .expand)
         return PrimaryResult(frame: frame, contentTransitionProgress: progress, direction: dir)
     }
@@ -602,8 +669,7 @@ enum PanLayout {
         let limit = deltaX < 0 ? PanMetrics.recombineXRubberbandingCompress : PanMetrics.recombineXRubberbandingStretch
         let rawScale = (w + deltaX * scaleGain) / w
         let adjScale = 1 + PanMetrics.rubberBand(limit: limit, value: rawScale - 1)
-        let newW = CGFloat(w * adjScale)
-        return CGRect(x: resting.midX - newW / 2, y: resting.minY, width: newW, height: resting.height)
+        return CGRect(x: resting.minX, y: resting.minY, width: CGFloat(w * adjScale), height: resting.height)
     }
 }
 

@@ -4,7 +4,7 @@
 #   ggapp session-on      set the session (launchd gui) DYLD_INSERT_LIBRARIES to GGAppLoader.dylib; only apps opened AFTER that get the effects
 #   ggapp session-off     remove the ggapp part from that variable; running apps keep it until they quit (log out for a clean state)
 #   ggapp off | on        kill switch GGApp.disable in global defaults (on also clears the crash guard history)
-#   ggapp set <flex|trafficLights|pocket|flexGlassButton|toolbarPress|appex|sidebar|sidebarGlass|sidebarCatalyst|settingsSlider|settingsMoof|windowCorners|menuGlass> <on|off>
+#   ggapp set <flex|trafficLights|pocket|flexGlassButton|toolbarPress|segmentedLens|appex|sidebar|sidebarGlass|sidebarCatalyst|settingsSlider|settingsMoof|windowCorners|menuGlass|spotlightCampo> <on|off>
 #                         (sidebarGlass is off by default: enable only when the GGGlass shader accepts the SidebarRecipe signature;
 #                          sidebarCatalyst: Catalyst app sidebars inset from the edge like 27;
 #                          settingsMoof unset behaves like 27: asks AKURLBag for the enableOakRidge key; set forces the
@@ -28,11 +28,11 @@ without_ours() {   # current list without our loader path, joined with ':'
 
 case ${1:-} in
     install)
-        for f in GGApp.dylib GGAppLoader.dylib GGLegibility.dylib; do
+        for f in GGApp.dylib GGAppLoader.dylib GGLegibility.dylib GGSpotlight.dylib; do
             [ -f $build/$f ] || { print -u2 "missing $build/$f, run ggapp/build.sh first"; exit 1; }
         done
         mkdir -p $root
-        for f in GGApp.dylib GGAppLoader.dylib GGLegibility.dylib; do
+        for f in GGApp.dylib GGAppLoader.dylib GGLegibility.dylib GGSpotlight.dylib; do
             # Copy to a temporary file then mv: apps that loaded the old file keep the old inode, the new file replaces atomically.
             cp $build/$f $root/.$f.tmp && mv -f $root/.$f.tmp $root/$f || exit 1
         done
@@ -61,7 +61,7 @@ case ${1:-} in
         rm -rf $logs/guard
         print "enabled, crash guard history cleared (applies to apps opened from now on; sandboxed apps keep their log and guard in their container)" ;;
     set)
-        case ${2:-} in flex|trafficLights|pocket|flexGlassButton|toolbarPress|appex|sidebar|sidebarGlass|sidebarCatalyst|settingsSlider|settingsMoof|windowCorners|menuGlass) ;; *) print -u2 "key must be flex, trafficLights, pocket, flexGlassButton, toolbarPress, appex, sidebar, sidebarGlass, sidebarCatalyst, settingsSlider, settingsMoof, windowCorners or menuGlass"; exit 1 ;; esac
+        case ${2:-} in flex|trafficLights|pocket|flexGlassButton|toolbarPress|segmentedLens|appex|sidebar|sidebarGlass|sidebarCatalyst|settingsSlider|settingsMoof|windowCorners|menuGlass|spotlightCampo) ;; *) print -u2 "key must be flex, trafficLights, pocket, flexGlassButton, toolbarPress, segmentedLens, appex, sidebar, sidebarGlass, sidebarCatalyst, settingsSlider, settingsMoof, windowCorners, menuGlass or spotlightCampo"; exit 1 ;; esac
         case ${3:-} in on) v=YES ;; off) v=NO ;; *) print -u2 "value must be on or off"; exit 1 ;; esac
         defaults write $dom GGApp.$2 -bool $v && print "GGApp.$2 = ${3} (applies to apps opened from now on)" ;;
     status)

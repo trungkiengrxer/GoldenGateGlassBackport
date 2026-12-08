@@ -1,7 +1,8 @@
 // 27 style AppKit toolbar button press.
 // 27: -[NSToolbarPlatterView initWithFrame:] (AppKit 0x18af2584c) creates an NSGlassEffectView with _effectIsInteractive = YES,
-// _flexInteractionSources = 1 (.interaction), no variant set -> FlexInteraction `automatic`; the platter is 36 pt tall < 120
-// so it uses the ultraSmall pointer set (GGFlexParams): grows 2.5 pt along the short side, BigGlow 0.75, LittleGlow 0.2625.
+// _flexInteractionSources = 1 (.interaction), no variant set -> FlexInteraction `automatic` (GGFlexParams.automatic(size:)):
+// max(w, h) < 120 uses ultraSmall (+2.5 pt on the long side, BigGlow 0.75, LittleGlow 0.2625); >= 120 interpolates small -> large
+// (at >= 160 pt wide: BigGlow 0, LittleGlow 0.0375, lift 2.25 pt on the long side).
 // AppKit applies the same transform to the content layer with an additive CAPresentationModifier "transform"
 // (0x18b310fb4..0x18b311300).
 // 26.6: the platter is only a placeholder (the real glass is drawn together in NSGlassContainerView, one CASDFElementLayer
@@ -52,10 +53,12 @@ final class GGToolbarPressView: NSView {
     var hasGlassElement: Bool { element != nil }
     private var displayLink: CADisplayLink?
     private var timeline = GGPressTimeline()
+    private var spec = GGFlexParams.automatic(size: .zero)
     private var peak: (Double, Double) = (1, 0)   // GG_TRACE only
     private(set) var pressed = false
     var currentScale: Double { scale.value }
     var currentGlow: Double { glow.bigOpacity }
+    var currentLittleGlow: Double { glow.littleOpacity }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -75,7 +78,8 @@ final class GGToolbarPressView: NSView {
         pressed = true
         timeline.set(true, at: CACurrentMediaTime())
         point = p
-        glow.begin(at: p, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        spec = GGFlexParams.automatic(size: bounds.size)
+        glow.begin(at: p, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua, spec: spec)
         // containedItems of a 26.6 platter (ivar _containedItems): item viewers, or NSToolbarItems with an _itemViewer.
         let items = (superview?.value(forKey: "containedItems") as? [AnyObject]) ?? []
         contents = items.compactMap { o -> NSView? in
@@ -144,7 +148,7 @@ final class GGToolbarPressView: NSView {
             pressed = false; timeline.set(false, at: CACurrentMediaTime())
         }
         let ws = NSWorkspace.shared
-        let m = min(bounds.width, bounds.height)
+        let sSpec = spec
         if pressed && !synthetic, let w = window {   // current pointer (the tracking loop does not pass drag events to the monitor)
             point = convert(w.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         }
@@ -152,8 +156,8 @@ final class GGToolbarPressView: NSView {
         // Simplification: 27 turns the glow off per accessibilityReduceHighlightingEffects (absent on 26.6); Reduce Transparency stands in.
         var glowOff = false
         timeline.advance(to: CACurrentMediaTime()) { on, dt in
-            let target = on && !ws.accessibilityDisplayShouldReduceMotion && m > 0 ? (m + GGFlexParams.lift) / m : 1
-            let (r, z) = on ? (GGFlexParams.pressResponse, GGFlexParams.pressDamping) : (GGFlexParams.releaseResponse, GGFlexParams.releaseDamping)
+            let target = on && !ws.accessibilityDisplayShouldReduceMotion ? GGFlexParams.targetScale(size: bounds.size, lift: sSpec.lift) : 1
+            let (r, z) = on ? (sSpec.pressResponse, sSpec.pressDamping) : (sSpec.releaseResponse, sSpec.releaseDamping)
             scale.step(to: target, response: r, damping: z, dt: dt)
             glowOff = glow.step(on: on && !ws.accessibilityDisplayShouldReduceTransparency, at: point, dt: dt)
         }
@@ -231,8 +235,13 @@ final class GGToolbarPressDriver {
         guard let p = ps.first(where: { !$0.isHiddenOrHasHiddenAncestor && $0.alphaValue > 0 && $0.convert($0.bounds, to: nil).contains(loc) }) else { return }
         // Simplification: 27 disables per the platter contentsEnabled (_isEnabledAndHasEnabledSubitem); here the control under the pointer is checked.
         var hit = root.hitTest(loc)
+        // Skip expanded text/search input fields (focusing an open Search box should not bounce the platter; collapsed < 100 pt search buttons still bounce).
+        if p.bounds.width >= 100, let h = hit, (h is NSTextView || h is NSTextField) { return }
         while let h = hit, !(h is NSControl) { hit = h.superview }
         if let c = hit as? NSControl, !c.isEnabled { return }
+        if p.bounds.width >= 100, hit is NSTextField { return }
+        // .selectOne NSSegmentedControl tab bars use SegmentedLens (inner sliding liquidLens) instead of outer platter bounce/flash.
+        if let seg = hit as? NSSegmentedControl, seg.trackingMode == .selectOne, seg.segmentCount > 1 { return }
         let v = p.subviews.compactMap { $0 as? GGToolbarPressView }.first ?? {
             let n = GGToolbarPressView(frame: p.bounds)
             p.addSubview(n, positioned: .above, relativeTo: nil)
@@ -256,7 +265,7 @@ final class GGToolbarPressDriver {
 
     var debugJSON: String {
         let v = active ?? last
-        return "{\"platters\": \(views.allObjects.count), \"scale\": \(v?.currentScale ?? 1), \"bigGlow\": \(v?.currentGlow ?? 0), \"content\": \(v?.contentCount ?? 0), \"glass\": \(v?.hasGlassElement == true ? 1 : 0), \"presses\": \(presses)}"
+        return "{\"platters\": \(views.allObjects.count), \"scale\": \(v?.currentScale ?? 1), \"bigGlow\": \(v?.currentGlow ?? 0), \"littleGlow\": \(v?.currentLittleGlow ?? 0), \"content\": \(v?.contentCount ?? 0), \"glass\": \(v?.hasGlassElement == true ? 1 : 0), \"presses\": \(presses)}"
     }
 }
 

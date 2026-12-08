@@ -170,6 +170,27 @@ rm -rf $t/home-nc-off && env GG_PREFS=$prefs GG_HOME=$t/home-nc-off GG_FAKE_BUIL
 grep -q 'feature notification-suppression=off (disabled in settings)' $t/home-nc-off/Library/Logs/GoldenGate/ggapp.log \
     && ok "NotificationCenter, GGApp.island NO -> notification-suppression off" || bad "NotificationCenter island off" "$(cat $t/home-nc-off/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
 defaults delete $prefs GGApp.island
+# Spotlight Campo shell: in Spotlight.app GGLegibility loads GGSpotlight.dylib from its directory (GGApp.spotlightCampo,
+# default YES, independent of GGApp.systemUI; same crash guard). A fake GGSpotlight.dylib prints a line from its constructor.
+mkdir -p $t/splib && cp $loader $bdir/GGApp.dylib $bdir/GGLegibility.dylib $t/splib/
+print '#include <stdio.h>\n__attribute__((constructor)) static void f(void) { printf("SPOTLIGHT:loaded\\n"); fflush(stdout); }' > $t/fakespotlight.c
+clang -arch x86_64 -dynamiclib -o $t/splib/GGSpotlight.dylib $t/fakespotlight.c
+spl() { env GG_PREFS=$prefs GG_HOME=$t/home-spl GG_FAKE_BUILD=25G72 GG_SPOTLIGHT_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/splib/GGAppLoader.dylib $1 2>/dev/null | tr '\n' ' '; }
+s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" == *"SPOTLIGHT:loaded"*"GGAPP:nodylib"* ]] && ok "Spotlight -> loads GGSpotlight, no GGApp" || bad "spotlight in Spotlight" "$s"
+s=$(spl $t/sys/Dock.app/Contents/MacOS/host); [[ "$s" != *"SPOTLIGHT"* ]] && ok "Dock -> no GGSpotlight" || bad "spotlight in Dock" "$s"
+defaults write $prefs GGApp.systemUI -bool NO
+s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" == *"SPOTLIGHT:loaded"* ]] && ok "GGApp.systemUI NO -> GGSpotlight still loads" || bad "spotlight with systemUI NO" "$s"
+defaults delete $prefs GGApp.systemUI; defaults write $prefs GGApp.spotlightCampo -bool NO
+rm -rf $t/home-spl-off
+s=$(env GG_PREFS=$prefs GG_HOME=$t/home-spl-off GG_FAKE_BUILD=25G72 GG_SPOTLIGHT_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/splib/GGAppLoader.dylib $t/sys/Spotlight.app/Contents/MacOS/host 2>/dev/null | tr '\n' ' ')
+[[ "$s" != *"SPOTLIGHT"* ]] && ok "GGApp.spotlightCampo NO -> no GGSpotlight" || bad "spotlightCampo setting" "$s"
+grep -q 'feature spotlightCampo=off (disabled in settings)' $t/home-spl-off/Library/Logs/GoldenGate/ggapp.log \
+    && ok "Spotlight, GGApp.spotlightCampo NO -> logs spotlightCampo=off" || bad "spotlightCampo off log" "$(cat $t/home-spl-off/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
+defaults delete $prefs GGApp.spotlightCampo; defaults write $prefs GGApp.disable -bool YES
+s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" != *"SPOTLIGHT"* ]] && ok "GGApp.disable -> no GGSpotlight" || bad "spotlight disable" "$s"
+defaults delete $prefs GGApp.disable
+rm -rf $t/home-spl; for i in 1 2 3; do spl $t/sys/Spotlight.app/Contents/MacOS/host >/dev/null; done
+s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" != *"SPOTLIGHT"* ]] && ok "Spotlight: 3 early deaths -> guard, no GGSpotlight" || bad "spotlight guard" "$s"
 # The host app injects DYLD_INSERT_LIBRARIES (GGAppLoader in the same directory) into the extension launch configuration (AppexEnv.m).
 s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ax GG_FAKE_BUILD=25G72 HOST_APPEXENV=1 DYLD_INSERT_LIBRARIES=$dylib $H 2>/dev/null | sed -n 's/^APPEXENV://p')
 L=${dylib:h:A}/GGAppLoader.dylib
@@ -180,6 +201,9 @@ swiftc -o $t/spring $t/main.swift ${here:h}/Sources/Spring.swift 2>$t/err && $t/
 # The two 27 glow layers (Sources/Glow.swift).
 mkdir -p $t/glow && cp $here/glow.swift $t/glow/main.swift
 swiftc -o $t/glowtest $t/glow/main.swift ${here:h}/Sources/Spring.swift ${here:h}/Sources/Glow.swift 2>$t/err && $t/glowtest || { cat $t/err; fail=1; }
+# Segmented control 27.3 sliding pill and liquidLens physics (Sources/SegmentedLens.swift).
+mkdir -p $t/seglens && cp $here/segmented_lens.swift $t/seglens/main.swift
+swiftc -o $t/seglenstest $t/seglens/main.swift ${here:h}/Sources/Spring.swift ${here:h}/Sources/SegmentedLens.swift 2>$t/err && $t/seglenstest || { cat $t/err; fail=1; }
 # GGLegibility.dylib (27 slider path): cases in tests/legibility.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework CoreGraphics -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/legibility $here/legibility.m 2>$t/err \
@@ -205,6 +229,7 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGAp
     -o $t/sidebar_uikit $here/sidebar_uikit.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/sidebar_uikit || { cat $t/err; fail=1; }
 zsh $here/compatibility.sh || fail=1
 zsh $here/voice-memos.sh || fail=1
+zsh $here/spotlight.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
     DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }

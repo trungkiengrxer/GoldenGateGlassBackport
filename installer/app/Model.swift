@@ -81,6 +81,8 @@ private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
     "island": ("Dynamic Island", "Hiển thị Dynamic Island của macOS 27 trong Trung tâm điều khiển."),
     "showWhenIdle": ("Luôn hiển thị khi rảnh", "Giữ thanh viên thuốc ở phía trên màn hình khi không có hoạt động nào."),
     "timerNumericTransition": ("Số đếm ngược cuộn", "Tạo hoạt ảnh cuộn số khi bộ đếm giờ của Đồng hồ chạy."),
+    "spotlightCampo": ("Giao diện Spotlight Campo", "Áp dụng kiểu kính và chuyển động lò xo Campo của macOS 27.3 cho Spotlight."),
+    "spotlightDock": ("Gắn Spotlight vào Dynamic Island", "Gắn Spotlight vào Dynamic Island với thao tác kéo tách và ghép lại. Tắt để dùng chế độ cửa sổ nổi độc lập."),
 ]
 
 let effects = [
@@ -147,8 +149,14 @@ let islandEffects = [
     Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: false),
 ]
 
-var allEffects: [Effect] { effects + islandEffects }
+let spotlightEffects = [
+    Effect(key: "spotlightCampo", title: "Spotlight Campo UI", detail: "Style Spotlight with the macOS 27.3 Campo glass appearance and spring motion.", defaultOn: true),
+    Effect(key: "spotlightDock", title: "Dock Spotlight to Dynamic Island", detail: "Attach Spotlight to Dynamic Island with drag-to-detach and re-dock. Turn off for standalone floating mode.", defaultOn: true),
+]
+
+var allEffects: [Effect] { effects + islandEffects + spotlightEffects }
 let islandSettingsNotificationName = "com.goldengate.island.settings"
+let spotlightSettingsNotificationName = "com.goldengate.spotlight.settings"
 let logLevelPrefKey = "GGApp.logLevel"
 
 enum LogLevel: String, CaseIterable {
@@ -192,12 +200,17 @@ func isIslandSubtoggleDisabled(key: String, appOff: Bool, islandOn: Bool) -> Boo
     appOff || (key != "island" && !islandOn)
 }
 
+func isSpotlightSubtoggleDisabled(key: String, appOff: Bool, spotlightOn: Bool, islandOn: Bool) -> Bool {
+    appOff || (key == "spotlightDock" && (!spotlightOn || !islandOn))
+}
+
 func isEffectToggleDisabled(key: String, appOff: Bool, values: [String: Bool]) -> Bool {
     appOff || (key == "flexGlassButton" && values["flex"] == false)
         || (["sidebarGlass", "sidebarCatalyst"].contains(key) && values["sidebar"] == false)
 }
 
 func notifiesIslandSettings(key: String) -> Bool { key == "showWhenIdle" || key == "timerNumericTransition" }
+func notifiesSpotlightSettings(key: String) -> Bool { key == "spotlightDock" || key == "island" }
 
 func systemInterfaceRestarts(key: String) -> [String] {
     switch key {
@@ -205,6 +218,8 @@ func systemInterfaceRestarts(key: String) -> [String] {
         return ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"]
     case "systemUI":
         return ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"]
+    case "spotlightCampo":
+        return ["com.apple.Spotlight"]
     case "disable":
         var seen = Set<String>()
         return (systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")).filter { seen.insert($0).inserted }
@@ -347,6 +362,10 @@ func featureDisplayName(_ key: String, language: UILanguage = .english) -> Strin
     case ("notification-suppression-dnd", .vietnamese): return "Khớp thông báo AirDrop"
     case ("airdrop-transfers", .english): return "AirDrop Transfers"
     case ("airdrop-transfers", .vietnamese): return "Chuyển tệp AirDrop"
+    case ("music-recognition", .english): return "Music Recognition (Shazam)"
+    case ("music-recognition", .vietnamese): return "Nhận dạng nhạc (Shazam)"
+    case ("spotlight-dock", .english): return "Spotlight Dynamic Island Docking"
+    case ("spotlight-dock", .vietnamese): return "Gắn Spotlight vào Dynamic Island"
     case (_, .english): return "Additional Feature"
     case (_, .vietnamese): return "Tính năng bổ sung"
     }

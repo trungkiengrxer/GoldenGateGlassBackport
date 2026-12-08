@@ -1,0 +1,4421 @@
+import AppKit
+import Foundation
+import ObjectiveC.runtime
+import QuartzCore
+
+/// Verified macOS 27.3 Campo / Siri AI Spotlight geometry, two-platter layout math, spring constants,
+/// padded/unpadded frame alignment, and always-dark Campo glass recipes.
+/// Constants come from real 27.3 PROLED footage, Apple 2x assets, MenuBarAgent, and SpotlightUIInternal.
+struct GGSpotlightMetrics {
+    // Docked in Dynamic Island (Mode A): 480 x 90 pt top search pill (34 pt sensor zone + 56 pt search bar), r = 45 pt
+    static let dockedWidth: CGFloat = 480.0
+    static let dockedCollapsedHeight: CGFloat = 90.0
+    static let dockedCornerRadius: CGFloat = 45.0
+
+    // Floating / Detached (Mode B): 520 x 86 pt search pill, r = 43 pt
+    static let campoWidth: CGFloat = 520.0
+    static let campoCollapsedHeight: CGFloat = 86.0
+    static let campoCornerRadius: CGFloat = 43.0
+
+    // Two-platter expanded geometry (accessories.topPadding = 8.0 pt transparent gap + 28 pt results card radius)
+    static let expandedCornerRadius: CGFloat = 28.0
+    static let platterGap: CGFloat = 8.0
+    static let sensorClearance: CGFloat = 34.0
+    static let sensorCapWidth: CGFloat = 59.0
+    static let edgePadding: CGFloat = 8.0
+    static let detachThreshold: CGFloat = 48.0
+
+    // Verified 27.3 CampoSprings
+    static let layoutSpringDamping: Double = 0.7
+    static let layoutSpringResponse: Double = 0.4
+    // shortcut: critically damped 1.0/0.34 open morph instead of 27.3 0.7/0.4 (+4.6% overshoot), because 26.6
+    // SPSpotlightPanel has 0 pt static window padding and hard-clips widths > 480 pt into flat square ends;
+    // upgrade if SPSpotlightPanel ever owns >= 16 pt horizontal padding without resizing SearchNavigationBar.
+    static let morphOpenLayoutDamping: Double = 1.0
+    static let morphOpenLayoutResponse: Double = 0.34
+    static let opacitySpringDamping: Double = 1.0
+    static let opacitySpringResponse: Double = 0.3
+    // Verified 27.3 CampoSprings.transitionOpacity (MenuBarAgent.s +0xde0 at 0x1001205ac) & hiddenContentBlurRadius (0x1005fac88)
+    static let transitionOpacitySpringDamping: Double = 1.0
+    static let transitionOpacitySpringResponse: Double = 0.43
+    static let hiddenContentBlurRadius: CGFloat = 20.0
+    // Critically damped close morph matching 27.3 dismiss cadence (1.0/0.22; ~0.25 s idle settle, ~0.195 s collision handoff)
+    static let morphCloseLayoutDamping: Double = 1.0
+    static let morphCloseLayoutResponse: Double = 0.22
+    static let morphCloseOpacityDamping: Double = 1.0
+    static let morphCloseOpacityResponse: Double = 0.16
+    static let morphCloseSettleDelay: TimeInterval = 0.34
+    // Verified 27.3 throughInert collision handoff (Springs.transition 0.75/0.3843 crosses collisionProgress 0.9668 at 200 ms)
+    static let throughInertCollapseDelay: TimeInterval = 0.195
+    static let morphCloseCollisionThreshold: Double = 0.025
+    static let floatingCloseFadeDuration: TimeInterval = 0.14
+    // shortcut: floating glassGradient calibrated from the real macOS 27.3 Relab photo (CampoUIInternal Mach-O absent).
+    static let floatingGlassGradientOpacity: Float = 0.90
+    static let floatingGlassGradientHeightFactor: CGFloat = 1.05
+
+    // Verified 27.3 MenuBarAgentSettings.accessories (CenterHUDZoneAccessoryContainerModel)
+    static let accessoryHiddenScale: CGFloat = 0.98
+    static let accessoryPresentOffsetY: CGFloat = 10.0
+    static let accessoryHiddenBlurRadius: CGFloat = 36.0
+    static let accessoryDismissBlurRadius: CGFloat = 36.0
+    static let accessoryPresentDamping: Double = 0.816
+    static let accessoryPresentResponse: Double = 0.38
+    static let accessoryPresentFadeDamping: Double = 0.65
+    static let accessoryPresentFadeResponse: Double = 0.30
+    static let accessoryDismissDamping: Double = 1.0
+    static let accessoryDismissResponse: Double = 0.22
+    static let accessoryDismissFadeDamping: Double = 1.0
+    static let accessoryDismissFadeResponse: Double = 0.19
+
+    /// Converts Apple dampingRatio + response (s) into CASpringAnimation (stiffness, damping) for mass = 1.0.
+    static func springParameters(dampingRatio: Double, response: Double) -> (stiffness: CGFloat, damping: CGFloat) {
+        let r = max(0.05, response)
+        let omega = (2.0 * Double.pi) / r
+        return (CGFloat(omega * omega), CGFloat(2.0 * dampingRatio * omega))
+    }
+
+    /// Center-anchored start transform (scale 0.98 + 10 pt vertical tuck toward top pill) for 27.3 results present spring.
+    static func accessoryStartTransform(size: CGSize, isFlipped: Bool) -> CATransform3D {
+        let cx = size.width * 0.5
+        let cy = size.height * 0.5
+        let s = accessoryHiddenScale
+        let dy: CGFloat = isFlipped ? -accessoryPresentOffsetY : accessoryPresentOffsetY
+        var t = CATransform3DMakeTranslation(0, dy, 0)
+        t = CATransform3DTranslate(t, cx, cy, 0)
+        t = CATransform3DScale(t, s, s, 1.0)
+        t = CATransform3DTranslate(t, -cx, -cy, 0)
+        return t
+    }
+
+    // Verified 27.3 CampoGlass dark translucency + CampoGlassComponent.glassGradient (MenuBarAgent.arm64e)
+    // Rendered inside child GGSpotlightShadowWindow (+/-64 pt padding) so 3*18 + 8 = 62 pt < 64 pt decays cleanly to 0/255 with zero NSWindow clipping.
+    static let glassShadowOpacity: Float = 0.25
+    static let glassShadowOffsetY: CGFloat = 8.0
+    static let glassShadowRadius: CGFloat = 18.0
+    static let glassShadowPadding: CGFloat = 64.0
+    static let glassFaceAlpha: CGFloat = 0.4
+    static let specularAlpha: CGFloat = 0.4
+    // Verified 27.3 CampoGlass.specular (MenuBarAgent.s 0x10058faec..0x10058fb9c)
+    static let specularKeyHeight: CGFloat = 1.0
+    static let specularFillHeight: CGFloat = 1.0
+    static let specularFillSpreadDegrees: CGFloat = 120.0
+    static let specularEffectOffset: CGFloat = -1.0
+    // Verified 27.3 SensorGradient (MenuBarAgent.s 0x1005facc0..0x1005face0, sensorBlendView 0x10007aea0)
+    static let sensorBlendBlurRadius: CGFloat = 18.0
+    static let sensorBlendDefaultWidthFactor: CGFloat = 0.75
+    static let sensorBlendAlphaThresholdStart: CGFloat = 0.0
+    static let sensorBlendAlphaThresholdEnd: CGFloat = 0.6
+    static let sensorBlendAlphaThresholdAmount: CGFloat = 0.5
+    // MenuBarAgentSettings.Campo.glassGradientExtraHeight (0x1005fad00.1, loaded at Campo + 0x3b8 / Settings + 0xcc8)
+    static let glassGradientExtraHeight: CGFloat = 38.0
+    // MenuBarCore.CampoGlassComponent.glassGradient timing curve (0x1005d84a0: exact cubic-bezier easeInOut)
+    static let glassGradientEasing: (CGFloat, CGFloat, CGFloat, CGFloat) = (0.42, 0.0, 0.58, 1.0)
+
+    /// Exact 27.3 CampoGlassComponent.glassGradient height formula (MenuBarAgent.s 0x10007ac00..0x10007ac18):
+    /// `2.0 * originY + pillHeight + glassGradientExtraHeight` (38.0 pt).
+    static func glassGradientHeight(originY: CGFloat, pillHeight: CGFloat) -> CGFloat {
+        2.0 * max(0.0, originY) + max(0.0, pillHeight) + glassGradientExtraHeight
+    }
+
+    /// Computes the inert Dynamic Island sensor pill rect in the unpadded host's coordinate space
+    /// (top-centered on `topPillRect`, supporting both flipped Y-down NUIContainerStackView and non-flipped Y-up NSView).
+    static func morphSensorPillRect(
+        in topPillRect: CGRect,
+        sensorSize: CGSize,
+        isFlipped: Bool
+    ) -> CGRect {
+        let w = max(16.0, min(sensorSize.width > 1.0 ? sensorSize.width : sensorCapWidth, topPillRect.width))
+        let h = max(16.0, min(sensorSize.height > 1.0 ? sensorSize.height : 32.0, topPillRect.height))
+        let x = topPillRect.minX + (topPillRect.width - w) * 0.5
+        let y = isFlipped ? topPillRect.minY : (topPillRect.maxY - h)
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// Evaluates exact 27.3 CampoGlassComponent.glassGradient stops: RGBA(0,0,0,1.0) -> RGBA(0,0,0,0.0)
+    /// eased by cubic-bezier(0.42, 0.0, 0.58, 1.0) from top (0.0) to bottom (1.0).
+    static func glassGradientStops(sampleCount: Int = 9) -> (locations: [CGFloat], alphas: [CGFloat]) {
+        let count = max(2, sampleCount)
+        let (x1, y1, x2, y2) = glassGradientEasing
+        func cubic(_ a: CGFloat, _ b: CGFloat, _ u: CGFloat) -> CGFloat {
+            let inv = 1.0 - u
+            return 3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
+        }
+        func solveU(forX x: CGFloat) -> CGFloat {
+            var lo: CGFloat = 0.0
+            var hi: CGFloat = 1.0
+            for _ in 0..<20 {
+                let mid = (lo + hi) * 0.5
+                if cubic(x1, x2, mid) < x { lo = mid } else { hi = mid }
+            }
+            return (lo + hi) * 0.5
+        }
+        var locs: [CGFloat] = []
+        var alphas: [CGFloat] = []
+        for i in 0..<count {
+            let t = CGFloat(i) / CGFloat(count - 1)
+            let eased = cubic(y1, y2, solveU(forX: t))
+            locs.append(t)
+            alphas.append(max(0.0, min(1.0, 1.0 - eased)))
+        }
+        return (locs, alphas)
+    }
+
+    static let nativeSpotlightLevel = NSWindow.Level(rawValue: 23)
+    static let dockedSpotlightLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+
+    struct PlatterLayout: Equatable {
+        let isSplit: Bool
+        let topPill: CGRect
+        let topRadius: CGFloat
+        let resultsCard: CGRect?
+        let resultsRadius: CGFloat
+        let sensorCap: CGRect?
+    }
+
+    static func isCollapsed(height: CGFloat) -> Bool {
+        height > 0 && height <= 120.0
+    }
+
+    static func collapsedWidth(docked: Bool) -> CGFloat {
+        docked ? dockedWidth : campoWidth
+    }
+
+    static func collapsedHeight(docked: Bool) -> CGFloat {
+        docked ? dockedCollapsedHeight : campoCollapsedHeight
+    }
+
+    static func effectiveCornerRadius(for size: CGSize, docked: Bool = false) -> CGFloat {
+        guard size.width > 0, size.height > 0 else { return 0 }
+        let halfMin = min(size.width, size.height) * 0.5
+        if isCollapsed(height: size.height) {
+            let cap = docked ? dockedCornerRadius : campoCornerRadius
+            return min(halfMin, cap)
+        }
+        return min(expandedCornerRadius, halfMin)
+    }
+
+    /// Computes exact two-platter Campo geometry inside the unpadded container (supports both AppKit Y-up and flipped NUIContainerStackView Y-down).
+    /// When collapsed, returns a single capsule pill; when expanded, separates top search pill and bottom results card by 8 pt.
+    static func platterLayout(
+        unpaddedSize: CGSize,
+        docked: Bool,
+        navBarHeight: CGFloat? = nil,
+        isFlipped: Bool = false
+    ) -> PlatterLayout {
+        let w = max(0, unpaddedSize.width)
+        let h = max(0, unpaddedSize.height)
+        let defaultTopH = collapsedHeight(docked: docked)
+        // Guard against transient 56 pt SearchNavigationBar height during initial layout of a 90/86 pt collapsed pill.
+        let topH = min(h, max(defaultTopH, navBarHeight ?? defaultTopH))
+        let topCapRadius = docked ? dockedCornerRadius : campoCornerRadius
+        let topR = min(min(w, topH) * 0.5, topCapRadius)
+        let capY: CGFloat = isFlipped ? 0 : (h - sensorClearance)
+        let capRect: CGRect? = docked && w >= sensorCapWidth && h >= sensorClearance
+            ? CGRect(x: (w - sensorCapWidth) * 0.5,
+                     y: capY,
+                     width: sensorCapWidth,
+                     height: sensorClearance)
+            : nil
+
+        guard h > topH + platterGap + 16.0 else {
+            return PlatterLayout(
+                isSplit: false,
+                topPill: CGRect(x: 0, y: 0, width: w, height: h),
+                topRadius: min(min(w, h) * 0.5, topCapRadius),
+                resultsCard: nil,
+                resultsRadius: expandedCornerRadius,
+                sensorCap: capRect
+            )
+        }
+
+        if isFlipped {
+            let topPill = CGRect(x: 0, y: 0, width: w, height: topH)
+            let resultsY = topPill.maxY + platterGap
+            let resultsH = max(0, h - resultsY)
+            let resultsCard = CGRect(x: 0, y: resultsY, width: w, height: resultsH)
+            return PlatterLayout(
+                isSplit: true,
+                topPill: topPill,
+                topRadius: topR,
+                resultsCard: resultsCard,
+                resultsRadius: min(expandedCornerRadius, resultsH * 0.5),
+                sensorCap: capRect
+            )
+        }
+
+        let topPill = CGRect(x: 0, y: h - topH, width: w, height: topH)
+        let resultsH = max(0, topPill.minY - platterGap)
+        let resultsCard = CGRect(x: 0, y: 0, width: w, height: resultsH)
+        return PlatterLayout(
+            isSplit: true,
+            topPill: topPill,
+            topRadius: topR,
+            resultsCard: resultsCard,
+            resultsRadius: min(expandedCornerRadius, resultsH * 0.5),
+            sensorCap: capRect
+        )
+    }
+
+    /// Solid translucent dark Campo glass tint for the expanded results card (always Dark Aqua even in Light Mode; no gradients).
+    static func campoGlassTint(reduceTransparency: Bool) -> NSColor {
+        if reduceTransparency {
+            return NSColor(calibratedWhite: 0.11, alpha: 0.92)
+        }
+        return NSColor(calibratedWhite: 0.06, alpha: 0.42)
+    }
+
+    /// Exact 27.3 CampoGlass.backdrop faceFillColor RGBA(0, 0, 0, 0.4) from MenuBarAgent.arm64e sub_10058fa24.
+    static func topPillGlassTint(docked: Bool, reduceTransparency: Bool) -> NSColor {
+        _ = docked
+        if reduceTransparency {
+            return NSColor(calibratedWhite: 0.08, alpha: 0.92)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: glassFaceAlpha)
+    }
+
+    /// Docked top-center UNPADDED origin in AppKit bottom-left screen coordinates: centers horizontally on sensor.midX
+    /// with 8 pt side padding and locks unpadded top edge (maxY) strictly to sensor.maxY across collapse/expand.
+    static func dockedOrigin(windowSize: CGSize, sensorRect: CGRect, displayFrame: CGRect) -> CGPoint {
+        let minX = displayFrame.minX + edgePadding
+        let maxX = max(minX, displayFrame.maxX - edgePadding - windowSize.width)
+        let x = min(max(sensorRect.midX - windowSize.width * 0.5, minX), maxX)
+        let topY = min(sensorRect.maxY, displayFrame.maxY)
+        let y = max(displayFrame.minY + edgePadding, topY - windowSize.height)
+        return CGPoint(x: x.rounded(), y: y.rounded())
+    }
+
+    /// Converts docked unpadded origin into the padded NSWindow origin accounting for 26.6 animationWindowPadding (40 pt).
+    static func dockedPaddedOrigin(
+        unpaddedSize: CGSize,
+        padding: NSDirectionalEdgeInsets,
+        sensorRect: CGRect,
+        displayFrame: CGRect
+    ) -> CGPoint {
+        let unpadded = dockedOrigin(windowSize: unpaddedSize, sensorRect: sensorRect, displayFrame: displayFrame)
+        return CGPoint(x: unpadded.x - padding.leading, y: unpadded.y - padding.bottom)
+    }
+
+    /// Recomputes SPSpotlightPanel._dragOffset at the exact detach threshold so handoff to mouseDragged: has zero jump.
+    static func detachedDragOffset(mouseLocation: CGPoint, unpaddedOrigin: CGPoint) -> CGPoint {
+        CGPoint(x: mouseLocation.x - unpaddedOrigin.x, y: mouseLocation.y - unpaddedOrigin.y)
+    }
+
+    /// Smooth damped rubberband displacement while dragging a docked panel before crossing the 48 pt detach threshold.
+    static func rubberbandOffset(dx: CGFloat, dy: CGFloat, threshold: CGFloat = detachThreshold) -> CGSize {
+        let dist = hypot(dx, dy)
+        guard dist > 0, threshold > 0 else { return .zero }
+        let damp = 0.35 / (1.0 + dist / (threshold * 2.0))
+        return CGSize(width: dx * damp, height: dy * damp)
+    }
+}
+
+/// Pure, window-free single-shell geometric morph state machine (`inertPill <-> 480x90`) driven by verified 27.3
+/// `CampoSprings.transitionLayout` (`0.7 / 0.4 s`) and `CampoSprings.transitionOpacity` (`1.0 / 0.43 s`).
+struct GGSpotlightMorphFrame: Equatable {
+    let pillRect: CGRect
+    let cornerRadius: CGFloat
+    let backingOpacity: Float
+    let chromeOpacity: Float
+    let contentOpacity: Float
+    let contentBlurRadius: CGFloat
+}
+
+enum GGSpotlightMorphPhase: Equatable {
+    case idleClosed
+    case opening
+    case open
+    case closing
+}
+
+struct GGSpotlightMorphState {
+    private(set) var phase: GGSpotlightMorphPhase = .idleClosed
+    private(set) var generation: UInt64 = 0
+    private(set) var layoutSpring = GGSpring(value: 0.0, velocity: 0.0)
+    private(set) var opacitySpring = GGSpring(value: 0.0, velocity: 0.0)
+
+    var isAnimating: Bool { phase == .opening || phase == .closing }
+    var isOpening: Bool { phase == .opening }
+    var isClosing: Bool { phase == .closing }
+
+    /// Starts or retargets open morph; bumps generation to cancel any pending close orderOut while preserving spring velocity.
+    @discardableResult
+    mutating func beginOpen(reduceMotion: Bool) -> UInt64 {
+        generation &+= 1
+        if reduceMotion {
+            layoutSpring = GGSpring(value: 1.0, velocity: 0.0)
+            opacitySpring = GGSpring(value: 1.0, velocity: 0.0)
+            phase = .open
+            return generation
+        }
+        if phase == .idleClosed {
+            layoutSpring = GGSpring(value: 0.0, velocity: 0.0)
+            opacitySpring = GGSpring(value: 0.0, velocity: 0.0)
+        }
+        phase = .opening
+        return generation
+    }
+
+    /// Starts reverse close morph from current state back into the inert sensor pill; returns generation token for deferred orderOut.
+    @discardableResult
+    mutating func beginClose(reduceMotion: Bool) -> UInt64 {
+        generation &+= 1
+        if reduceMotion {
+            layoutSpring = GGSpring(value: 0.0, velocity: 0.0)
+            opacitySpring = GGSpring(value: 0.0, velocity: 0.0)
+            phase = .idleClosed
+            return generation
+        }
+        if phase == .open || phase == .idleClosed {
+            layoutSpring = GGSpring(value: 1.0, velocity: 0.0)
+            opacitySpring = GGSpring(value: 1.0, velocity: 0.0)
+        }
+        phase = .closing
+        return generation
+    }
+
+    mutating func snapOpen() {
+        generation &+= 1
+        layoutSpring = GGSpring(value: 1.0, velocity: 0.0)
+        opacitySpring = GGSpring(value: 1.0, velocity: 0.0)
+        phase = .open
+    }
+
+    mutating func resetClosed() {
+        generation &+= 1
+        layoutSpring = GGSpring(value: 0.0, velocity: 0.0)
+        opacitySpring = GGSpring(value: 0.0, velocity: 0.0)
+        phase = .idleClosed
+    }
+
+    /// Advances layout and opacity springs by `dt` (open: critically damped `1.0/0.34` inside 0-pt window bounds
+    /// + 27.3 `1.0/0.43` opacity; close: critically damped `1.0/0.22` & `1.0/0.16`).
+    /// When `handoffAtCollision` is true (closing back into an active Live Activity), hands off at 27.3
+    /// `throughInert` collision threshold (`lp <= 0.025`, ~195 ms) instead of idling down to 0.006.
+    /// Returns true while still animating.
+    @discardableResult
+    mutating func step(dt: Double, handoffAtCollision: Bool = false) -> Bool {
+        guard phase == .opening || phase == .closing else { return false }
+        let isOpening = (phase == .opening)
+        let target: Double = isOpening ? 1.0 : 0.0
+        let clampedDt = min(max(dt, 1.0 / 240.0), 1.0 / 20.0)
+        let layoutResp = isOpening ? GGSpotlightMetrics.morphOpenLayoutResponse : GGSpotlightMetrics.morphCloseLayoutResponse
+        let layoutDamp = isOpening ? GGSpotlightMetrics.morphOpenLayoutDamping : GGSpotlightMetrics.morphCloseLayoutDamping
+        let opResp = isOpening ? GGSpotlightMetrics.transitionOpacitySpringResponse : GGSpotlightMetrics.morphCloseOpacityResponse
+        let opDamp = isOpening ? GGSpotlightMetrics.transitionOpacitySpringDamping : GGSpotlightMetrics.morphCloseOpacityDamping
+
+        layoutSpring.step(to: target, response: layoutResp, damping: layoutDamp, dt: clampedDt)
+        opacitySpring.step(to: target, response: opResp, damping: opDamp, dt: clampedDt)
+
+        let done: Bool
+        if isOpening {
+            done = layoutSpring.settled(target: 1.0) && opacitySpring.settled(target: 1.0)
+        } else if handoffAtCollision {
+            done = layoutSpring.value <= GGSpotlightMetrics.morphCloseCollisionThreshold && opacitySpring.value < 0.02
+        } else {
+            done = layoutSpring.value <= 0.006 && opacitySpring.value < 0.015
+        }
+        if done {
+            layoutSpring = GGSpring(value: target, velocity: 0.0)
+            opacitySpring = GGSpring(value: target, velocity: 0.0)
+            phase = isOpening ? .open : .idleClosed
+            return false
+        }
+        return true
+    }
+
+    func frame(
+        sensorRect: CGRect,
+        fullRect: CGRect,
+        fullRadius: CGFloat,
+        isFlipped: Bool
+    ) -> GGSpotlightMorphFrame {
+        // Hard-clamp lp to [0, 1] so pillRect never overflows SPSpotlightPanel's 0-pt padded bounds and shears corners square.
+        let lp = max(0.0, min(1.0, CGFloat(layoutSpring.value)))
+        let op = max(0.0, min(1.0, opacitySpring.value))
+        let sensorR = min(sensorRect.width, sensorRect.height) * 0.5
+        let w = min(fullRect.width, max(sensorRect.width, sensorRect.width + (fullRect.width - sensorRect.width) * lp))
+        let h = min(fullRect.height, max(sensorRect.height, sensorRect.height + (fullRect.height - sensorRect.height) * lp))
+        let x = fullRect.midX - w * 0.5
+        let y = isFlipped ? fullRect.minY : (fullRect.maxY - h)
+        let rawR = sensorR + (fullRadius - sensorR) * lp
+        let r = min(min(w, h) * 0.5, max(sensorR, rawR))
+        return GGSpotlightMorphFrame(
+            pillRect: CGRect(x: x, y: y, width: w, height: h),
+            cornerRadius: r,
+            backingOpacity: Float(1.0 - op),
+            chromeOpacity: Float(op),
+            contentOpacity: Float(op),
+            contentBlurRadius: CGFloat(1.0 - op) * GGSpotlightMetrics.hiddenContentBlurRadius
+        )
+    }
+}
+
+/// Pure, window-free docking & drag-to-detach / drag-to-redock state machine for Spotlight Campo.
+enum GGSpotlightDockState: Equatable {
+    case floating
+    case docked(displayID: UInt32)
+}
+
+enum GGSpotlightDragAction: Equatable {
+    case none
+    case rubberband(delta: CGSize)
+    case detached
+    case floatingDrag(inPreCollapseZone: Bool, inDropZone: Bool)
+    case redocked(displayID: UInt32)
+}
+
+struct GGSpotlightDragResult: Equatable {
+    let action: GGSpotlightDragAction
+    let didCollapseForDragIn: Bool
+
+    init(action: GGSpotlightDragAction, didCollapseForDragIn: Bool = false) {
+        self.action = action
+        self.didCollapseForDragIn = didCollapseForDragIn
+    }
+}
+
+struct GGSpotlightDockStateMachine {
+    private(set) var state: GGSpotlightDockState = .floating
+    private(set) var userDetached = false
+    private(set) var isDragging = false
+    private(set) var didCollapseForDragIn = false
+
+    private var dragStartMouse: CGPoint = .zero
+    private var dragStartOrigin: CGPoint = .zero
+    private var dragStartedDocked = false
+    private var dockedDisplayID: UInt32 = 0
+
+    var isDocked: Bool {
+        if case .docked = state { return true }
+        return false
+    }
+
+    private static func rectHitsRegion(_ rect: CGRect, region: CGRect) -> Bool {
+        let topAnchor = CGPoint(x: rect.midX, y: rect.maxY)
+        let topPillH = min(rect.height, GGSpotlightMetrics.campoCollapsedHeight)
+        let topPillCenter = CGPoint(x: rect.midX, y: rect.maxY - topPillH * 0.5)
+        return region.contains(topAnchor) || region.contains(topPillCenter)
+    }
+
+    mutating func prepareInvoke(
+        dockEnabled: Bool,
+        islandAvailable: Bool,
+        displayID: UInt32,
+        resetPosition: Bool
+    ) -> GGSpotlightDockState {
+        didCollapseForDragIn = false
+        if resetPosition { userDetached = false }
+        guard dockEnabled, islandAvailable, !userDetached else {
+            state = .floating
+            return state
+        }
+        state = .docked(displayID: displayID)
+        dockedDisplayID = displayID
+        return state
+    }
+
+    mutating func beginDrag(at mouseLocation: CGPoint, windowOrigin: CGPoint) {
+        isDragging = true
+        didCollapseForDragIn = false
+        dragStartMouse = mouseLocation
+        dragStartOrigin = windowOrigin
+        if case let .docked(id) = state {
+            dragStartedDocked = true
+            dockedDisplayID = id
+        } else {
+            dragStartedDocked = false
+        }
+    }
+
+    mutating func updateDrag(
+        to mouseLocation: CGPoint,
+        windowSize: CGSize,
+        dropRegion: CGRect?
+    ) -> GGSpotlightDragResult {
+        guard isDragging else { return GGSpotlightDragResult(action: .none) }
+        let dx = mouseLocation.x - dragStartMouse.x
+        let dy = mouseLocation.y - dragStartMouse.y
+
+        if dragStartedDocked, case .docked = state {
+            if hypot(dx, dy) >= GGSpotlightMetrics.detachThreshold {
+                state = .floating
+                userDetached = true
+                return GGSpotlightDragResult(action: .detached)
+            }
+            let delta = GGSpotlightMetrics.rubberbandOffset(dx: dx, dy: dy)
+            return GGSpotlightDragResult(action: .rubberband(delta: delta))
+        }
+
+        let projected = CGRect(
+            x: dragStartOrigin.x + dx,
+            y: dragStartOrigin.y + dy,
+            width: windowSize.width,
+            height: windowSize.height
+        )
+        let inPreCollapse: Bool
+        let inDrop: Bool
+        if let dropRegion {
+            let preCollapse = GGSpotlightWire.preCollapseRegion(for: dropRegion)
+            inPreCollapse = Self.rectHitsRegion(projected, region: preCollapse)
+            inDrop = Self.rectHitsRegion(projected, region: dropRegion)
+        } else {
+            inPreCollapse = false
+            inDrop = false
+        }
+        // Two-stage 27.3 MenuBarClient (0x29e1d9f28..0x29e1d9f88): trigger early drag-in collapse upon entering
+        // the -160 pt preCollapseRegion while approaching the Dynamic Island before release.
+        if !dragStartedDocked && inPreCollapse && !didCollapseForDragIn {
+            didCollapseForDragIn = true
+        }
+        return GGSpotlightDragResult(
+            action: .floatingDrag(inPreCollapseZone: inPreCollapse, inDropZone: inDrop),
+            didCollapseForDragIn: didCollapseForDragIn
+        )
+    }
+
+    mutating func endDrag(
+        windowFrame: CGRect,
+        dropRegion: CGRect?,
+        displayID: UInt32
+    ) -> GGSpotlightDragResult {
+        guard isDragging else { return GGSpotlightDragResult(action: .none) }
+        isDragging = false
+        let wasDockedStart = dragStartedDocked
+        let wasCollapsedForDragIn = didCollapseForDragIn
+        dragStartedDocked = false
+        didCollapseForDragIn = false
+
+        if case .docked = state {
+            return GGSpotlightDragResult(action: .redocked(displayID: dockedDisplayID))
+        }
+
+        if !wasDockedStart, let dropRegion {
+            if Self.rectHitsRegion(windowFrame, region: dropRegion) {
+                state = .docked(displayID: displayID)
+                dockedDisplayID = displayID
+                userDetached = false
+                return GGSpotlightDragResult(action: .redocked(displayID: displayID), didCollapseForDragIn: wasCollapsedForDragIn)
+            }
+        }
+        return GGSpotlightDragResult(action: .none, didCollapseForDragIn: wasCollapsedForDragIn)
+    }
+}
+
+/// Abstraction over ObjC runtime introspection so contract validation is unit-testable without swizzling.
+struct GGSpotlightContractLookup {
+    let hasClass: (String) -> Bool
+    let encoding: (_ className: String, _ selector: String, _ isClassMethod: Bool) -> String?
+
+    static func runtime() -> GGSpotlightContractLookup {
+        GGSpotlightContractLookup(
+            hasClass: { NSClassFromString($0) != nil },
+            encoding: { className, selector, isClassMethod in
+                guard let cls: AnyClass = NSClassFromString(className) else { return nil }
+                let sel = sel_registerName(selector)
+                let method = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel)
+                guard let method, let raw = method_getTypeEncoding(method) else { return nil }
+                return String(cString: raw)
+            }
+        )
+    }
+}
+
+/// Fail-closed runtime contract validator for 26.6 Spotlight.app x86_64 classes and ObjC encodings.
+enum GGSpotlightContracts {
+    private struct Requirement {
+        let className: String
+        let selector: String
+        let isClassMethod: Bool
+        let encoding: String
+    }
+
+    private static let required: [Requirement] = [
+        Requirement(className: "SPSpotlightPanel", selector: "configureAppearanceAndBehavior", isClassMethod: false, encoding: "v16@0:8"),
+        Requirement(className: "SPSpotlightPanel", selector: "setFrame:display:", isClassMethod: false, encoding: "v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48"),
+        Requirement(className: "SPSpotlightPanel", selector: "defaultPositionOriginForWindowSize:screen:", isClassMethod: false, encoding: "{CGPoint=dd}40@0:8{CGSize=dd}16@32"),
+        Requirement(className: "SPSpotlightPanel", selector: "constrainFrameRect:toScreen:", isClassMethod: false, encoding: "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48"),
+        Requirement(className: "SPSpotlightPanel", selector: "unpaddedFrameWithFrame:", isClassMethod: false, encoding: "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16"),
+        Requirement(className: "SPSpotlightPanel", selector: "paddedFrameWithFrame:", isClassMethod: false, encoding: "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16"),
+        Requirement(className: "SPSpotlightPanel", selector: "setDragOffset:", isClassMethod: false, encoding: "v32@0:8{CGPoint=dd}16"),
+        Requirement(className: "SPSpotlightPanel", selector: "setShouldCenter:", isClassMethod: false, encoding: "v20@0:8c16"),
+        Requirement(className: "SPSpotlightPanel", selector: "mouseDown:", isClassMethod: false, encoding: "v24@0:8@16"),
+        Requirement(className: "SPSpotlightPanel", selector: "mouseDragged:", isClassMethod: false, encoding: "v24@0:8@16"),
+        Requirement(className: "SPSpotlightPanel", selector: "mouseUp:", isClassMethod: false, encoding: "v24@0:8@16"),
+        Requirement(className: "_TtC17SpotlightAppMacOS20MainWindowController", selector: "invokeSpotlightWithResetPosition:reason:animated:completion:", isClassMethod: false, encoding: "v40@0:8c16Q20c28@?32"),
+        Requirement(className: "_TtC17SpotlightAppMacOS20MainWindowController", selector: "dismissSpotlightWithAnimated:completion:", isClassMethod: false, encoding: "v28@0:8c16@?20"),
+        Requirement(className: "_TtC17SpotlightAppMacOS20MainWindowController", selector: "spotlightPanel", isClassMethod: false, encoding: "@16@0:8"),
+        Requirement(className: "_TtC17SpotlightAppMacOS15SearchConstants", selector: "heightCollapsed", isClassMethod: true, encoding: "d16@0:8"),
+        Requirement(className: "_TtC17SpotlightAppMacOS15SearchConstants", selector: "windowCornerRadius", isClassMethod: true, encoding: "d16@0:8"),
+        Requirement(className: "_TtC17SpotlightAppMacOS15SearchConstants", selector: "standardWindowWidth", isClassMethod: true, encoding: "d16@0:8"),
+        Requirement(className: "_TtC17SpotlightAppMacOS15SearchConstants", selector: "separatorHeight", isClassMethod: true, encoding: "d16@0:8"),
+    ]
+
+    static func validate(lookup: GGSpotlightContractLookup) -> String? {
+        var checkedClasses = Set<String>()
+        for req in required {
+            if !checkedClasses.contains(req.className) {
+                if !lookup.hasClass(req.className) {
+                    return "missing class \(req.className)"
+                }
+                checkedClasses.insert(req.className)
+            }
+            let actual = lookup.encoding(req.className, req.selector, req.isClassMethod)
+            if actual != req.encoding {
+                let kind = req.isClassMethod ? "+" : "-"
+                return "\(req.className) \(kind)\(req.selector) expected \(req.encoding), got \(actual ?? "missing")"
+            }
+        }
+        return nil
+    }
+
+    static func validateToggleDelegate(lookup: GGSpotlightContractLookup = .runtime()) -> Bool {
+        lookup.hasClass("SPAppDelegate")
+            && lookup.encoding("SPAppDelegate", "toggleSpotlightForScreen:", false) == "v24@0:8@16"
+    }
+}
+
+/// Non-interactive solid black top camera-sensor cap matching the Dynamic Island bezel when docked (hidden when floating).
+private final class GGSpotlightSensorCapView: NSView {
+    static let viewIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightSensorCap")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.viewIdentifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        update(frame: frameRect, docked: false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(frame: CGRect, docked: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.frame = frame
+        self.isHidden = !docked
+        if let layer {
+            layer.backgroundColor = NSColor.black.cgColor
+            layer.cornerCurve = .continuous
+            layer.cornerRadius = min(frame.width, frame.height) * 0.5
+            layer.maskedCorners = [
+                .layerMinXMinYCorner, .layerMaxXMinYCorner,
+                .layerMinXMaxYCorner, .layerMaxXMaxYCorner,
+            ]
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive solid black morph backing pill inside the docked top pill during open (`1 -> 0`) and close (`0 -> 1`).
+/// Ensures at `t = 0` open and `t = 1` close the `59 x 32` pill is 100% solid black matching `IslandPanel` underneath.
+private final class GGSpotlightMorphBackingView: NSView {
+    static let viewIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightMorphBacking")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.viewIdentifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        update(frame: frameRect, cornerRadius: min(frameRect.width, frameRect.height) * 0.5, opacity: 0.0)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(frame: CGRect, cornerRadius: CGFloat, opacity: Float) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.frame = frame
+        let clamped = max(0.0, min(1.0, opacity))
+        self.isHidden = clamped <= 0.001
+        if let layer {
+            layer.backgroundColor = NSColor.black.cgColor
+            layer.cornerCurve = .continuous
+            layer.cornerRadius = cornerRadius
+            layer.opacity = clamped
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive view hosting Apple's macOS 27.3 CampoGlassComponent.glassGradient
+/// (RGBA(0,0,0,1)->RGBA(0,0,0,0), easeInOut(0.42,0,0.58,1), height = 2*originY + pillHeight + 38 pt clipped to capsule radius).
+/// Placed directly above GGSpotlightTopPlatter and below GGSpotlightSensorBlend / SearchNavigationBar / GGSpotlightSpecularRim.
+private final class GGSpotlightGlassGradientView: NSView {
+    static let viewIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightTopGlassGradient")
+    private let gradientLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.viewIdentifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureGradient()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func configureGradient() {
+        guard let root = layer else { return }
+        root.masksToBounds = true
+        root.cornerCurve = .continuous
+
+        let stops = GGSpotlightMetrics.glassGradientStops()
+        gradientLayer.colors = stops.alphas.map { NSColor(calibratedWhite: 0.0, alpha: $0).cgColor }
+        gradientLayer.locations = stops.locations.map { NSNumber(value: Double($0)) }
+        // Standard non-flipped CALayer: (0.5, 1.0) is visual TOP (solid black 1.0), (0.5, 0.0) is visual BOTTOM (clear 0.0).
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.needsDisplayOnBoundsChange = true
+        if gradientLayer.superlayer !== root {
+            root.addSublayer(gradientLayer)
+        }
+    }
+
+    func update(frame: CGRect, cornerRadius: CGFloat, docked: Bool, hidden: Bool, topOriginY: CGFloat = 0.0) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Exact pill bounds (no 1.5 pt inset workaround): GGSpotlightSpecularRimView sits ABOVE glassGradient in 27.3 z-order.
+        self.frame = frame
+        self.isHidden = hidden
+        if let root = layer {
+            root.cornerRadius = cornerRadius
+            root.cornerCurve = .continuous
+            root.masksToBounds = true
+            if docked {
+                // Docked in Dynamic Island: exact 27.3 CampoGlassComponent.glassGradient height
+                // `2 * originY + frame.height + 38.0` (MenuBarAgent.s 0x10007ac00), opacity 1.0.
+                let gradH = GGSpotlightMetrics.glassGradientHeight(originY: topOriginY, pillHeight: frame.height)
+                gradientLayer.opacity = 1.0
+                gradientLayer.frame = CGRect(x: 0, y: frame.height - gradH, width: frame.width, height: gradH)
+            } else {
+                // shortcut: calibrated from the real macOS 27.3 Relab floating photo because CampoUIInternal Mach-O is absent.
+                // Deep charcoal upper half for crisp white text contrast fading via easeInOut to smoky translucent bottom glass.
+                let gradH = (frame.height * GGSpotlightMetrics.floatingGlassGradientHeightFactor).rounded()
+                gradientLayer.opacity = GGSpotlightMetrics.floatingGlassGradientOpacity
+                gradientLayer.frame = CGRect(x: 0, y: frame.height - gradH, width: frame.width, height: gradH)
+            }
+            if gradientLayer.superlayer !== root {
+                root.addSublayer(gradientLayer)
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive soft radial SensorGradient blend view when docked (matching 27.3 `sensorBlendView` 0x10007aea0:
+/// `defaultWidthFactor = 0.75`, `blurRadius = 18.0`, soft fade around top-center sensor without any hard opaque sticker oval).
+private final class GGSpotlightSensorBlendView: NSView {
+    static let viewIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightSensorBlend")
+    private let radialLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.viewIdentifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureLayer()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func configureLayer() {
+        guard let root = layer else { return }
+        root.masksToBounds = true
+        root.cornerCurve = .continuous
+        radialLayer.type = .radial
+        // Non-flipped CALayer: (0.5, 1.0) is visual top-center right under the camera sensor; fades radially downward/outward.
+        radialLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        radialLayer.endPoint = CGPoint(x: 1.0, y: 0.0)
+        radialLayer.colors = [
+            NSColor(calibratedWhite: 0.0, alpha: 0.50).cgColor,
+            NSColor(calibratedWhite: 0.0, alpha: 0.22).cgColor,
+            NSColor(calibratedWhite: 0.0, alpha: 0.05).cgColor,
+            NSColor(calibratedWhite: 0.0, alpha: 0.0).cgColor,
+        ]
+        radialLayer.locations = [0.0, 0.42, 0.76, 1.0]
+        radialLayer.needsDisplayOnBoundsChange = true
+        if radialLayer.superlayer !== root {
+            root.addSublayer(radialLayer)
+        }
+    }
+
+    func update(frame: CGRect, cornerRadius: CGFloat, docked: Bool, hidden: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.frame = frame
+        self.isHidden = hidden || !docked
+        if let root = layer {
+            root.cornerRadius = cornerRadius
+            root.cornerCurve = .continuous
+            root.masksToBounds = true
+            let blendW = (frame.width * GGSpotlightMetrics.sensorBlendDefaultWidthFactor).rounded()
+            let blendH = min(frame.height, GGSpotlightMetrics.sensorClearance + GGSpotlightMetrics.sensorBlendBlurRadius)
+            radialLayer.frame = CGRect(
+                x: (frame.width - blendW) * 0.5,
+                y: frame.height - blendH,
+                width: blendW,
+                height: blendH
+            )
+            if radialLayer.superlayer !== root {
+                root.addSublayer(radialLayer)
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive dedicated specular rim view matching macOS 27.3 `CampoGlass.specular` (`0x10058faec`) z-order:
+/// sits ABOVE `GGSpotlightTopGlassGradient`, `GGSpotlightSensorBlend`, and search bar content (`specularSDF` layer).
+/// Renders top key (`height = 1.0`, `angle = 0`, white `alpha = 0.4`) + wide bottom fill (`height = 1.0`, `angle = 180 deg`,
+/// `120 deg` spread, white `alpha = 0.4`, `effectOffset = -1.0`) on a crisp capsule `CAShapeLayer` mask.
+private final class GGSpotlightSpecularRimView: NSView {
+    static let viewIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightSpecularRim")
+    private let gradientLayer = CAGradientLayer()
+    private let rimMaskLayer = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.viewIdentifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureRim()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func configureRim() {
+        guard let root = layer else { return }
+        root.masksToBounds = false
+        let a = GGSpotlightMetrics.specularAlpha
+        // Non-flipped CALayer: (0.5, 1.0) is visual TOP (sharp key at angle=0), (0.5, 0.0) is visual BOTTOM (120 deg fill).
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.colors = [
+            NSColor(calibratedWhite: 1.0, alpha: a).cgColor,
+            NSColor(calibratedWhite: 1.0, alpha: a * 0.35).cgColor,
+            NSColor(calibratedWhite: 1.0, alpha: a * 0.15).cgColor,
+            NSColor(calibratedWhite: 1.0, alpha: a * 0.40).cgColor,
+            NSColor(calibratedWhite: 1.0, alpha: a * 0.80).cgColor,
+            NSColor(calibratedWhite: 1.0, alpha: a).cgColor,
+        ]
+        gradientLayer.locations = [0.0, 0.14, 0.46, 0.72, 0.88, 1.0]
+        gradientLayer.needsDisplayOnBoundsChange = true
+
+        rimMaskLayer.fillColor = nil
+        rimMaskLayer.strokeColor = NSColor.white.cgColor
+        rimMaskLayer.lineWidth = GGSpotlightMetrics.specularKeyHeight
+        gradientLayer.mask = rimMaskLayer
+
+        if gradientLayer.superlayer !== root {
+            root.addSublayer(gradientLayer)
+        }
+    }
+
+    func update(frame: CGRect, cornerRadius: CGFloat, reduceTransparency: Bool, hidden: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.frame = frame
+        self.isHidden = hidden
+        if let root = layer {
+            let bounds = CGRect(origin: .zero, size: frame.size)
+            let inset = abs(GGSpotlightMetrics.specularEffectOffset)
+            let pathRect = (bounds.width > inset * 2 && bounds.height > inset * 2)
+                ? bounds.insetBy(dx: inset, dy: inset)
+                : bounds
+            let r = min(min(pathRect.width, pathRect.height) * 0.5, max(0, cornerRadius - inset))
+            gradientLayer.frame = bounds
+            gradientLayer.opacity = reduceTransparency ? 0.65 : 1.0
+            rimMaskLayer.frame = bounds
+            rimMaskLayer.lineWidth = GGSpotlightMetrics.specularKeyHeight
+            rimMaskLayer.path = CGPath(roundedRect: pathRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            gradientLayer.mask = rimMaskLayer
+            if gradientLayer.superlayer !== root {
+                root.addSublayer(gradientLayer)
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive outer drop shadow view hosted inside `GGSpotlightShadowWindow` (`+/-64 pt` padding)
+/// so the soft 27.3 shadow never clips at `SPSpotlightPanel.frame` and uses an even-odd interior cutout mask.
+final class GGSpotlightShadowView: NSView {
+    static let topIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightTopShadow")
+    static let resultsIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightResultsShadow")
+
+    private let shadowLayer = CALayer()
+    private let cutoutMaskLayer = CAShapeLayer()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureShadow()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func configureShadow() {
+        guard let root = layer else { return }
+        root.masksToBounds = false
+        shadowLayer.masksToBounds = false
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = GGSpotlightMetrics.glassShadowOpacity
+        // Non-flipped CALayer: negative Y shifts shadow visually downward by 8.0 pt (matching 27.3 effectOffset = 8.0).
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -GGSpotlightMetrics.glassShadowOffsetY)
+        shadowLayer.shadowRadius = GGSpotlightMetrics.glassShadowRadius
+        cutoutMaskLayer.fillRule = .evenOdd
+        cutoutMaskLayer.fillColor = NSColor.white.cgColor
+        root.mask = cutoutMaskLayer
+        if shadowLayer.superlayer !== root {
+            root.addSublayer(shadowLayer)
+        }
+    }
+
+    func update(targetFrame: CGRect, cornerRadius: CGFloat, hidden: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let pad = GGSpotlightMetrics.glassShadowPadding
+        let expanded = targetFrame.insetBy(dx: -pad, dy: -pad)
+        self.frame = expanded
+        self.isHidden = hidden
+        if let root = layer {
+            root.masksToBounds = false
+            let bounds = CGRect(origin: .zero, size: expanded.size)
+            let pillRect = CGRect(x: pad, y: pad, width: targetFrame.width, height: targetFrame.height)
+            let r = min(min(pillRect.width, pillRect.height) * 0.5, max(0, cornerRadius))
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: r, cornerHeight: r, transform: nil)
+
+            shadowLayer.frame = bounds
+            shadowLayer.masksToBounds = false
+            shadowLayer.shadowColor = NSColor.black.cgColor
+            shadowLayer.shadowOpacity = GGSpotlightMetrics.glassShadowOpacity
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -GGSpotlightMetrics.glassShadowOffsetY)
+            shadowLayer.shadowRadius = GGSpotlightMetrics.glassShadowRadius
+            shadowLayer.shadowPath = pillPath
+
+            let cutout = CGMutablePath()
+            cutout.addRect(bounds.insetBy(dx: -24.0, dy: -24.0))
+            cutout.addPath(pillPath)
+            cutoutMaskLayer.frame = bounds
+            cutoutMaskLayer.fillRule = .evenOdd
+            cutoutMaskLayer.fillColor = NSColor.white.cgColor
+            cutoutMaskLayer.path = cutout
+            root.mask = cutoutMaskLayer
+
+            if shadowLayer.superlayer !== root {
+                root.addSublayer(shadowLayer)
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Borderless child `NSWindow` attached strictly `.below` `SPSpotlightPanel` with `+/-64 pt` padding so soft
+/// 27.3 drop shadows render completely unclipped even when `SPSpotlightPanel.frame` has `0 pt` static padding.
+final class GGSpotlightShadowWindow: NSWindow {
+    static let windowIdentifier = NSUserInterfaceItemIdentifier("GGSpotlightShadowWindow")
+    let topShadowView = GGSpotlightShadowView(identifier: GGSpotlightShadowView.topIdentifier)
+    let resultsShadowView = GGSpotlightShadowView(identifier: GGSpotlightShadowView.resultsIdentifier)
+
+    init() {
+        super.init(
+            contentRect: .zero,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        identifier = Self.windowIdentifier
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        animationBehavior = .none
+
+        let root = NSView(frame: .zero)
+        root.wantsLayer = true
+        root.clipsToBounds = false
+        root.layer?.masksToBounds = false
+        contentView = root
+
+        topShadowView.isHidden = true
+        resultsShadowView.isHidden = true
+        root.addSubview(resultsShadowView)
+        root.addSubview(topShadowView)
+    }
+
+    func syncAttachment(to panel: NSWindow) {
+        let pad = GGSpotlightMetrics.glassShadowPadding
+        let desired = panel.frame.insetBy(dx: -pad, dy: -pad)
+        if abs(frame.minX - desired.minX) > 0.25
+            || abs(frame.minY - desired.minY) > 0.25
+            || abs(frame.width - desired.width) > 0.25
+            || abs(frame.height - desired.height) > 0.25 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            setFrame(desired, display: false)
+            CATransaction.commit()
+        }
+        if level != panel.level {
+            level = panel.level
+        }
+        if collectionBehavior != panel.collectionBehavior {
+            collectionBehavior = panel.collectionBehavior
+        }
+        if parent !== panel {
+            parent?.removeChildWindow(self)
+            panel.addChildWindow(self, ordered: .below)
+        }
+    }
+
+    func detach(from panel: NSWindow?) {
+        topShadowView.isHidden = true
+        resultsShadowView.isHidden = true
+        panel?.removeChildWindow(self)
+        parent?.removeChildWindow(self)
+        orderOut(nil)
+    }
+}
+
+/// Manages macOS 27.3 Campo always-dark appearance and native AppKit NSGlassEffectView two-platter rendering
+/// strictly inside Spotlight's unpadded container (never mutating panel.contentView.layer.transform or padded bounds).
+final class GGSpotlightPlatterManager: NSObject {
+    static let topPlatterID = NSUserInterfaceItemIdentifier("GGSpotlightTopPlatter")
+    static let resultsPlatterID = NSUserInterfaceItemIdentifier("GGSpotlightResultsPlatter")
+
+    private static let shadowViewIdentifiers: Set<NSUserInterfaceItemIdentifier> = [
+        GGSpotlightShadowView.topIdentifier,
+        GGSpotlightShadowView.resultsIdentifier,
+    ]
+    private static let ownedViewIdentifiers: Set<NSUserInterfaceItemIdentifier> = [
+        topPlatterID,
+        resultsPlatterID,
+        GGSpotlightShadowView.topIdentifier,
+        GGSpotlightShadowView.resultsIdentifier,
+        GGSpotlightGlassGradientView.viewIdentifier,
+        GGSpotlightSensorBlendView.viewIdentifier,
+        GGSpotlightSpecularRimView.viewIdentifier,
+        GGSpotlightSensorCapView.viewIdentifier,
+        GGSpotlightMorphBackingView.viewIdentifier,
+    ]
+
+    private static let darkAppearance = NSAppearance(named: .darkAqua)
+    private static let hasLegibilityCampoRecipe: Bool = (dlsym(UnsafeMutableRawPointer(bitPattern: -2), "gg_recipe_campo_kind") != nil)
+    private static let selSetCornerRadius = NSSelectorFromString("setCornerRadius:")
+    private static let selSetTintColor = NSSelectorFromString("setTintColor:")
+    private static let selSetAdaptiveAppearance = NSSelectorFromString("set_adaptiveAppearance:")
+    private static let selLayoutMargins = NSSelectorFromString("layoutMargins")
+    private static let selSetLayoutMargins = NSSelectorFromString("setLayoutMargins:")
+    private static let selSetMinimumLayoutSize = NSSelectorFromString("setMinimumLayoutSize:")
+    private static let selSetLayoutSizeWithPriority = NSSelectorFromString("setLayoutSize:withContentPriority:")
+    private static let selSetCustomSpacingAfterView = NSSelectorFromString("setCustomSpacing:afterView:")
+    private static let blurFilterName = "ggAccessoryBlur"
+    private static let blurRadiusKeyPath = "filters.ggAccessoryBlur.inputRadius"
+    private static let morphBlurFilterName = "ggMorphContentBlur"
+
+    private weak var panel: NSWindow?
+    private var shadowWindow: GGSpotlightShadowWindow?
+    private weak var topShadow: GGSpotlightShadowView?
+    private weak var resultsShadow: GGSpotlightShadowView?
+    private weak var topPlatter: NSView?
+    private weak var topGlassGradient: GGSpotlightGlassGradientView?
+    private weak var sensorBlend: GGSpotlightSensorBlendView?
+    private weak var specularRim: GGSpotlightSpecularRimView?
+    private weak var resultsPlatter: NSView?
+    private weak var lastResultsContentView: NSView?
+    private weak var lastNavBar: NSView?
+    private weak var lastHostView: NSView?
+    private weak var sensorCap: GGSpotlightSensorCapView?
+    private weak var morphBacking: GGSpotlightMorphBackingView?
+    private var accessibilityObserver: NSObjectProtocol?
+    private var lastSplitState = false
+    private var resultsVisible = false
+    private var lastIsFlipped = false
+    private var isDragInCollapsed = false
+    private var resultsAnimToken: UInt64 = 0
+    private var lastTopFrame: CGRect = .zero
+    private var lastResultsFrame: CGRect = .zero
+    private var isRelayingOutHost = false
+
+    // Docked single-shell geometric morph state (inertPill <-> 480x90)
+    private var morphState = GGSpotlightMorphState()
+    private var morphDisplayLink: CADisplayLink?
+    private var morphTimer: Timer?
+    private var morphLastTick: CFTimeInterval?
+    private var morphSensorSize: CGSize = CGSize(width: GGSpotlightMetrics.sensorCapWidth, height: 32.0)
+    private var morphInertSize: CGSize = CGSize(width: GGSpotlightMetrics.sensorCapWidth, height: 32.0)
+    private var morphFullTopRect: CGRect = .zero
+    private var morphFullTopRadius: CGFloat = GGSpotlightMetrics.dockedCornerRadius
+    private var morphHostSize: CGSize = .zero
+    private var morphDocked = false
+    private let morphNavClipMask = CAShapeLayer()
+    private var pendingCloseTimer: DispatchWorkItem?
+    private var pendingCloseCompletion: (() -> Void)?
+    private var morphCloseHandoffAtCollision = false
+    private(set) var isWaitingForTakeoverCollapse = false
+    private var takeoverCollapseStartTime: CFTimeInterval = 0
+    private var pendingOpenCollapseTimer: DispatchWorkItem?
+    private(set) var isFloatingClosing = false
+    private var floatingCloseToken: UInt64 = 0
+    private var floatingCloseWorkItem: DispatchWorkItem?
+
+    // Lightweight in-memory ring for the last close cycle (zero disk I/O during animation; dumped via com.goldengate.spotlight.trace).
+    private(set) var lastCloseTrace: [String] = []
+    private var closeTraceStart: CFTimeInterval = 0
+    private var closeTraceTickCount = 0
+    private var closeTraceMaxDtMs: Double = 0
+    private var closeTraceMaxCostMs: Double = 0
+
+    var morphGeneration: UInt64 { morphState.generation }
+    var isMorphingOpen: Bool { morphState.isOpening }
+    var isMorphingClose: Bool { morphState.isClosing }
+    var isUsingDisplayLink: Bool { morphDisplayLink != nil }
+    var attachedShadowWindow: NSWindow? { shadowWindow }
+
+    override init() {
+        super.init()
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, let panel = self.panel else { return }
+            self.sync(panel: panel, docked: GGSpotlightController.shared.isDocked, unpaddedSize: GGSpotlightController.shared.unpaddedFrame(of: panel).size)
+        }
+    }
+
+    deinit {
+        stopMorphTimer()
+        pendingOpenCollapseTimer?.cancel()
+        pendingCloseTimer?.cancel()
+        floatingCloseWorkItem?.cancel()
+        shadowWindow?.detach(from: panel)
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    private func ensureShadowWindow(for panel: NSWindow) -> GGSpotlightShadowWindow {
+        let sw = shadowWindow ?? {
+            let w = GGSpotlightShadowWindow()
+            shadowWindow = w
+            return w
+        }()
+        topShadow = sw.topShadowView
+        resultsShadow = sw.resultsShadowView
+        sw.syncAttachment(to: panel)
+        return sw
+    }
+
+    func detachShadowWindow(from panel: NSWindow?) {
+        shadowWindow?.detach(from: panel ?? self.panel)
+    }
+
+    private func rectInShadowWindow(
+        from hostRect: CGRect,
+        host: NSView,
+        panel: NSWindow,
+        shadowWindow: GGSpotlightShadowWindow
+    ) -> CGRect {
+        let inWindow = host.convert(hostRect, to: nil)
+        let inScreen = panel.convertToScreen(inWindow)
+        let inShadowWin = shadowWindow.convertFromScreen(inScreen)
+        if let content = shadowWindow.contentView {
+            return content.convert(inShadowWin, from: nil)
+        }
+        return inShadowWin
+    }
+
+    func applyDarkAppearance(to panel: NSWindow) {
+        self.panel = panel
+        if panel.hasShadow {
+            // SPSpotlightPanel (styleMask 0x88 NSNextStepFrame) draws a 1px SkyLight top-edge hairline at y=0
+            // across the full rectangular window width once SwiftUI's root SDFLayer is hidden.
+            panel.hasShadow = false
+        }
+        guard let dark = Self.darkAppearance else { return }
+        if panel.appearance?.name != .darkAqua {
+            panel.appearance = dark
+        }
+        if let content = panel.contentView, content.appearance?.name != .darkAqua {
+            content.appearance = dark
+        }
+    }
+
+    func resetPresentationState() {
+        resultsAnimToken &+= 1
+        resultsVisible = false
+        isDragInCollapsed = false
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+        detachShadowWindow(from: panel)
+    }
+
+    private func stopMorphTimer() {
+        morphDisplayLink?.invalidate()
+        morphDisplayLink = nil
+        morphTimer?.invalidate()
+        morphTimer = nil
+        morphLastTick = nil
+    }
+
+    private func cancelPendingClose() {
+        pendingCloseTimer?.cancel()
+        pendingCloseTimer = nil
+        pendingCloseCompletion = nil
+        morphCloseHandoffAtCollision = false
+    }
+
+    private func cancelPendingOpenCollapse() {
+        pendingOpenCollapseTimer?.cancel()
+        pendingOpenCollapseTimer = nil
+        isWaitingForTakeoverCollapse = false
+    }
+
+    private func cancelFloatingCloseFade() {
+        floatingCloseToken &+= 1
+        isFloatingClosing = false
+        floatingCloseWorkItem?.cancel()
+        floatingCloseWorkItem = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in [
+            morphBacking?.layer,
+            topGlassGradient?.layer,
+            sensorBlend?.layer,
+            specularRim?.layer,
+            topShadow?.layer,
+            resultsShadow?.layer,
+            lastNavBar?.layer,
+            lastResultsContentView?.layer,
+        ].compactMap({ $0 }) {
+            layer.removeAnimation(forKey: "ggFloatingCloseFade")
+        }
+        CATransaction.commit()
+    }
+
+    private func startMorphTimer() {
+        guard morphDisplayLink == nil && morphTimer == nil else { return }
+        morphLastTick = nil
+        // Prefer display-synced CADisplayLink (matching IslandPanel) to eliminate 120 Hz Timer vs 60 Hz VSync beat stutter.
+        // Fall back to a 60 Hz Timer only when no display is attached (pure headless environments).
+        if let screen = panel?.screen ?? NSScreen.main {
+            let link = screen.displayLink(target: self, selector: #selector(morphDisplayLinkTick(_:)))
+            link.add(to: .main, forMode: .common)
+            morphDisplayLink = link
+            return
+        }
+        morphLastTick = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.stepMorphTick(timestamp: CACurrentMediaTime(), fallbackDuration: 1.0 / 60.0)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        morphTimer = timer
+    }
+
+    @objc private func morphDisplayLinkTick(_ link: CADisplayLink) {
+        let dur = link.duration > 0 ? link.duration : (1.0 / 60.0)
+        let ts = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
+        stepMorphTick(timestamp: ts, fallbackDuration: dur)
+    }
+
+    func appendCloseTrace(_ line: String) {
+        if lastCloseTrace.count < 120 {
+            lastCloseTrace.append(line)
+        }
+    }
+
+    private func restoreMorphVisualsToSettled() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        morphBacking?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        morphBacking?.isHidden = true
+        morphBacking?.layer?.opacity = 0.0
+        topPlatter?.isHidden = false
+        topShadow?.layer?.removeAnimation(forKey: "ggTopShadowCloseFade")
+        topShadow?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        topShadow?.layer?.opacity = 1.0
+        resultsShadow?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        resultsShadow?.layer?.opacity = 1.0
+        topGlassGradient?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        topGlassGradient?.isHidden = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        topGlassGradient?.layer?.opacity = 1.0
+        sensorBlend?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        sensorBlend?.layer?.opacity = 1.0
+        specularRim?.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+        specularRim?.isHidden = false
+        specularRim?.layer?.opacity = 1.0
+        if let navBar = lastNavBar {
+            navBar.wantsLayer = true
+            if let l = navBar.layer {
+                l.removeAnimation(forKey: "ggFloatingCloseFade")
+                l.opacity = 1.0
+                l.mask = nil
+                Self.removeNamedBlurFilter(Self.morphBlurFilterName, from: l)
+            }
+        }
+        if !isDragInCollapsed, let resContent = lastResultsContentView {
+            resContent.wantsLayer = true
+            resContent.layer?.removeAnimation(forKey: "ggFloatingCloseFade")
+            resContent.layer?.opacity = 1.0
+        }
+        CATransaction.commit()
+    }
+
+    func beginDockedMorphOpen(
+        panel: NSWindow,
+        sensorSize: CGSize,
+        inertSize: CGSize? = nil,
+        unpaddedSize: CGSize,
+        startTimer: Bool = true,
+        delayForLiveActivityCollapse: Bool = false
+    ) {
+        self.panel = panel
+        cancelPendingOpenCollapse()
+        cancelPendingClose()
+        cancelFloatingCloseFade()
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let waitForLeg1 = delayForLiveActivityCollapse && !reduceMotion
+        isWaitingForTakeoverCollapse = waitForLeg1
+        takeoverCollapseStartTime = CACurrentMediaTime()
+        panel.alphaValue = waitForLeg1 ? 0.0 : 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+        if sensorSize.width > 1.0 && sensorSize.height > 1.0 {
+            morphSensorSize = sensorSize
+        }
+        let targetInert = inertSize ?? sensorSize
+        if targetInert.width > 1.0 && targetInert.height > 1.0 {
+            morphInertSize = targetInert
+        }
+        morphState.beginOpen(reduceMotion: reduceMotion)
+        sync(panel: panel, docked: true, unpaddedSize: unpaddedSize, sensorSize: morphSensorSize)
+        if morphState.isAnimating {
+            applyCurrentMorphFrame()
+            if waitForLeg1 {
+                topShadow?.isHidden = true
+                stopMorphTimer()
+                if startTimer {
+                    scheduleLeg2OpenStart(panel: panel)
+                }
+            } else if startTimer {
+                startMorphTimer()
+            } else {
+                stopMorphTimer()
+            }
+        } else {
+            stopMorphTimer()
+            restoreMorphVisualsToSettled()
+        }
+    }
+
+    private func scheduleLeg2OpenStart(panel: NSWindow) {
+        pendingOpenCollapseTimer?.cancel()
+        let gen = morphState.generation
+        let elapsed = CACurrentMediaTime() - takeoverCollapseStartTime
+        let remaining = max(0.0, GGSpotlightMetrics.throughInertCollapseDelay - elapsed)
+        let launch = { [weak self, weak panel] in
+            guard let self, let panel,
+                  self.morphState.generation == gen,
+                  self.morphState.isOpening,
+                  self.isWaitingForTakeoverCollapse else { return }
+            self.pendingOpenCollapseTimer = nil
+            self.isWaitingForTakeoverCollapse = false
+            panel.alphaValue = 1.0
+            self.applyCurrentMorphFrame()
+            self.morphLastTick = nil
+            self.startMorphTimer()
+        }
+        if remaining <= 0.002 {
+            launch()
+            return
+        }
+        let work = DispatchWorkItem(block: launch)
+        pendingOpenCollapseTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    /// Starts the open-morph display link right after `[panel makeKeyAndOrderFront:]` completes so frame 0 on screen
+    /// is exact inert solid black with zero head-start (or waits for 27.3 `throughInert` Leg-1 collapse when taking over Music/Live Activity).
+    func startArmedMorphOpenIfNeeded(panel: NSWindow) {
+        self.panel = panel
+        panel.contentView?.layer?.removeAllAnimations()
+        guard morphState.isOpening else {
+            panel.alphaValue = 1.0
+            return
+        }
+        if isWaitingForTakeoverCollapse {
+            panel.alphaValue = 0.0
+            topShadow?.isHidden = true
+            scheduleLeg2OpenStart(panel: panel)
+            return
+        }
+        panel.alphaValue = 1.0
+        applyCurrentMorphFrame()
+        morphLastTick = nil
+        startMorphTimer()
+    }
+
+    @discardableResult
+    func beginDockedMorphClose(
+        panel: NSWindow,
+        sensorSize: CGSize,
+        inertSize: CGSize? = nil,
+        handoffAtCollision: Bool = false,
+        onSettled: @escaping () -> Void
+    ) -> UInt64 {
+        cancelPendingOpenCollapse()
+        cancelPendingClose()
+        cancelFloatingCloseFade()
+        morphCloseHandoffAtCollision = handoffAtCollision
+        if sensorSize.width > 1.0 && sensorSize.height > 1.0 {
+            morphSensorSize = sensorSize
+        }
+        let targetInert = inertSize ?? sensorSize
+        if targetInert.width > 1.0 && targetInert.height > 1.0 {
+            morphInertSize = targetInert
+        }
+        // Defense in depth: if a sibling SPSpotlightPanel (e.g. appBrowseWindowController) ever moved views
+        // out from under platterManager, re-bind strictly to the dismissing panel BEFORE reading morphFullTopRect.
+        if self.panel !== panel
+            || topPlatter?.window !== panel
+            || lastNavBar?.window !== panel
+            || morphFullTopRect.width <= 10 {
+            let unpadded = GGSpotlightController.shared.unpaddedFrame(of: panel)
+            sync(panel: panel, docked: true, unpaddedSize: unpadded.size, sensorSize: morphSensorSize)
+        }
+        self.panel = panel
+        panel.alphaValue = 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+
+        let hadResults = resultsVisible
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion, resultsVisible, let rv = resultsPlatter, !rv.isHidden {
+            // Animate the results card & child shadow out in parallel with the pill shrink morph using verified 27.3
+            // dismissSpring (1.0/0.22) + dismissFade (1.0/0.19) + 36 pt blur (never mutating Spotlight's resultsView.isHidden).
+            let dismissSize = rv.bounds.size.height > 0 ? rv.bounds.size : lastResultsFrame.size
+            animateResultsDismiss(
+                platter: rv,
+                content: lastResultsContentView,
+                shadow: resultsShadow,
+                size: dismissSize,
+                isFlipped: lastIsFlipped,
+                hideOnCompletion: true,
+                keepContentHidden: true
+            )
+            resultsVisible = false
+        } else {
+            // Immediately hide results card visually via layer opacity (NEVER mutate Spotlight's own results view isHidden,
+            // or NUIContainerStackView treats it as removed and stretches SearchNavigationBar to ~400 pt on subsequent opens).
+            clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            resultsPlatter?.isHidden = true
+            resultsShadow?.isHidden = true
+            if let resContent = lastResultsContentView {
+                resContent.wantsLayer = true
+                resContent.layer?.opacity = 0.0
+            }
+            CATransaction.commit()
+            resultsVisible = false
+        }
+
+        let gen = morphState.beginClose(reduceMotion: reduceMotion)
+        if reduceMotion {
+            stopMorphTimer()
+            restoreMorphVisualsToSettled()
+            onSettled()
+            return gen
+        }
+
+        // Fade top shadow cleanly on GPU once instead of rebuilding 2 CGPaths on a second NSWindow every frame.
+        if let topShad = topShadow, !topShad.isHidden, let sl = topShad.layer {
+            let fromOp = sl.presentation()?.opacity ?? sl.opacity
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            sl.removeAnimation(forKey: "ggTopShadowCloseFade")
+            sl.opacity = 0.0
+            CATransaction.commit()
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = fromOp
+            fade.toValue = 0.0
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            sl.add(fade, forKey: "ggTopShadowCloseFade")
+        }
+
+        pendingCloseCompletion = onSettled
+        closeTraceStart = CACurrentMediaTime()
+        closeTraceTickCount = 0
+        closeTraceMaxDtMs = 0
+        closeTraceMaxCostMs = 0
+        applyCurrentMorphFrame()
+        startMorphTimer()
+        let clockKind = morphDisplayLink != nil ? "displayLink" : "timer"
+        let hz = (panel.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
+        let sameWin = (topPlatter?.window === panel && lastNavBar?.window === panel) ? 1 : 0
+        appendCloseTrace(String(format: "MORPH_CLOSE_START clock=%@ hz=%ld results=%d sameWin=%d rect=(%.0f,%.0f,%.0f,%.0f)",
+                                clockKind, hz, hadResults ? 1 : 0, sameWin,
+                                morphFullTopRect.minX, morphFullTopRect.minY, morphFullTopRect.width, morphFullTopRect.height))
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.completeCloseMorphIfCurrent(generation: gen)
+        }
+        pendingCloseTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + GGSpotlightMetrics.morphCloseSettleDelay, execute: work)
+        return gen
+    }
+
+    private func completeCloseMorphIfCurrent(generation: UInt64) {
+        guard morphState.generation == generation, morphState.isClosing else { return }
+        stopMorphTimer()
+        pendingCloseTimer?.cancel()
+        pendingCloseTimer = nil
+        morphState.resetClosed()
+        applyCurrentMorphFrame()
+        let elapsedMs = (CACurrentMediaTime() - closeTraceStart) * 1000.0
+        appendCloseTrace(String(format: "MORPH_CLOSE_CAP t=%.1fms ticks=%d maxDt=%.1fms maxCost=%.2fms",
+                                elapsedMs, closeTraceTickCount, closeTraceMaxDtMs, closeTraceMaxCostMs))
+        let completion = pendingCloseCompletion
+        pendingCloseCompletion = nil
+        completion?()
+    }
+
+    func finishMorphOpenImmediately(panel: NSWindow) {
+        guard morphState.isOpening || morphState.isClosing || isWaitingForTakeoverCollapse else { return }
+        cancelPendingOpenCollapse()
+        stopMorphTimer()
+        cancelPendingClose()
+        panel.alphaValue = 1.0
+        morphState.snapOpen()
+        restoreMorphVisualsToSettled()
+        if morphFullTopRect.width > 10 && morphFullTopRect.height > 10 {
+            applyTopPillGeometry(
+                rect: morphFullTopRect,
+                cornerRadius: morphFullTopRadius,
+                docked: morphDocked,
+                chromeOpacity: 1.0,
+                backingOpacity: 0.0
+            )
+        }
+    }
+
+    /// Fast, unified dark-pill fade for floating Spotlight dismiss. Hides NSGlassEffectView platters on frame 0
+    /// so macOS 26.6 WindowServer's CASDFLayer never lingers as a pale white translucent capsule while fading out.
+    func beginFloatingCloseFade(panel: NSWindow, onSettled: @escaping () -> Void) {
+        stopMorphTimer()
+        cancelPendingClose()
+        cancelFloatingCloseFade()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            restoreMorphVisualsToSettled()
+            onSettled()
+            return
+        }
+        if self.panel !== panel
+            || topPlatter?.window !== panel
+            || lastNavBar?.window !== panel
+            || morphFullTopRect.width <= 10 {
+            let unpadded = GGSpotlightController.shared.unpaddedFrame(of: panel)
+            sync(panel: panel, docked: false, unpaddedSize: unpadded.size)
+        }
+        self.panel = panel
+        panel.alphaValue = 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+
+        floatingCloseToken &+= 1
+        let token = floatingCloseToken
+        isFloatingClosing = true
+        let dur = GGSpotlightMetrics.floatingCloseFadeDuration
+        let timing = CAMediaTimingFunction(name: .easeOut)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Hide NSGlassEffectView platters immediately so WindowServer drops CASDFLayer refraction at t=0.
+        topPlatter?.isHidden = true
+        resultsPlatter?.isHidden = true
+        if let mb = morphBacking, morphFullTopRect.width > 10 && morphFullTopRect.height > 10 {
+            mb.update(frame: morphFullTopRect, cornerRadius: morphFullTopRadius, opacity: 0.72)
+        }
+        let fadeTargets: [(CALayer, Float)] = [
+            morphBacking?.layer.map { ($0, 0.72) },
+            topGlassGradient?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) },
+            specularRim?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) },
+            lastNavBar?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) },
+            topShadow.flatMap { $0.isHidden ? nil : $0.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } },
+            resultsShadow.flatMap { $0.isHidden ? nil : $0.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } },
+            resultsVisible ? lastResultsContentView?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } : nil,
+        ].compactMap { $0 }
+        for (layer, _) in fadeTargets {
+            layer.removeAnimation(forKey: "ggFloatingCloseFade")
+            layer.opacity = 0.0
+        }
+        CATransaction.commit()
+
+        for (layer, fromOp) in fadeTargets where fromOp > 0.001 {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = fromOp
+            fade.toValue = 0.0
+            fade.duration = dur
+            fade.timingFunction = timing
+            layer.add(fade, forKey: "ggFloatingCloseFade")
+        }
+        resultsVisible = false
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.floatingCloseToken == token else { return }
+            self.isFloatingClosing = false
+            self.floatingCloseWorkItem = nil
+            onSettled()
+        }
+        floatingCloseWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur, execute: work)
+    }
+
+    func cancelMorphToIdle(panel: NSWindow) {
+        cancelPendingOpenCollapse()
+        stopMorphTimer()
+        cancelPendingClose()
+        cancelFloatingCloseFade()
+        panel.alphaValue = 1.0
+        morphState.resetClosed()
+        restoreMorphVisualsToSettled()
+    }
+
+    private func stepMorphTick(timestamp: CFTimeInterval, fallbackDuration: CFTimeInterval) {
+        let tickWallStart = CACurrentMediaTime()
+        if let p = panel, p.alphaValue < 0.999 {
+            p.alphaValue = 1.0
+        }
+        let dt: CFTimeInterval
+        if let last = morphLastTick {
+            dt = timestamp - last
+        } else {
+            dt = fallbackDuration
+        }
+        morphLastTick = timestamp
+        let wasClosing = morphState.isClosing
+        let gen = morphState.generation
+        let stillRunning = morphState.step(dt: dt, handoffAtCollision: morphCloseHandoffAtCollision)
+        applyCurrentMorphFrame()
+        if wasClosing {
+            let costMs = (CACurrentMediaTime() - tickWallStart) * 1000.0
+            let dtMs = dt * 1000.0
+            closeTraceTickCount += 1
+            if dtMs > closeTraceMaxDtMs { closeTraceMaxDtMs = dtMs }
+            if costMs > closeTraceMaxCostMs { closeTraceMaxCostMs = costMs }
+            let tMs = (CACurrentMediaTime() - closeTraceStart) * 1000.0
+            let w = morphFullTopRect.width > 10
+                ? max(morphInertSize.width, morphInertSize.width + (morphFullTopRect.width - morphInertSize.width) * CGFloat(morphState.layoutSpring.value))
+                : 0
+            let h = morphFullTopRect.height > 10
+                ? max(morphInertSize.height, morphInertSize.height + (morphFullTopRect.height - morphInertSize.height) * CGFloat(morphState.layoutSpring.value))
+                : 0
+            appendCloseTrace(String(format: "TICK #%02d t=%.1fms dt=%.1fms cost=%.2fms size=%.1fx%.1f lp=%.4f op=%.4f",
+                                    closeTraceTickCount, tMs, dtMs, costMs, w, h,
+                                    morphState.layoutSpring.value, morphState.opacitySpring.value))
+        }
+        if !stillRunning {
+            stopMorphTimer()
+            if wasClosing {
+                pendingCloseTimer?.cancel()
+                pendingCloseTimer = nil
+                let elapsedMs = (CACurrentMediaTime() - closeTraceStart) * 1000.0
+                appendCloseTrace(String(format: "MORPH_CLOSE_SETTLED t=%.1fms ticks=%d maxDt=%.1fms maxCost=%.2fms",
+                                        elapsedMs, closeTraceTickCount, closeTraceMaxDtMs, closeTraceMaxCostMs))
+                if morphState.generation == gen {
+                    let completion = pendingCloseCompletion
+                    pendingCloseCompletion = nil
+                    completion?()
+                }
+            } else {
+                restoreMorphVisualsToSettled()
+            }
+        }
+    }
+
+    private func setCornerRadiusOnly(_ cornerRadius: CGFloat, on view: NSView) {
+        if view.responds(to: Self.selSetCornerRadius),
+           let imp = class_getMethodImplementation(type(of: view), Self.selSetCornerRadius) {
+            typealias SetDoubleIMP = @convention(c) (AnyObject, Selector, Double) -> Void
+            unsafeBitCast(imp, to: SetDoubleIMP.self)(view, Self.selSetCornerRadius, Double(cornerRadius))
+        }
+    }
+
+    private func applyTopPillGeometry(
+        rect: CGRect,
+        cornerRadius: CGFloat,
+        docked: Bool,
+        chromeOpacity: Float,
+        backingOpacity: Float
+    ) {
+        let reduceTrans = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let topOriginY: CGFloat = lastIsFlipped ? max(0, rect.minY) : max(0, morphHostSize.height - rect.maxY)
+        let isClosing = morphState.isClosing
+        let hideGlassForOpaqueBacking = (isClosing || morphState.phase == .idleClosed) && chromeOpacity <= 0.02
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let tv = topPlatter {
+            if hideGlassForOpaqueBacking {
+                tv.isHidden = true
+            } else {
+                tv.frame = rect
+                tv.isHidden = false
+                // Fast-path during morph ticks: skip redundant _adaptiveAppearance / tintColor resets.
+                setCornerRadiusOnly(cornerRadius, on: tv)
+            }
+        }
+        // During close morph, topShadowView fades smoothly on GPU (ggTopShadowCloseFade); skip per-frame
+        // cross-window shadow CGPath/mask rebuilds on GGSpotlightShadowWindow.
+        if !isClosing && morphState.phase != .idleClosed, let panel, let host = lastHostView {
+            let sw = ensureShadowWindow(for: panel)
+            let shadowRect = rectInShadowWindow(from: rect, host: host, panel: panel, shadowWindow: sw)
+            sw.topShadowView.update(targetFrame: shadowRect, cornerRadius: cornerRadius, hidden: chromeOpacity <= 0.001)
+            sw.topShadowView.layer?.opacity = chromeOpacity
+        }
+        if let gv = topGlassGradient {
+            if hideGlassForOpaqueBacking {
+                gv.isHidden = true
+            } else {
+                gv.update(frame: rect, cornerRadius: cornerRadius, docked: docked, hidden: reduceTrans, topOriginY: topOriginY)
+                gv.layer?.opacity = chromeOpacity
+            }
+        }
+        if let bv = sensorBlend {
+            if hideGlassForOpaqueBacking {
+                bv.isHidden = true
+            } else {
+                bv.update(frame: rect, cornerRadius: cornerRadius, docked: docked, hidden: reduceTrans)
+                bv.layer?.opacity = chromeOpacity
+            }
+        }
+        if let mb = morphBacking {
+            mb.update(frame: rect, cornerRadius: cornerRadius, opacity: backingOpacity)
+        }
+        if let rv = specularRim {
+            if hideGlassForOpaqueBacking || chromeOpacity <= 0.001 {
+                rv.isHidden = true
+            } else {
+                rv.update(frame: rect, cornerRadius: cornerRadius, reduceTransparency: reduceTrans, hidden: false)
+                rv.layer?.opacity = chromeOpacity
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func applyCurrentMorphFrame() {
+        guard morphFullTopRect.width > 10 && morphFullTopRect.height > 10 else { return }
+        let inertRect = GGSpotlightMetrics.morphSensorPillRect(
+            in: morphFullTopRect,
+            sensorSize: morphInertSize,
+            isFlipped: lastIsFlipped
+        )
+        let sensorRect = GGSpotlightMetrics.morphSensorPillRect(
+            in: morphFullTopRect,
+            sensorSize: morphSensorSize,
+            isFlipped: lastIsFlipped
+        )
+        let mf = morphState.frame(
+            sensorRect: inertRect,
+            fullRect: morphFullTopRect,
+            fullRadius: morphFullTopRadius,
+            isFlipped: lastIsFlipped
+        )
+        applyTopPillGeometry(
+            rect: mf.pillRect,
+            cornerRadius: mf.cornerRadius,
+            docked: true,
+            chromeOpacity: mf.chromeOpacity,
+            backingOpacity: mf.backingOpacity
+        )
+        if let cap = sensorCap,
+           cap.isHidden
+            || abs(cap.frame.minX - sensorRect.minX) > 0.25
+            || abs(cap.frame.minY - sensorRect.minY) > 0.25
+            || abs(cap.frame.width - sensorRect.width) > 0.25
+            || abs(cap.frame.height - sensorRect.height) > 0.25 {
+            cap.update(frame: sensorRect, docked: true)
+        }
+        if let navBar = lastNavBar {
+            navBar.wantsLayer = true
+            if let l = navBar.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                l.opacity = mf.contentOpacity
+                if morphState.isAnimating || morphState.phase == .idleClosed {
+                    let dyInHost = mf.pillRect.minY - navBar.frame.minY
+                    let localY: CGFloat = (navBar.isFlipped == lastIsFlipped)
+                        ? dyInHost
+                        : (navBar.bounds.height - dyInHost - mf.pillRect.height)
+                    let localRect = CGRect(
+                        x: mf.pillRect.minX - navBar.frame.minX,
+                        y: localY,
+                        width: mf.pillRect.width,
+                        height: mf.pillRect.height
+                    )
+                    let clipR = min(min(localRect.width, localRect.height) * 0.5, mf.cornerRadius)
+                    morphNavClipMask.frame = navBar.bounds
+                    morphNavClipMask.fillColor = NSColor.white.cgColor
+                    morphNavClipMask.path = CGPath(roundedRect: localRect, cornerWidth: clipR, cornerHeight: clipR, transform: nil)
+                    l.mask = morphNavClipMask
+                    // Keep 27.3 content blur during open morph, but skip hot-attaching CAFilter("gaussianBlur")
+                    // onto the live 480x90 NSTextField SearchNavigationBar on tick 1 of close (avoids GPU/CA hitch).
+                    if morphState.isOpening && mf.contentOpacity >= 0.04 && mf.contentBlurRadius > 0.05 {
+                        _ = Self.attachNamedBlurFilter(Self.morphBlurFilterName, radius: mf.contentBlurRadius, to: l)
+                    } else {
+                        Self.removeNamedBlurFilter(Self.morphBlurFilterName, from: l)
+                    }
+                } else {
+                    l.mask = nil
+                    Self.removeNamedBlurFilter(Self.morphBlurFilterName, from: l)
+                }
+                CATransaction.commit()
+            }
+        }
+    }
+
+    func resetCloseTrace(header: String) {
+        lastCloseTrace = [header]
+    }
+
+    func setDragInCollapsed(_ collapsed: Bool, panel: NSWindow, animateRestore: Bool = true) {
+        guard collapsed != isDragInCollapsed else { return }
+        isDragInCollapsed = collapsed
+        if collapsed {
+            guard resultsVisible, let rv = resultsPlatter else { return }
+            let size = rv.bounds.size.height > 0 ? rv.bounds.size : lastResultsFrame.size
+            animateResultsDismiss(
+                platter: rv,
+                content: lastResultsContentView,
+                shadow: resultsShadow,
+                size: size,
+                isFlipped: lastIsFlipped,
+                hideOnCompletion: true,
+                keepContentHidden: true
+            )
+        } else {
+            if let contentLayer = lastResultsContentView?.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                contentLayer.opacity = 1.0
+                contentLayer.transform = CATransform3DIdentity
+                Self.removeBlurFilter(from: contentLayer)
+                CATransaction.commit()
+            }
+            guard resultsVisible, let rv = resultsPlatter else { return }
+            let size = rv.bounds.size.height > 0 ? rv.bounds.size : lastResultsFrame.size
+            rv.isHidden = false
+            resultsShadow?.isHidden = false
+            if animateRestore && panel.isVisible {
+                animateResultsPresent(
+                    platter: rv,
+                    content: lastResultsContentView,
+                    shadow: resultsShadow,
+                    size: size,
+                    isFlipped: lastIsFlipped
+                )
+            } else {
+                clearResultsAnimations(platter: rv, content: lastResultsContentView, shadow: resultsShadow)
+            }
+        }
+    }
+
+    func sync(panel: NSWindow, docked: Bool, unpaddedSize: CGSize, sensorSize: CGSize? = nil) {
+        if morphState.isClosing || isFloatingClosing { return }
+        if let sensorSize, sensorSize.width > 1.0 && sensorSize.height > 1.0 {
+            morphSensorSize = sensorSize
+        }
+        applyDarkAppearance(to: panel)
+        guard let content = panel.contentView else { return }
+
+        let tree = discoverTree(in: content)
+        let dark = Self.darkAppearance
+        for view in [tree.hostingView, tree.navHost, tree.navBar, tree.resultsView].compactMap({ $0 }) {
+            if let dark, view.appearance?.name != .darkAqua {
+                view.appearance = dark
+            }
+        }
+        for bg in tree.backgroundColorViews {
+            if bg.alphaValue != 0.0 {
+                bg.alphaValue = 0.0
+            }
+        }
+
+        let isFlipped = tree.navHost?.isFlipped ?? false
+        let targetTopH = GGSpotlightMetrics.collapsedHeight(docked: docked)
+
+        // Apply top sensor clearance & collapsed height inside SearchNavigationBar (balanced 22/12 pt docked, centered 15/15 pt floating).
+        var needsHostRelayout = false
+        if let navBar = tree.navBar {
+            if applyNavBarLayout(navBar, docked: docked, targetHeight: targetTopH) {
+                needsHostRelayout = true
+            }
+        }
+        if let sep = tree.separator {
+            if applySeparatorGap(sep) {
+                needsHostRelayout = true
+            }
+        }
+        let hostHeightForSplit = (tree.navHost?.bounds.size.height ?? 0) > 10 ? tree.navHost!.bounds.size.height : unpaddedSize.height
+        let willSplit = hostHeightForSplit > targetTopH + GGSpotlightMetrics.platterGap + 16.0
+        if let host = tree.navHost, let navBar = tree.navBar {
+            // LineView (NSBox) is permanently hidden so it never draws a 1px box outline in the gap;
+            // reserve the exact 8 pt transparent gap purely via NUIContainerStackView customSpacing.
+            let desiredSpacing: CGFloat = willSplit ? GGSpotlightMetrics.platterGap : 0.0
+            if applyStackCustomSpacing(desiredSpacing, after: navBar, in: host) {
+                needsHostRelayout = true
+            }
+        }
+        if needsHostRelayout, let host = tree.navHost, !isRelayingOutHost {
+            isRelayingOutHost = true
+            host.needsLayout = true
+            host.layoutSubtreeIfNeeded()
+            isRelayingOutHost = false
+        }
+
+        let maxAllowedNavBarH = targetTopH + 16.0
+        let navBarHeight: CGFloat? = tree.navBar.flatMap {
+            ($0.frame.height >= 50 && $0.frame.height <= maxAllowedNavBarH) ? $0.frame.height : nil
+        }
+        let hostSize = (tree.navHost?.bounds.size.width ?? 0) > 10 ? tree.navHost!.bounds.size : unpaddedSize
+        let layout = GGSpotlightMetrics.platterLayout(
+            unpaddedSize: hostSize,
+            docked: docked,
+            navBarHeight: navBarHeight,
+            isFlipped: isFlipped
+        )
+
+        // Always style Spotlight's native outer NSGlassView (when present) to non-adaptive Dark Campo glass.
+        if let outer = tree.outerGlass {
+            configureGlassView(outer, cornerRadius: layout.isSplit ? layout.resultsRadius : layout.topRadius, isTopPill: !layout.isSplit, docked: docked)
+        }
+
+        let outerOwnsNavBar: Bool = {
+            guard let outer = tree.outerGlass, let navBar = tree.navBar else { return false }
+            return navBar.isDescendant(of: outer)
+        }()
+
+        // On macOS 26.6 Solarium, Spotlight renders its 1-block GlassEffect via SwiftUI CABackdropLayer/CASDF layers
+        // (tree.outerGlass == nil). Replace that 1-block glass with our own Dark Liquid Glass platter(s) in BOTH
+        // collapsed and expanded states so Light Mode never bleeds through and expanded mode splits with an 8 pt gap.
+        let useSolariumPlatters = (tree.outerGlass == nil && tree.navHost != nil)
+        let canSplit = layout.isSplit && tree.navHost != nil && !outerOwnsNavBar
+
+        if let host = tree.navHost, (useSolariumPlatters || canSplit) {
+            if useSolariumPlatters {
+                suppressSwiftUIGlassLayers(in: content, preserving: host)
+                clearClippingAncestors(from: host, upTo: content)
+            } else {
+                tree.outerGlass?.isHidden = true
+                host.clipsToBounds = false
+                host.superview?.clipsToBounds = false
+            }
+
+            lastHostView = host
+            content.clipsToBounds = false
+            content.layer?.masksToBounds = false
+
+            let topView = ensureGlassPlatter(id: Self.topPlatterID, existing: &topPlatter, in: host)
+            let topRect: CGRect
+            if let navBar = tree.navBar,
+               navBar.frame.width > 10,
+               navBar.frame.height >= targetTopH - 1.0,
+               navBar.frame.height <= maxAllowedNavBarH {
+                topRect = navBar.frame
+            } else {
+                topRect = layout.topPill
+            }
+            let topRadius = min(min(topRect.width, topRect.height) * 0.5,
+                                docked ? GGSpotlightMetrics.dockedCornerRadius : GGSpotlightMetrics.campoCornerRadius)
+            topView.frame = topRect
+            topView.isHidden = false
+            configureGlassView(topView, cornerRadius: topRadius, isTopPill: true, docked: docked)
+
+            // Unclipped outer drop shadow mounted inside child GGSpotlightShadowWindow (+/-64 pt padding, ordered .below panel)
+            // so even when SPSpotlightPanel.frame has 0 pt static padding, zero rectangular shadow clipping occurs.
+            let sw = ensureShadowWindow(for: panel)
+            sw.topShadowView.update(
+                targetFrame: rectInShadowWindow(from: topRect, host: host, panel: panel, shadowWindow: sw),
+                cornerRadius: topRadius,
+                hidden: isWaitingForTakeoverCollapse
+            )
+
+            // Exact 27.3 CampoGlassComponent.glassGradient directly ABOVE topPlatter (exact pill bounds, no 1.5 pt inset).
+            let reduceTrans = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            let topOriginY: CGFloat = isFlipped ? max(0, topRect.minY) : max(0, hostSize.height - topRect.maxY)
+            let gradView = ensureGlassGradient(above: topView, in: host)
+            gradView.update(frame: topRect, cornerRadius: topRadius, docked: docked, hidden: reduceTrans, topOriginY: topOriginY)
+
+            // Soft radial 27.3 SensorGradient blend ABOVE glassGradient when docked (below navBar text; no hard oval).
+            let blendView = ensureSensorBlend(above: gradView, in: host)
+            blendView.update(frame: topRect, cornerRadius: topRadius, docked: docked, hidden: reduceTrans)
+
+            // Solid black sensor covering matching exact Dynamic Island sensorFrame when docked (hidden when floating).
+            let sensorRectInHost = GGSpotlightMetrics.morphSensorPillRect(
+                in: topRect,
+                sensorSize: morphSensorSize,
+                isFlipped: isFlipped
+            )
+            let capView = ensureSensorCap(above: blendView, in: host)
+            capView.update(frame: sensorRectInHost, docked: docked)
+
+            // Solid black morph backing inside top pill during docked open/close geometric morph (hidden when settled).
+            let backingView = ensureMorphBacking(above: capView, in: host)
+            backingView.update(frame: topRect, cornerRadius: topRadius, opacity: 0.0)
+
+            // Dedicated 27.3 CampoGlass.specular rim ABOVE glassGradient, sensorBlend, sensorCap, and search bar content.
+            let rimAnchor: NSView = (tree.navBar?.superview === host ? tree.navBar! : backingView)
+            let rimView = ensureSpecularRim(above: rimAnchor, in: host)
+            rimView.update(frame: topRect, cornerRadius: topRadius, reduceTransparency: reduceTrans, hidden: false)
+
+            lastNavBar = tree.navBar
+            morphFullTopRect = topRect
+            morphFullTopRadius = topRadius
+            morphHostSize = hostSize
+            morphDocked = docked
+
+            var activeResultsRect: CGRect = .zero
+            var showResults = false
+            lastIsFlipped = isFlipped
+            if layout.isSplit && (morphState.isOpening || isWaitingForTakeoverCollapse) {
+                // Fast typist expanded search results mid-open: snap morph open cleanly so results never clip.
+                cancelPendingOpenCollapse()
+                stopMorphTimer()
+                panel.alphaValue = 1.0
+                morphState.snapOpen()
+                restoreMorphVisualsToSettled()
+            }
+            if layout.isSplit {
+                let resultsView = ensureGlassPlatter(id: Self.resultsPlatterID, existing: &resultsPlatter, in: host)
+                let resShad = sw.resultsShadowView
+                let resRect = computeResultsPlatterRect(
+                    topRect: topRect,
+                    resultsSub: tree.resultsView,
+                    fallback: layout.resultsCard ?? .zero,
+                    isFlipped: isFlipped
+                )
+                showResults = resRect.height >= 16.0 && resRect.width > 10.0
+                let resRadius = min(GGSpotlightMetrics.expandedCornerRadius, max(0, resRect.height * 0.5))
+                if showResults {
+                    activeResultsRect = resRect
+                    lastResultsContentView = tree.resultsView
+                    resultsView.frame = resRect
+                    resultsView.isHidden = isDragInCollapsed
+                    resShad.update(
+                        targetFrame: rectInShadowWindow(from: resRect, host: host, panel: panel, shadowWindow: sw),
+                        cornerRadius: resRadius,
+                        hidden: isDragInCollapsed
+                    )
+                    configureGlassView(resultsView, cornerRadius: resRadius, isTopPill: false, docked: docked)
+                    clipResultsContainer(tree.resultsView, cornerRadius: resRadius)
+                    if !isDragInCollapsed, let resContent = tree.resultsView, resContent.layer?.opacity != 1.0,
+                       resContent.layer?.animation(forKey: "ggAccessoryOpacity") == nil {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        resContent.layer?.opacity = 1.0
+                        CATransaction.commit()
+                    }
+                    if !isDragInCollapsed && !resultsVisible && panel.isVisible {
+                        animateResultsPresent(platter: resultsView, content: tree.resultsView, shadow: resShad, size: resRect.size, isFlipped: isFlipped)
+                    }
+                } else {
+                    // SPSpotlightPanel and GGSpotlightShadowWindow have already shrunk atomically to collapsed height;
+                    // hiding immediately avoids leaving resultsShadow shifted upward above the collapsed search bar.
+                    clearResultsAnimations(platter: resultsView, content: tree.resultsView ?? lastResultsContentView, shadow: resShad)
+                    resultsView.isHidden = true
+                    resShad.isHidden = true
+                    clipResultsContainer(tree.resultsView, cornerRadius: 0)
+                }
+            } else {
+                clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow)
+                resultsPlatter?.isHidden = true
+                resultsShadow?.isHidden = true
+                clipResultsContainer(tree.resultsView, cornerRadius: 0)
+            }
+            resultsVisible = showResults
+
+            let framesChanged = abs(topRect.width - lastTopFrame.width) > 1.0
+                || abs(topRect.height - lastTopFrame.height) > 1.0
+                || abs(activeResultsRect.width - lastResultsFrame.width) > 1.0
+                || abs(activeResultsRect.height - lastResultsFrame.height) > 1.0
+            if layout.isSplit != lastSplitState || framesChanged {
+                lastSplitState = layout.isSplit
+                lastTopFrame = topRect
+                lastResultsFrame = activeResultsRect
+            }
+
+            // Re-apply active docked open morph frame so subview sync never flashes full 480x90 mid-morph.
+            if docked && morphState.isOpening {
+                applyCurrentMorphFrame()
+            } else {
+                restoreMorphVisualsToSettled()
+            }
+        } else {
+            // Legacy/fallback collapsed (when outer NSGlassView exists): reuse native single NSGlassView pill.
+            tree.outerGlass?.isHidden = false
+            if let outer = tree.outerGlass {
+                configureGlassView(outer, cornerRadius: layout.isSplit ? layout.resultsRadius : layout.topRadius, isTopPill: true, docked: docked)
+            }
+            clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow)
+            resultsVisible = false
+            isDragInCollapsed = false
+            detachShadowWindow(from: panel)
+            topPlatter?.isHidden = true
+            topGlassGradient?.isHidden = true
+            sensorBlend?.isHidden = true
+            sensorCap?.isHidden = true
+            morphBacking?.isHidden = true
+            specularRim?.isHidden = true
+            resultsPlatter?.isHidden = true
+            if !layout.isSplit {
+                tree.separator?.alphaValue = 0.0
+            }
+            if layout.isSplit != lastSplitState {
+                lastSplitState = layout.isSplit
+            }
+        }
+    }
+
+    private func computeResultsPlatterRect(
+        topRect: CGRect,
+        resultsSub: NSView?,
+        fallback: CGRect,
+        isFlipped: Bool
+    ) -> CGRect {
+        guard let contentSub = resultsSub, !contentSub.isHidden, contentSub.frame.width > 10, contentSub.frame.height >= 16 else {
+            return fallback
+        }
+        if isFlipped {
+            let minAllowedY = topRect.maxY + GGSpotlightMetrics.platterGap
+            let topEdge = max(contentSub.frame.minY, minAllowedY)
+            let h = max(0, contentSub.frame.maxY - topEdge)
+            // Keep results platter horizontally flush with topRect (prevents width mismatch right after detach/redock).
+            return CGRect(x: topRect.minX, y: topEdge, width: topRect.width, height: h)
+        } else {
+            let maxAllowedY = max(0, topRect.minY - GGSpotlightMetrics.platterGap)
+            let h = max(0, min(contentSub.frame.height, maxAllowedY - contentSub.frame.minY))
+            return CGRect(x: topRect.minX, y: contentSub.frame.minY, width: topRect.width, height: h)
+        }
+    }
+
+    private static func makeGaussianBlurFilter(name: String, radius: CGFloat) -> NSObject? {
+        guard let cls = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
+        let sel = NSSelectorFromString("filterWithType:")
+        guard cls.responds(to: sel),
+              let filter = cls.perform(sel, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
+            return nil
+        }
+        filter.setValue(name, forKey: "name")
+        filter.setValue(NSNumber(value: Double(radius)), forKey: "inputRadius")
+        return filter
+    }
+
+    private static func isNamedBlurFilter(_ item: Any, name targetName: String) -> Bool {
+        guard let obj = item as? NSObject,
+              obj.responds(to: NSSelectorFromString("name")),
+              let name = obj.value(forKey: "name") as? String else { return false }
+        return name == targetName
+    }
+
+    private static func attachNamedBlurFilter(_ name: String, radius: CGFloat, to layer: CALayer) -> Bool {
+        if let existing = layer.filters {
+            for item in existing where isNamedBlurFilter(item, name: name) {
+                if let obj = item as? NSObject {
+                    obj.setValue(NSNumber(value: Double(radius)), forKey: "inputRadius")
+                    layer.setValue(NSNumber(value: Double(radius)), forKeyPath: "filters.\(name).inputRadius")
+                    return true
+                }
+            }
+        }
+        guard let filter = makeGaussianBlurFilter(name: name, radius: radius) else { return false }
+        var existing = (layer.filters ?? []).filter { !isNamedBlurFilter($0, name: name) }
+        existing.append(filter)
+        layer.filters = existing
+        return true
+    }
+
+    private static func removeNamedBlurFilter(_ name: String, from layer: CALayer) {
+        guard let existing = layer.filters else { return }
+        let filtered = existing.filter { !isNamedBlurFilter($0, name: name) }
+        layer.filters = filtered.isEmpty ? nil : filtered
+    }
+
+    private static func attachBlurFilter(radius: CGFloat, to layer: CALayer) -> Bool {
+        guard let filter = makeGaussianBlurFilter(name: blurFilterName, radius: radius) else { return false }
+        var existing = (layer.filters ?? []).filter { !isNamedBlurFilter($0, name: blurFilterName) }
+        existing.append(filter)
+        layer.filters = existing
+        return true
+    }
+
+    private static func removeBlurFilter(from layer: CALayer) {
+        layer.removeAnimation(forKey: "ggAccessoryBlur")
+        removeNamedBlurFilter(blurFilterName, from: layer)
+    }
+
+    private func animateResultsPresent(
+        platter: NSView,
+        content: NSView?,
+        shadow: GGSpotlightShadowView?,
+        size: CGSize,
+        isFlipped: Bool
+    ) {
+        platter.wantsLayer = true
+        content?.wantsLayer = true
+        shadow?.wantsLayer = true
+
+        resultsAnimToken &+= 1
+        let token = resultsAnimToken
+
+        let visualTargets = [platter.layer, content?.layer].compactMap { $0 }
+        let allTargets = [platter.layer, content?.layer, shadow?.layer].compactMap { $0 }
+        guard !allTargets.isEmpty else { return }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let fadeParams = GGSpotlightMetrics.springParameters(
+            dampingRatio: GGSpotlightMetrics.accessoryPresentFadeDamping,
+            response: GGSpotlightMetrics.accessoryPresentFadeResponse
+        )
+        let geomParams = GGSpotlightMetrics.springParameters(
+            dampingRatio: GGSpotlightMetrics.accessoryPresentDamping,
+            response: GGSpotlightMetrics.accessoryPresentResponse
+        )
+        let startTransform = GGSpotlightMetrics.accessoryStartTransform(size: size, isFlipped: isFlipped)
+        let shadowStartTransform = shadow.map {
+            GGSpotlightMetrics.accessoryStartTransform(size: $0.bounds.size, isFlipped: $0.superview?.isFlipped ?? false)
+        } ?? startTransform
+        let now = CACurrentMediaTime()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in allTargets {
+            layer.removeAnimation(forKey: "ggAccessoryOpacity")
+            layer.removeAnimation(forKey: "ggAccessoryTransform")
+            layer.removeAnimation(forKey: "ggAccessoryBlur")
+            layer.opacity = 1.0
+            layer.transform = CATransform3DIdentity
+            Self.removeBlurFilter(from: layer)
+        }
+        CATransaction.commit()
+
+        CATransaction.begin()
+        if !reduceMotion {
+            CATransaction.setCompletionBlock { [weak self, weak platter, weak content] in
+                guard let self, self.resultsAnimToken == token else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if let l = platter?.layer { Self.removeBlurFilter(from: l) }
+                if let l = content?.layer { Self.removeBlurFilter(from: l) }
+                CATransaction.commit()
+            }
+        }
+
+        for layer in allTargets {
+            if reduceMotion {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = 0.15
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fade.beginTime = now
+                layer.add(fade, forKey: "ggAccessoryOpacity")
+            } else {
+                let fade = CASpringAnimation(keyPath: "opacity")
+                fade.mass = 1.0
+                fade.stiffness = fadeParams.stiffness
+                fade.damping = fadeParams.damping
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = fade.settlingDuration
+                fade.beginTime = now
+                layer.add(fade, forKey: "ggAccessoryOpacity")
+
+                let isShadow = (layer === shadow?.layer)
+                let move = CASpringAnimation(keyPath: "transform")
+                move.mass = 1.0
+                move.stiffness = geomParams.stiffness
+                move.damping = geomParams.damping
+                move.fromValue = NSValue(caTransform3D: isShadow ? shadowStartTransform : startTransform)
+                move.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                move.duration = move.settlingDuration
+                move.beginTime = now
+                layer.add(move, forKey: "ggAccessoryTransform")
+            }
+        }
+
+        if !reduceMotion {
+            for layer in visualTargets {
+                if Self.attachBlurFilter(radius: 0.0, to: layer) {
+                    let blur = CASpringAnimation(keyPath: Self.blurRadiusKeyPath)
+                    blur.mass = 1.0
+                    blur.stiffness = geomParams.stiffness
+                    blur.damping = geomParams.damping
+                    blur.fromValue = NSNumber(value: Double(GGSpotlightMetrics.accessoryHiddenBlurRadius))
+                    blur.toValue = NSNumber(value: 0.0)
+                    blur.duration = blur.settlingDuration
+                    blur.beginTime = now
+                    layer.add(blur, forKey: "ggAccessoryBlur")
+                }
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func animateResultsDismiss(
+        platter: NSView,
+        content: NSView?,
+        shadow: GGSpotlightShadowView?,
+        size: CGSize,
+        isFlipped: Bool,
+        hideOnCompletion: Bool,
+        keepContentHidden: Bool = false
+    ) {
+        platter.wantsLayer = true
+        content?.wantsLayer = true
+        shadow?.wantsLayer = true
+
+        resultsAnimToken &+= 1
+        let token = resultsAnimToken
+
+        let visualTargets = [platter.layer, content?.layer].compactMap { $0 }
+        let allTargets = [platter.layer, content?.layer, shadow?.layer].compactMap { $0 }
+        guard !allTargets.isEmpty else {
+            if hideOnCompletion {
+                platter.isHidden = true
+                shadow?.isHidden = true
+            }
+            return
+        }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let fadeParams = GGSpotlightMetrics.springParameters(
+            dampingRatio: GGSpotlightMetrics.accessoryDismissFadeDamping,
+            response: GGSpotlightMetrics.accessoryDismissFadeResponse
+        )
+        let geomParams = GGSpotlightMetrics.springParameters(
+            dampingRatio: GGSpotlightMetrics.accessoryDismissDamping,
+            response: GGSpotlightMetrics.accessoryDismissResponse
+        )
+        let endTransform = GGSpotlightMetrics.accessoryStartTransform(size: size, isFlipped: isFlipped)
+        let shadowEndTransform = shadow.map {
+            GGSpotlightMetrics.accessoryStartTransform(size: $0.bounds.size, isFlipped: $0.superview?.isFlipped ?? false)
+        } ?? endTransform
+        let now = CACurrentMediaTime()
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak platter, weak content, weak shadow] in
+            guard let self, self.resultsAnimToken == token else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let l = platter?.layer {
+                Self.removeBlurFilter(from: l)
+                l.opacity = 1.0
+                l.transform = CATransform3DIdentity
+            }
+            if let l = shadow?.layer {
+                l.opacity = 1.0
+                l.transform = CATransform3DIdentity
+            }
+            if let l = content?.layer {
+                Self.removeBlurFilter(from: l)
+                if !keepContentHidden {
+                    l.opacity = 1.0
+                    l.transform = CATransform3DIdentity
+                }
+            }
+            if hideOnCompletion {
+                platter?.isHidden = true
+                shadow?.isHidden = true
+            }
+            CATransaction.commit()
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in allTargets {
+            layer.removeAnimation(forKey: "ggAccessoryOpacity")
+            layer.removeAnimation(forKey: "ggAccessoryTransform")
+            layer.removeAnimation(forKey: "ggAccessoryBlur")
+            layer.opacity = 0.0
+            if !reduceMotion {
+                let isShadow = (layer === shadow?.layer)
+                layer.transform = isShadow ? shadowEndTransform : endTransform
+            }
+        }
+        CATransaction.commit()
+
+        for layer in allTargets {
+            if reduceMotion {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1.0
+                fade.toValue = 0.0
+                fade.duration = 0.15
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fade.beginTime = now
+                layer.add(fade, forKey: "ggAccessoryOpacity")
+            } else {
+                let fade = CASpringAnimation(keyPath: "opacity")
+                fade.mass = 1.0
+                fade.stiffness = fadeParams.stiffness
+                fade.damping = fadeParams.damping
+                fade.fromValue = 1.0
+                fade.toValue = 0.0
+                fade.duration = fade.settlingDuration
+                fade.beginTime = now
+                layer.add(fade, forKey: "ggAccessoryOpacity")
+
+                let isShadow = (layer === shadow?.layer)
+                let move = CASpringAnimation(keyPath: "transform")
+                move.mass = 1.0
+                move.stiffness = geomParams.stiffness
+                move.damping = geomParams.damping
+                move.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+                move.toValue = NSValue(caTransform3D: isShadow ? shadowEndTransform : endTransform)
+                move.duration = move.settlingDuration
+                move.beginTime = now
+                layer.add(move, forKey: "ggAccessoryTransform")
+            }
+        }
+
+        if !reduceMotion {
+            for layer in visualTargets {
+                if Self.attachBlurFilter(radius: GGSpotlightMetrics.accessoryDismissBlurRadius, to: layer) {
+                    let blur = CASpringAnimation(keyPath: Self.blurRadiusKeyPath)
+                    blur.mass = 1.0
+                    blur.stiffness = geomParams.stiffness
+                    blur.damping = geomParams.damping
+                    blur.fromValue = NSNumber(value: 0.0)
+                    blur.toValue = NSNumber(value: Double(GGSpotlightMetrics.accessoryDismissBlurRadius))
+                    blur.duration = blur.settlingDuration
+                    blur.beginTime = now
+                    layer.add(blur, forKey: "ggAccessoryBlur")
+                }
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func clearResultsAnimations(platter: NSView?, content: NSView?, shadow: GGSpotlightShadowView? = nil) {
+        resultsAnimToken &+= 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in [platter?.layer, content?.layer, shadow?.layer].compactMap({ $0 }) {
+            layer.removeAnimation(forKey: "ggAccessoryOpacity")
+            layer.removeAnimation(forKey: "ggAccessoryTransform")
+            Self.removeBlurFilter(from: layer)
+            layer.opacity = 1.0
+            layer.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+    }
+
+    private func clipResultsContainer(_ view: NSView?, cornerRadius: CGFloat) {
+        guard let view else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = cornerRadius > 0
+        CATransaction.commit()
+    }
+
+    private func clearClippingAncestors(from host: NSView, upTo root: NSView) {
+        var cur: NSView? = host
+        while let v = cur {
+            v.clipsToBounds = false
+            if let layer = v.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.masksToBounds = false
+                layer.borderWidth = 0
+                if v !== host {
+                    layer.mask = nil
+                    layer.cornerRadius = 0
+                    layer.backgroundColor = nil
+                }
+                CATransaction.commit()
+            }
+            if v === root { break }
+            cur = v.superview
+        }
+    }
+
+    private func hasGlassFilter(_ layer: CALayer) -> Bool {
+        let lists = [layer.filters, layer.backgroundFilters].compactMap { $0 }
+        for filters in lists {
+            for item in filters {
+                if let obj = item as? NSObject {
+                    let desc = obj.description.lowercased()
+                    if desc.contains("glass") {
+                        return true
+                    }
+                    if obj.responds(to: NSSelectorFromString("name")),
+                       let name = obj.value(forKey: "name") as? String,
+                       name.lowercased().contains("glass") {
+                        return true
+                    }
+                    if obj.responds(to: NSSelectorFromString("type")),
+                       let type = obj.value(forKey: "type") as? String,
+                       type.lowercased().contains("glass") {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func suppressSwiftUIGlassLayers(in root: NSView, preserving host: NSView) {
+        guard let rootLayer = root.layer else { return }
+        var protected = Set<ObjectIdentifier>()
+        if let hostLayer = host.layer { protected.insert(ObjectIdentifier(hostLayer)) }
+        if let l = topShadow?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = resultsShadow?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = topPlatter?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = topGlassGradient?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = sensorBlend?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = specularRim?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = resultsPlatter?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = sensorCap?.layer { protected.insert(ObjectIdentifier(l)) }
+        if let l = morphBacking?.layer { protected.insert(ObjectIdentifier(l)) }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        func walk(_ layer: CALayer) {
+            if protected.contains(ObjectIdentifier(layer)) { return }
+            let clsName = NSStringFromClass(type(of: layer))
+            if clsName == "CABackdropLayer"
+                || clsName.contains("SDFLayer")
+                || clsName.contains("CASDF")
+                || clsName.contains("SDFPortal")
+                || hasGlassFilter(layer) {
+                layer.isHidden = true
+                layer.opacity = 0
+                return
+            }
+            if let subs = layer.sublayers {
+                for sub in subs {
+                    walk(sub)
+                }
+            }
+        }
+        walk(rootLayer)
+        CATransaction.commit()
+    }
+
+    private struct DiscoveredTree {
+        var hostingView: NSView?
+        var outerGlass: NSView?
+        var navBar: NSView?
+        var navHost: NSView?
+        var separator: NSView?
+        var resultsView: NSView?
+        var backgroundColorViews: [NSView] = []
+    }
+
+    private func discoverTree(in root: NSView) -> DiscoveredTree {
+        var tree = DiscoveredTree()
+        func walk(_ view: NSView) {
+            let clsName = NSStringFromClass(type(of: view))
+            let isOwned = view.identifier.map { Self.ownedViewIdentifiers.contains($0) } ?? false
+            if !isOwned {
+                if tree.hostingView == nil && clsName.contains("NSHostingView") {
+                    tree.hostingView = view
+                }
+                if tree.outerGlass == nil && (clsName == "NSGlassView" || clsName == "NSGlassEffectView") {
+                    tree.outerGlass = view
+                }
+                if tree.navBar == nil && clsName.contains("SearchNavigationBar") {
+                    tree.navBar = view
+                    tree.navHost = view.superview
+                }
+                if clsName.contains("SearchUIBackgroundColorView") {
+                    tree.backgroundColorViews.append(view)
+                }
+            }
+            for sub in view.subviews {
+                walk(sub)
+            }
+        }
+        walk(root)
+
+        if let host = tree.navHost, let navBar = tree.navBar {
+            for sub in host.subviews {
+                if sub === navBar { continue }
+                if let id = sub.identifier, Self.ownedViewIdentifiers.contains(id) { continue }
+                if sub === tree.outerGlass { continue }
+                let clsName = NSStringFromClass(type(of: sub))
+                if clsName.contains("LineView") {
+                    tree.separator = sub
+                } else if tree.separator == nil && !sub.isHidden && sub.frame.height > 0 && sub.frame.height <= 12.0 {
+                    tree.separator = sub
+                } else if !sub.isHidden && sub.frame.height > 20.0 {
+                    if tree.resultsView == nil || sub.frame.height > tree.resultsView!.frame.height {
+                        tree.resultsView = sub
+                    }
+                }
+            }
+        }
+        return tree
+    }
+
+    private func ensureGlassPlatter(id: NSUserInterfaceItemIdentifier, existing: inout NSView?, in host: NSView) -> NSView {
+        if let v = existing, v.superview === host {
+            return v
+        }
+        if let found = host.subviews.first(where: { $0.identifier == id }) {
+            existing = found
+            return found
+        }
+        let view: NSView
+        if let cls = (NSClassFromString("NSGlassEffectView") ?? NSClassFromString("NSGlassView")) as? NSView.Type {
+            view = cls.init(frame: .zero)
+        } else {
+            let vef = NSVisualEffectView(frame: .zero)
+            vef.material = .hudWindow
+            vef.blendingMode = .behindWindow
+            vef.state = .active
+            view = vef
+        }
+        view.identifier = id
+        view.wantsLayer = true
+        view.appearance = Self.darkAppearance
+        // Insert strictly ABOVE any shadow views and BELOW Spotlight's own content subviews.
+        if let anchor = host.subviews.first(where: { sub in
+            guard let sid = sub.identifier else { return true }
+            return !Self.shadowViewIdentifiers.contains(sid)
+        }) {
+            host.addSubview(view, positioned: .below, relativeTo: anchor)
+        } else {
+            host.addSubview(view)
+        }
+        existing = view
+        return view
+    }
+
+    private func ensureGlassGradient(above topPlatter: NSView, in host: NSView) -> GGSpotlightGlassGradientView {
+        if let g = topGlassGradient, g.superview === host {
+            return g
+        }
+        if let found = host.subviews.first(where: { $0.identifier == GGSpotlightGlassGradientView.viewIdentifier }) as? GGSpotlightGlassGradientView {
+            topGlassGradient = found
+            return found
+        }
+        let g = GGSpotlightGlassGradientView(frame: topPlatter.frame)
+        host.addSubview(g, positioned: .above, relativeTo: topPlatter)
+        topGlassGradient = g
+        return g
+    }
+
+    private func ensureSensorBlend(above gradView: NSView, in host: NSView) -> GGSpotlightSensorBlendView {
+        if let b = sensorBlend, b.superview === host {
+            return b
+        }
+        if let found = host.subviews.first(where: { $0.identifier == GGSpotlightSensorBlendView.viewIdentifier }) as? GGSpotlightSensorBlendView {
+            sensorBlend = found
+            return found
+        }
+        let b = GGSpotlightSensorBlendView(frame: gradView.frame)
+        host.addSubview(b, positioned: .above, relativeTo: gradView)
+        sensorBlend = b
+        return b
+    }
+
+    private func ensureSpecularRim(above anchor: NSView, in host: NSView) -> GGSpotlightSpecularRimView {
+        let rim: GGSpotlightSpecularRimView
+        if let r = specularRim, r.superview === host {
+            rim = r
+        } else if let found = host.subviews.first(where: { $0.identifier == GGSpotlightSpecularRimView.viewIdentifier }) as? GGSpotlightSpecularRimView {
+            specularRim = found
+            rim = found
+        } else {
+            let r = GGSpotlightSpecularRimView(frame: anchor.frame)
+            host.addSubview(r, positioned: .above, relativeTo: anchor)
+            specularRim = r
+            return r
+        }
+        if let rimIdx = host.subviews.firstIndex(where: { $0 === rim }),
+           let anchorIdx = host.subviews.firstIndex(where: { $0 === anchor }),
+           rimIdx < anchorIdx {
+            host.addSubview(rim, positioned: .above, relativeTo: anchor)
+        }
+        return rim
+    }
+
+    private func ensureSensorCap(above anchor: NSView, in host: NSView) -> GGSpotlightSensorCapView {
+        if let cap = sensorCap, cap.superview === host {
+            return cap
+        }
+        if let found = host.subviews.first(where: { $0.identifier == GGSpotlightSensorCapView.viewIdentifier }) as? GGSpotlightSensorCapView {
+            sensorCap = found
+            return found
+        }
+        let cap = GGSpotlightSensorCapView(frame: .zero)
+        host.addSubview(cap, positioned: .above, relativeTo: anchor)
+        sensorCap = cap
+        return cap
+    }
+
+    private func ensureMorphBacking(above anchor: NSView, in host: NSView) -> GGSpotlightMorphBackingView {
+        if let mb = morphBacking, mb.superview === host {
+            return mb
+        }
+        if let found = host.subviews.first(where: { $0.identifier == GGSpotlightMorphBackingView.viewIdentifier }) as? GGSpotlightMorphBackingView {
+            morphBacking = found
+            return found
+        }
+        let mb = GGSpotlightMorphBackingView(frame: .zero)
+        host.addSubview(mb, positioned: .above, relativeTo: anchor)
+        morphBacking = mb
+        return mb
+    }
+
+    private func configureGlassView(_ view: NSView, cornerRadius: CGFloat, isTopPill: Bool, docked: Bool) {
+        if let dark = Self.darkAppearance, view.appearance?.name != .darkAqua {
+            view.appearance = dark
+        }
+        if view.responds(to: Self.selSetAdaptiveAppearance) {
+            typealias SetIntIMP = @convention(c) (AnyObject, Selector, Int) -> Void
+            if let imp = class_getMethodImplementation(type(of: view), Self.selSetAdaptiveAppearance) {
+                unsafeBitCast(imp, to: SetIntIMP.self)(view, Self.selSetAdaptiveAppearance, 0)
+            }
+        }
+        if view.responds(to: Self.selSetTintColor) {
+            let reduceTrans = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            let tint: NSColor?
+            if !reduceTrans && Self.hasLegibilityCampoRecipe
+                && (view.identifier == Self.topPlatterID || view.identifier == Self.resultsPlatterID) {
+                // GGLegibility Recipe.m drives exact 27.3 CampoGlass.backdrop (GG_R_CLEAR) on GGSpotlightTopPlatter
+                // and untinted 27.3 Dark Regular Liquid Glass (GG_R_REGULAR) on GGSpotlightResultsPlatter;
+                // clearing NSGlassEffectView.tintColor eliminates double-tinting mud on both platters.
+                tint = nil
+            } else {
+                tint = isTopPill
+                    ? GGSpotlightMetrics.topPillGlassTint(docked: docked, reduceTransparency: reduceTrans)
+                    : GGSpotlightMetrics.campoGlassTint(reduceTransparency: reduceTrans)
+            }
+            typealias SetColorIMP = @convention(c) (AnyObject, Selector, NSColor?) -> Void
+            if let imp = class_getMethodImplementation(type(of: view), Self.selSetTintColor) {
+                unsafeBitCast(imp, to: SetColorIMP.self)(view, Self.selSetTintColor, tint)
+            }
+        }
+        if view.responds(to: Self.selSetCornerRadius) {
+            typealias SetDoubleIMP = @convention(c) (AnyObject, Selector, Double) -> Void
+            if let imp = class_getMethodImplementation(type(of: view), Self.selSetCornerRadius) {
+                unsafeBitCast(imp, to: SetDoubleIMP.self)(view, Self.selSetCornerRadius, Double(cornerRadius))
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyNavBarLayout(_ navBar: NSView, docked: Bool, targetHeight: CGFloat) -> Bool {
+        var changed = false
+        if navBar.responds(to: Self.selSetMinimumLayoutSize),
+           let imp = class_getMethodImplementation(type(of: navBar), Self.selSetMinimumLayoutSize) {
+            typealias SetSizeIMP = @convention(c) (AnyObject, Selector, CGSize) -> Void
+            if abs(navBar.frame.height - targetHeight) > 0.5 { changed = true }
+            unsafeBitCast(imp, to: SetSizeIMP.self)(navBar, Self.selSetMinimumLayoutSize, CGSize(width: 0, height: targetHeight))
+        }
+        guard navBar.responds(to: Self.selSetLayoutMargins),
+              let setImp = class_getMethodImplementation(type(of: navBar), Self.selSetLayoutMargins) else { return changed }
+        var left: CGFloat = 0
+        var right: CGFloat = 0
+        var prevTop: CGFloat = -1
+        var prevBottom: CGFloat = -1
+        if navBar.responds(to: Self.selLayoutMargins),
+           let getImp = class_getMethodImplementation(type(of: navBar), Self.selLayoutMargins) {
+            typealias GetMarginsIMP = @convention(c) (AnyObject, Selector) -> NSEdgeInsets
+            let existing = unsafeBitCast(getImp, to: GetMarginsIMP.self)(navBar, Self.selLayoutMargins)
+            left = existing.left
+            right = existing.right
+            prevTop = existing.top
+            prevBottom = existing.bottom
+        }
+        // Docked 90 pt: 16.5 pt top + 57 pt search stack + 16.5 pt bottom = exact 90.0 pt (optically dead-center).
+        // Floating 86 pt: 14.5 pt top + 57 pt search stack + 14.5 pt bottom = exact 86.0 pt (optically dead-center).
+        let targetTop: CGFloat = docked ? 16.5 : 14.5
+        let targetBottom: CGFloat = docked ? 16.5 : 14.5
+        if abs(prevTop - targetTop) > 0.25 || abs(prevBottom - targetBottom) > 0.25 {
+            changed = true
+            typealias SetMarginsIMP = @convention(c) (AnyObject, Selector, NSEdgeInsets) -> Void
+            let margins = NSEdgeInsets(top: targetTop, left: left, bottom: targetBottom, right: right)
+            unsafeBitCast(setImp, to: SetMarginsIMP.self)(navBar, Self.selSetLayoutMargins, margins)
+        }
+        return changed
+    }
+
+    @discardableResult
+    private func applySeparatorGap(_ separator: NSView) -> Bool {
+        var changed = false
+        // SpotlightAppMacOS.LineView is an NSBox subclass: permanently hide it and strip its NSBox border
+        // so stretching/resizing never draws a 1px dark box wire across the 8 pt transparent gap.
+        if !separator.isHidden {
+            separator.isHidden = true
+            changed = true
+        }
+        if separator.alphaValue != 0.0 {
+            separator.alphaValue = 0.0
+        }
+        if let box = separator as? NSBox {
+            box.isTransparent = true
+            box.fillColor = .clear
+            box.borderColor = .clear
+        }
+        for sub in separator.subviews {
+            if !sub.isHidden { sub.isHidden = true }
+            if sub.alphaValue != 0.0 { sub.alphaValue = 0.0 }
+            sub.layer?.isHidden = true
+            sub.layer?.opacity = 0
+            sub.layer?.borderWidth = 0
+            sub.layer?.backgroundColor = nil
+        }
+        separator.layer?.isHidden = true
+        separator.layer?.opacity = 0
+        separator.layer?.borderWidth = 0
+        separator.layer?.backgroundColor = nil
+        return changed
+    }
+
+    private var lastStackSpacing: CGFloat = -1
+
+    @discardableResult
+    private func applyStackCustomSpacing(_ spacing: CGFloat, after view: NSView, in host: NSView) -> Bool {
+        guard host.responds(to: Self.selSetCustomSpacingAfterView),
+              let imp = class_getMethodImplementation(type(of: host), Self.selSetCustomSpacingAfterView) else { return false }
+        guard abs(lastStackSpacing - spacing) > 0.25 else { return false }
+        lastStackSpacing = spacing
+        typealias SetSpacingIMP = @convention(c) (AnyObject, Selector, CGFloat, AnyObject) -> Void
+        unsafeBitCast(imp, to: SetSpacingIMP.self)(host, Self.selSetCustomSpacingAfterView, spacing, view)
+        return true
+    }
+}
+
+/// Thin CFMessagePort client speaking to GGIsland.dylib's SpotlightCampoHost.
+final class GGSpotlightIslandClient {
+    private let portName: String
+    var queryGeometryOverride: ((UInt32) -> SpotlightGeometryReply?)?
+    var sendStateObserver: ((SpotlightCampoPhase) -> Void)?
+
+    init(portName: String = spotlightCampoPortName) {
+        self.portName = portName
+    }
+
+    private func send(_ message: SpotlightCampoMessage, payload: Data) -> Data? {
+        guard let remote = CFMessagePortCreateRemote(nil, portName as CFString) else { return nil }
+        defer { CFMessagePortInvalidate(remote) }
+        var reply: Unmanaged<CFData>?
+        let status = CFMessagePortSendRequest(
+            remote,
+            message.rawValue,
+            payload as CFData,
+            0.15,
+            0.15,
+            CFRunLoopMode.defaultMode.rawValue,
+            &reply
+        )
+        guard status == kCFMessagePortSuccess, let raw = reply?.takeRetainedValue() else { return nil }
+        return raw as Data
+    }
+
+    func queryGeometry(displayID: UInt32) -> SpotlightGeometryReply? {
+        if let override = queryGeometryOverride {
+            return override(displayID)
+        }
+        let req = SpotlightQueryRequest(displayID: displayID)
+        guard let raw = send(.queryGeometry, payload: encodeSpotlightWire(req)) else { return nil }
+        return decodeSpotlightWire(SpotlightGeometryReply.self, from: raw)
+    }
+
+    @discardableResult
+    func sendState(
+        displayID: UInt32,
+        phase: SpotlightCampoPhase,
+        panelFrame: CGRect,
+        cornerRadius: CGFloat,
+        dragDelta: CGSize = .zero
+    ) -> SpotlightAckReply? {
+        sendStateObserver?(phase)
+        if queryGeometryOverride != nil {
+            return SpotlightAckReply(ok: true, inDropZone: false, dropRegion: nil)
+        }
+        let ev = SpotlightStateEvent(
+            pid: getpid(),
+            displayID: displayID,
+            phase: phase,
+            panelFrame: SpotlightWireRect(panelFrame),
+            cornerRadius: Double(cornerRadius),
+            dragDeltaX: Double(dragDelta.width),
+            dragDeltaY: Double(dragDelta.height)
+        )
+        guard let raw = send(.stateUpdate, payload: encodeSpotlightWire(ev)) else { return nil }
+        return decodeSpotlightWire(SpotlightAckReply.self, from: raw)
+    }
+}
+
+/// Coordinates Option 2 Campo two-platter glass, pre-invoke padded positioning, Island docking, and seamless drag-to-detach/re-dock.
+final class GGSpotlightController {
+    static let shared = GGSpotlightController()
+
+    private static let selUnpaddedFrame = NSSelectorFromString("unpaddedFrameWithFrame:")
+    private static let selPaddedFrame = NSSelectorFromString("paddedFrameWithFrame:")
+    private static let selSetDragOffset = NSSelectorFromString("setDragOffset:")
+    private static let selSetShouldCenter = NSSelectorFromString("setShouldCenter:")
+    private static let selDefaultPositionOrigin = NSSelectorFromString("defaultPositionOriginForWindowSize:screen:")
+
+    let islandClient = GGSpotlightIslandClient()
+    let platterManager = GGSpotlightPlatterManager()
+    private var dockMachine = GGSpotlightDockStateMachine()
+    var mouseLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    private var dockEnabled = true
+    private var cachedGeometry: SpotlightGeometryReply?
+    private var lastDockedPaddedOrigin: CGPoint = .zero
+    private var lastDockedUnpaddedSize: CGSize = .zero
+    private var floatingTopCenter: CGPoint?
+    private var shouldUseDefaultFloatingOrigin = false
+    private var dragStartMouse: CGPoint = .zero
+    private weak var activePanel: NSWindow?
+    private var isAdjustingFrame = false
+    private var isPanelActive = false
+    private var islandNotifiedActive = false
+    private var pendingOrigOrderOut: (() -> Void)?
+    private var pendingDeferredDismiss: (invoke: () -> Void, cancel: () -> Void)?
+    private var pendingHandoffWorkItem: DispatchWorkItem?
+    private var isRunningDeferredDismiss = false
+
+    private var isCloseMorphOrHandoffActive: Bool {
+        platterManager.isMorphingClose || platterManager.isFloatingClosing || pendingHandoffWorkItem != nil
+    }
+
+    /// True when `panel` is a hidden sibling SPSpotlightPanel (e.g. Spotlight.app's appBrowseWindowController
+    /// calling `transferOriginFrom:` -> `setFrame:display:` 5 us before dismissing the visible main panel).
+    private func isInactiveSiblingPanel(_ panel: NSWindow) -> Bool {
+        guard let active = activePanel, active !== panel else { return false }
+        guard isPanelActive || isCloseMorphOrHandoffActive else { return false }
+        return !panel.isVisible
+    }
+
+    var isDocked: Bool { dockMachine.isDocked }
+
+    func setDockEnabled(_ enabled: Bool) {
+        let wasEnabled = dockEnabled
+        dockEnabled = enabled
+        if !enabled {
+            cachedGeometry = nil
+            floatingTopCenter = nil
+            shouldUseDefaultFloatingOrigin = true
+            _ = dockMachine.prepareInvoke(dockEnabled: false, islandAvailable: false, displayID: 0, resetPosition: false)
+        } else if !wasEnabled {
+            shouldUseDefaultFloatingOrigin = false
+        }
+    }
+
+    func standardWindowWidth() -> Double {
+        Double(GGSpotlightMetrics.collapsedWidth(docked: dockMachine.isDocked))
+    }
+
+    func heightCollapsed() -> Double {
+        Double(GGSpotlightMetrics.collapsedHeight(docked: dockMachine.isDocked))
+    }
+
+    func separatorHeight() -> Double {
+        Double(GGSpotlightMetrics.platterGap)
+    }
+
+    func windowCornerRadius() -> Double {
+        Double(dockMachine.isDocked ? GGSpotlightMetrics.dockedCornerRadius : GGSpotlightMetrics.campoCornerRadius)
+    }
+
+    func unpaddedFrame(of panel: NSWindow) -> CGRect {
+        let raw = panel.frame
+        guard panel.responds(to: Self.selUnpaddedFrame),
+              let imp = class_getMethodImplementation(type(of: panel), Self.selUnpaddedFrame) else {
+            return raw
+        }
+        typealias FrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> NSRect
+        return unsafeBitCast(imp, to: FrameIMP.self)(panel, Self.selUnpaddedFrame, raw)
+    }
+
+    private func paddedFrame(of panel: NSWindow, for unpadded: CGRect) -> CGRect {
+        guard panel.responds(to: Self.selPaddedFrame),
+              let imp = class_getMethodImplementation(type(of: panel), Self.selPaddedFrame) else {
+            return unpadded
+        }
+        typealias FrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> NSRect
+        return unsafeBitCast(imp, to: FrameIMP.self)(panel, Self.selPaddedFrame, unpadded)
+    }
+
+    private func setDragOffset(_ offset: CGPoint, on panel: NSWindow) {
+        guard panel.responds(to: Self.selSetDragOffset),
+              let imp = class_getMethodImplementation(type(of: panel), Self.selSetDragOffset) else { return }
+        typealias SetPointIMP = @convention(c) (AnyObject, Selector, NSPoint) -> Void
+        unsafeBitCast(imp, to: SetPointIMP.self)(panel, Self.selSetDragOffset, offset)
+    }
+
+    private func setShouldCenter(_ shouldCenter: Bool, on panel: NSWindow) {
+        guard panel.responds(to: Self.selSetShouldCenter),
+              let imp = class_getMethodImplementation(type(of: panel), Self.selSetShouldCenter) else { return }
+        typealias SetBoolIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(imp, to: SetBoolIMP.self)(panel, Self.selSetShouldCenter, shouldCenter)
+    }
+
+    private func topPillScreenRect(from unpadded: CGRect, docked: Bool) -> CGRect {
+        let topH = min(unpadded.height, GGSpotlightMetrics.collapsedHeight(docked: docked))
+        return CGRect(x: unpadded.minX, y: unpadded.maxY - topH, width: unpadded.width, height: topH)
+    }
+
+    func configurePanel(_ panel: NSWindow) {
+        if isInactiveSiblingPanel(panel) { return }
+        activePanel = panel
+        let unpadded = unpaddedFrame(of: panel)
+        platterManager.sync(panel: panel, docked: dockMachine.isDocked, unpaddedSize: unpadded.size, sensorSize: cachedGeometry?.sensorRect.cgRect.size)
+    }
+
+    private func targetUnpaddedSize(for current: CGSize, docked: Bool) -> CGSize {
+        let targetW = (current.width > 10 && current.width <= 650.0)
+            ? GGSpotlightMetrics.collapsedWidth(docked: docked)
+            : max(current.width, GGSpotlightMetrics.collapsedWidth(docked: docked))
+        let targetH = GGSpotlightMetrics.isCollapsed(height: current.height)
+            ? GGSpotlightMetrics.collapsedHeight(docked: docked)
+            : max(current.height, GGSpotlightMetrics.collapsedHeight(docked: docked))
+        return CGSize(width: targetW, height: targetH)
+    }
+
+    func contentInvalidated(for panel: NSWindow) {
+        if isInactiveSiblingPanel(panel) { return }
+        activePanel = panel
+        syncFrame(for: panel)
+    }
+
+    private func ensurePanelSizeBounds(_ targetPaddedSize: CGSize, on panel: NSWindow) {
+        let curMin = panel.minSize
+        if curMin.width > targetPaddedSize.width || curMin.height > targetPaddedSize.height {
+            panel.minSize = NSSize(
+                width: min(curMin.width, targetPaddedSize.width),
+                height: min(curMin.height, targetPaddedSize.height)
+            )
+        }
+        let curMax = panel.maxSize
+        if curMax.width < targetPaddedSize.width || curMax.height < targetPaddedSize.height {
+            panel.maxSize = NSSize(
+                width: max(curMax.width, targetPaddedSize.width),
+                height: max(curMax.height, targetPaddedSize.height)
+            )
+        }
+    }
+
+    private func defaultFloatingOrigin(for size: CGSize, panel: NSWindow, screen: NSScreen?) -> CGPoint {
+        let targetScreen = screen ?? panel.screen ?? NSScreen.main
+        if let targetScreen,
+           panel.responds(to: Self.selDefaultPositionOrigin),
+           let imp = class_getMethodImplementation(type(of: panel), Self.selDefaultPositionOrigin) {
+            typealias DefaultOriginIMP = @convention(c) (AnyObject, Selector, NSSize, AnyObject) -> NSPoint
+            let origin = unsafeBitCast(imp, to: DefaultOriginIMP.self)(panel, Self.selDefaultPositionOrigin, size, targetScreen)
+            if origin.x.isFinite && origin.y.isFinite && (origin.x != 0 || origin.y != 0) {
+                return CGPoint(x: origin.x.rounded(), y: origin.y.rounded())
+            }
+        }
+        let vf = targetScreen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let x = (vf.midX - size.width * 0.5).rounded()
+        let y = (vf.minY + vf.height * 0.72 - size.height).rounded()
+        return CGPoint(x: x, y: y)
+    }
+
+    private func clampedFloatingOrigin(anchor: CGPoint, size: CGSize, screen: NSScreen?) -> CGPoint {
+        var x = (anchor.x - size.width * 0.5).rounded()
+        var y = (anchor.y - size.height).rounded()
+        if let s = screen ?? NSScreen.main {
+            let pad = GGSpotlightMetrics.edgePadding
+            let df = s.frame
+            let vf = s.visibleFrame
+            let minX = df.minX + pad
+            let maxX = max(minX, df.maxX - pad - size.width)
+            x = min(max(x, minX), maxX)
+            let minY = vf.minY + pad
+            let maxY = max(minY, vf.maxY - pad - size.height)
+            y = min(max(y, minY), maxY)
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Prevents SPSpotlightPanel.didInvalidateContent's setMinSize:(w, 56) from clamping below 90/86 pt Campo pill height.
+    /// Computes padding delta via paddedFrameWithFrame: (never unpaddedFrameWithFrame:, which SPSpotlightPanel clamps up to heightCollapsed).
+    func adjustMinSize(_ size: NSSize, for panel: NSWindow) -> NSSize? {
+        guard !isInactiveSiblingPanel(panel) else { return nil }
+        guard size.width > 10 || size.height > 10 else { return nil }
+        let docked = dockMachine.isDocked
+        let targetW = GGSpotlightMetrics.collapsedWidth(docked: docked)
+        let targetH = GGSpotlightMetrics.collapsedHeight(docked: docked)
+        let targetPadded = paddedFrame(of: panel, for: CGRect(x: 0, y: 0, width: targetW, height: targetH)).size
+        let padW = max(0, targetPadded.width - targetW)
+        let padH = max(0, targetPadded.height - targetH)
+        let rawUnpaddedW = max(0, size.width - padW)
+        let rawUnpaddedH = max(0, size.height - padH)
+        var newW = size.width
+        var newH = size.height
+        if rawUnpaddedW > 10 && rawUnpaddedW <= 650.0 { newW = min(size.width, targetPadded.width) }
+        if rawUnpaddedH > 10 && rawUnpaddedH <= 120.0 { newH = targetPadded.height }
+        guard abs(newW - size.width) > 0.5 || abs(newH - size.height) > 0.5 else { return nil }
+        return NSSize(width: newW, height: newH)
+    }
+
+    /// Prevents SPSpotlightPanel.didInvalidateContent's setMaxSize:(w, 56) from slicing the bottom half off our 90/86 pt pill!
+    /// Compares raw incoming size directly against paddedFrame(targetW, targetH) because SPSpotlightPanel.unpaddedSize: clamps upward.
+    func adjustMaxSize(_ size: NSSize, for panel: NSWindow) -> NSSize? {
+        guard !isInactiveSiblingPanel(panel) else { return nil }
+        guard size.width > 10 || size.height > 10 else { return nil }
+        let docked = dockMachine.isDocked
+        let targetW = GGSpotlightMetrics.collapsedWidth(docked: docked)
+        let targetH = GGSpotlightMetrics.collapsedHeight(docked: docked)
+        let minAllowed = paddedFrame(of: panel, for: CGRect(x: 0, y: 0, width: targetW, height: targetH)).size
+        var newW = size.width
+        var newH = size.height
+        if newW > 10 && newW < minAllowed.width { newW = minAllowed.width }
+        if newH > 10 && newH < minAllowed.height { newH = minAllowed.height }
+        guard abs(newW - size.width) > 0.5 || abs(newH - size.height) > 0.5 else { return nil }
+        return NSSize(width: newW, height: newH)
+    }
+
+    /// Pre-adjusts incoming setFrame: rects BEFORE AppKit moves the window so Spotlight never flashes, clips, or jumps.
+    func adjustIncomingFrame(_ frameRect: NSRect, for panel: NSWindow) -> NSRect? {
+        guard !isAdjustingFrame, !dockMachine.isDragging, !isInactiveSiblingPanel(panel) else { return nil }
+        let unpadded = unpaddedRect(for: frameRect, on: panel)
+        guard unpadded.width > 10, unpadded.height > 10 else { return nil }
+        let docked = dockMachine.isDocked
+        let desiredSize = targetUnpaddedSize(for: unpadded.size, docked: docked)
+
+        if case .docked = dockMachine.state,
+           let geom = cachedGeometry, geom.ok, geom.islandAvailable,
+           let screen = panel.screen ?? NSScreen.main {
+            let targetOrigin = GGSpotlightMetrics.dockedOrigin(
+                windowSize: desiredSize,
+                sensorRect: geom.sensorRect.cgRect,
+                displayFrame: screen.frame
+            )
+            let targetPadded = paddedFrame(of: panel, for: CGRect(origin: targetOrigin, size: desiredSize))
+            ensurePanelSizeBounds(targetPadded.size, on: panel)
+            if abs(frameRect.minX - targetPadded.minX) > 0.5
+                || abs(frameRect.minY - targetPadded.minY) > 0.5
+                || abs(frameRect.width - targetPadded.width) > 0.5
+                || abs(frameRect.height - targetPadded.height) > 0.5 {
+                lastDockedPaddedOrigin = targetPadded.origin
+                lastDockedUnpaddedSize = desiredSize
+                return targetPadded
+            }
+        } else {
+            // Floating mode: keep top-center anchor frozen across search expansion/collapse so Spotlight never jumps X or Y.
+            let currentUnpadded = unpaddedFrame(of: panel)
+            let anchor: CGPoint
+            if let locked = floatingTopCenter, isPanelActive {
+                anchor = locked
+            } else if currentUnpadded.width > 10 && currentUnpadded.height > 10 && isPanelActive {
+                anchor = CGPoint(x: currentUnpadded.midX, y: currentUnpadded.maxY)
+                floatingTopCenter = anchor
+            } else {
+                anchor = CGPoint(x: unpadded.midX, y: unpadded.maxY)
+            }
+            let newOrigin = clampedFloatingOrigin(anchor: anchor, size: desiredSize, screen: panel.screen ?? NSScreen.main)
+            let targetPadded = paddedFrame(of: panel, for: CGRect(origin: newOrigin, size: desiredSize))
+            ensurePanelSizeBounds(targetPadded.size, on: panel)
+            if abs(frameRect.minX - targetPadded.minX) > 0.5
+                || abs(frameRect.minY - targetPadded.minY) > 0.5
+                || abs(frameRect.width - targetPadded.width) > 0.5
+                || abs(frameRect.height - targetPadded.height) > 0.5 {
+                return targetPadded
+            }
+        }
+        return nil
+    }
+
+    /// Pre-adjusts incoming setFrameOrigin: calls BEFORE AppKit moves the window so Spotlight stays pinned across search.
+    func adjustIncomingOrigin(_ point: NSPoint, for panel: NSWindow) -> NSPoint? {
+        guard !isAdjustingFrame, !dockMachine.isDragging, !isInactiveSiblingPanel(panel) else { return nil }
+        let unpadded = unpaddedFrame(of: panel)
+        guard unpadded.width > 10, unpadded.height > 10 else { return nil }
+
+        if case .docked = dockMachine.state,
+           let geom = cachedGeometry, geom.ok, geom.islandAvailable,
+           let screen = panel.screen ?? NSScreen.main {
+            let desiredSize = targetUnpaddedSize(for: unpadded.size, docked: true)
+            let targetOrigin = GGSpotlightMetrics.dockedOrigin(
+                windowSize: desiredSize,
+                sensorRect: geom.sensorRect.cgRect,
+                displayFrame: screen.frame
+            )
+            let targetPadded = paddedFrame(of: panel, for: CGRect(origin: targetOrigin, size: desiredSize))
+            if abs(point.x - targetPadded.minX) > 0.5 || abs(point.y - targetPadded.minY) > 0.5 {
+                lastDockedPaddedOrigin = targetPadded.origin
+                return targetPadded.origin
+            }
+        } else if isPanelActive, let anchor = floatingTopCenter {
+            let desiredSize = targetUnpaddedSize(for: unpadded.size, docked: false)
+            let newOrigin = clampedFloatingOrigin(anchor: anchor, size: desiredSize, screen: panel.screen ?? NSScreen.main)
+            let targetPadded = paddedFrame(of: panel, for: CGRect(origin: newOrigin, size: desiredSize))
+            if abs(point.x - targetPadded.minX) > 0.5 || abs(point.y - targetPadded.minY) > 0.5 {
+                return targetPadded.origin
+            }
+        }
+        return nil
+    }
+
+    private func unpaddedRect(for frameRect: NSRect, on panel: NSWindow) -> CGRect {
+        guard panel.responds(to: Self.selUnpaddedFrame),
+              let imp = class_getMethodImplementation(type(of: panel), Self.selUnpaddedFrame) else {
+            return frameRect
+        }
+        typealias FrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> NSRect
+        return unsafeBitCast(imp, to: FrameIMP.self)(panel, Self.selUnpaddedFrame, frameRect)
+    }
+
+    func syncFrame(for panel: NSWindow) {
+        if isInactiveSiblingPanel(panel) { return }
+        if isCloseMorphOrHandoffActive { return }
+        activePanel = panel
+        if isAdjustingFrame {
+            platterManager.sync(panel: panel, docked: dockMachine.isDocked, unpaddedSize: unpaddedFrame(of: panel).size, sensorSize: cachedGeometry?.sensorRect.cgRect.size)
+            return
+        }
+        var unpadded = unpaddedFrame(of: panel)
+        let docked = dockMachine.isDocked
+
+        // Clamp standard 640 pt Spotlight width to 480 (docked) / 520 (floating) and collapsed height to 90 / 86.
+        if unpadded.width > 10 && unpadded.height > 10 && !dockMachine.isDragging {
+            let desiredSize = targetUnpaddedSize(for: unpadded.size, docked: docked)
+            if abs(unpadded.width - desiredSize.width) > 0.5 || abs(unpadded.height - desiredSize.height) > 0.5 {
+                let newOrigin: CGPoint
+                if case .docked = dockMachine.state,
+                   let geom = cachedGeometry, geom.ok, geom.islandAvailable,
+                   let screen = panel.screen ?? NSScreen.main {
+                    newOrigin = GGSpotlightMetrics.dockedOrigin(
+                        windowSize: desiredSize,
+                        sensorRect: geom.sensorRect.cgRect,
+                        displayFrame: screen.frame
+                    )
+                } else {
+                    let anchor = floatingTopCenter ?? CGPoint(x: unpadded.midX, y: unpadded.maxY)
+                    newOrigin = clampedFloatingOrigin(anchor: anchor, size: desiredSize, screen: panel.screen ?? NSScreen.main)
+                }
+                let targetPadded = paddedFrame(of: panel, for: CGRect(origin: newOrigin, size: desiredSize))
+                isAdjustingFrame = true
+                ensurePanelSizeBounds(targetPadded.size, on: panel)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.setFrame(targetPadded, display: true)
+                CATransaction.commit()
+                isAdjustingFrame = false
+                unpadded = unpaddedFrame(of: panel)
+            }
+        }
+
+        platterManager.sync(panel: panel, docked: docked, unpaddedSize: unpadded.size, sensorSize: cachedGeometry?.sensorRect.cgRect.size)
+
+        // NEVER send .frameChanged to GGIsland after Spotlight has been dismissed / ordered out!
+        guard isPanelActive && panel.isVisible else { return }
+
+        if case let .docked(displayID) = dockMachine.state, !dockMachine.isDragging {
+            if panel.level != GGSpotlightMetrics.dockedSpotlightLevel {
+                panel.level = GGSpotlightMetrics.dockedSpotlightLevel
+            }
+            if let geom = cachedGeometry, geom.ok, geom.islandAvailable, let screen = panel.screen ?? NSScreen.main {
+                // Keep top edge strictly pinned to sensor.maxY across collapse <-> expand without 40 pt drift.
+                let targetUnpaddedOrigin = GGSpotlightMetrics.dockedOrigin(
+                    windowSize: unpadded.size,
+                    sensorRect: geom.sensorRect.cgRect,
+                    displayFrame: screen.frame
+                )
+                let targetPadded = paddedFrame(of: panel, for: CGRect(origin: targetUnpaddedOrigin, size: unpadded.size))
+                if abs(panel.frame.minX - targetPadded.minX) > 0.5 || abs(panel.frame.minY - targetPadded.minY) > 0.5 {
+                    lastDockedPaddedOrigin = targetPadded.origin
+                    isAdjustingFrame = true
+                    panel.setFrameOrigin(targetPadded.origin)
+                    isAdjustingFrame = false
+                }
+            }
+            let updatedUnpadded = unpaddedFrame(of: panel)
+            let pill = topPillScreenRect(from: updatedUnpadded, docked: true)
+            let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: true)
+            islandNotifiedActive = true
+            islandClient.sendState(displayID: displayID, phase: .frameChanged, panelFrame: pill, cornerRadius: radius)
+        }
+    }
+
+    func preferredDockedOrigin(for windowSize: CGSize, screen: NSScreen?) -> CGPoint? {
+        guard dockMachine.isDocked, let targetScreen = screen ?? NSScreen.main else { return nil }
+        let displayID = Self.displayID(for: targetScreen)
+        let geom = refreshGeometry(displayID: displayID)
+        guard let geom, geom.ok, geom.islandAvailable else { return nil }
+        return GGSpotlightMetrics.dockedOrigin(
+            windowSize: windowSize,
+            sensorRect: geom.sensorRect.cgRect,
+            displayFrame: targetScreen.frame
+        )
+    }
+
+    func constrainedFrame(_ frameRect: NSRect, panel: NSWindow, toScreen screen: NSScreen?) -> NSRect? {
+        // Allow Spotlight to cross the menu bar both while docked AND while dragging (eliminates 23 pt jump on detach/redock).
+        guard (dockMachine.isDocked || dockMachine.isDragging), let targetScreen = screen ?? NSScreen.main else { return nil }
+        let unpadded = unpaddedRect(for: frameRect, on: panel)
+        let df = targetScreen.frame
+        let minX = df.minX + GGSpotlightMetrics.edgePadding
+        let maxX = max(minX, df.maxX - GGSpotlightMetrics.edgePadding - unpadded.width)
+        let x = min(max(unpadded.origin.x, minX), maxX)
+        let y = min(max(unpadded.origin.y, df.minY + GGSpotlightMetrics.edgePadding), df.maxY - unpadded.height)
+        return paddedFrame(of: panel, for: CGRect(x: x, y: y, width: unpadded.width, height: unpadded.height))
+    }
+
+    /// Runs BEFORE MainWindowController calls [panel makeKeyAndOrderFront:nil] so there is ZERO center-of-screen flash.
+    func willInvoke(panel: NSWindow, resetPosition: Bool) {
+        activePanel = panel
+        let wasClosing = isCloseMorphOrHandoffActive
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        pendingOrigOrderOut = nil
+        if let deferred = pendingDeferredDismiss {
+            pendingDeferredDismiss = nil
+            deferred.cancel()
+        }
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+        isPanelActive = true
+        platterManager.applyDarkAppearance(to: panel)
+        if wasClosing {
+            panel.makeKeyAndOrderFront(nil)
+        }
+        let screen = panel.screen ?? NSScreen.main
+        let displayID = screen.map(Self.displayID(for:)) ?? 0
+        let geom = dockEnabled ? refreshGeometry(displayID: displayID) : nil
+        let islandReady = (geom?.ok == true && geom?.islandAvailable == true)
+        let nextState = dockMachine.prepareInvoke(
+            dockEnabled: dockEnabled,
+            islandAvailable: islandReady,
+            displayID: geom?.displayID ?? displayID,
+            resetPosition: resetPosition
+        )
+
+        if resetPosition { floatingTopCenter = nil }
+
+        if case let .docked(activeDisplay) = nextState, let geom, let screen {
+            floatingTopCenter = nil
+            setShouldCenter(false, on: panel)
+            let unpadded = unpaddedFrame(of: panel)
+            let targetSize = targetUnpaddedSize(for: unpadded.size, docked: true)
+            let targetUnpaddedOrigin = GGSpotlightMetrics.dockedOrigin(
+                windowSize: targetSize,
+                sensorRect: geom.sensorRect.cgRect,
+                displayFrame: screen.frame
+            )
+            let targetUnpadded = CGRect(origin: targetUnpaddedOrigin, size: targetSize)
+            let targetPadded = paddedFrame(of: panel, for: targetUnpadded)
+            lastDockedPaddedOrigin = targetPadded.origin
+            lastDockedUnpaddedSize = targetSize
+            panel.level = GGSpotlightMetrics.dockedSpotlightLevel
+            isAdjustingFrame = true
+            ensurePanelSizeBounds(targetPadded.size, on: panel)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(targetPadded, display: false)
+            CATransaction.commit()
+            isAdjustingFrame = false
+            // Arm single-shell geometric morph at t=0 (exact inert pill solid black) BEFORE makeKeyAndOrderFront: runs;
+            // when a Live Activity (Music, Timer, 2-pill split) is active, wait for 27.3 throughInert Leg 1 (~195 ms)
+            // while GGIsland smoothly shrinks it into the hole, then expand Leg 2 cleanly.
+            platterManager.beginDockedMorphOpen(
+                panel: panel,
+                sensorSize: geom.sensorRect.cgRect.size,
+                inertSize: geom.inertRect?.cgRect.size ?? geom.sensorRect.cgRect.size,
+                unpaddedSize: targetSize,
+                startTimer: false,
+                delayForLiveActivityCollapse: geom.hasActiveLiveActivity ?? false
+            )
+            let pill = topPillScreenRect(from: targetUnpadded, docked: true)
+            let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: true)
+            islandNotifiedActive = true
+            islandClient.sendState(displayID: activeDisplay, phase: .willShow, panelFrame: pill, cornerRadius: radius)
+        } else {
+            platterManager.cancelMorphToIdle(panel: panel)
+            panel.level = GGSpotlightMetrics.nativeSpotlightLevel
+            let unpadded = unpaddedFrame(of: panel)
+            if unpadded.width > 10 && unpadded.height > 10 {
+                let targetSize = targetUnpaddedSize(for: unpadded.size, docked: false)
+                let targetScreen = screen ?? panel.screen ?? NSScreen.main
+                let leftNearMenuBar = targetScreen.map { unpadded.maxY > ($0.visibleFrame.maxY - 4.0) } ?? false
+                let useDefaultPos = resetPosition
+                    || shouldUseDefaultFloatingOrigin
+                    || (floatingTopCenter == nil && (!dockEnabled || !islandReady || leftNearMenuBar))
+                let anchor: CGPoint
+                if useDefaultPos {
+                    let defOrigin = defaultFloatingOrigin(for: targetSize, panel: panel, screen: targetScreen)
+                    anchor = CGPoint(x: defOrigin.x + targetSize.width * 0.5, y: defOrigin.y + targetSize.height)
+                    shouldUseDefaultFloatingOrigin = false
+                } else {
+                    anchor = floatingTopCenter ?? CGPoint(x: unpadded.midX, y: unpadded.maxY)
+                }
+                floatingTopCenter = anchor
+                let targetOrigin = clampedFloatingOrigin(anchor: anchor, size: targetSize, screen: targetScreen)
+                let targetPadded = paddedFrame(of: panel, for: CGRect(origin: targetOrigin, size: targetSize))
+                isAdjustingFrame = true
+                ensurePanelSizeBounds(targetPadded.size, on: panel)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.setFrame(targetPadded, display: false)
+                CATransaction.commit()
+                isAdjustingFrame = false
+                // Pre-sync floating dark glass + glassGradient before makeKeyAndOrderFront: so frame 0 never flashes white.
+                platterManager.sync(panel: panel, docked: false, unpaddedSize: targetSize)
+            }
+        }
+    }
+
+    /// Runs immediately after MainWindowController.invokeSpotlight... returns (same runloop turn) to lock layout & glass.
+    func didInvoke(panel: NSWindow) {
+        activePanel = panel
+        isPanelActive = true
+        if !platterManager.isWaitingForTakeoverCollapse {
+            panel.alphaValue = 1.0
+        }
+        panel.contentView?.layer?.removeAllAnimations()
+        if !dockMachine.isDocked && floatingTopCenter == nil {
+            let unpadded = unpaddedFrame(of: panel)
+            if unpadded.width > 10 && unpadded.height > 10 {
+                floatingTopCenter = CGPoint(x: unpadded.midX, y: unpadded.maxY)
+            }
+        }
+        syncFrame(for: panel)
+        if dockMachine.isDocked {
+            platterManager.startArmedMorphOpenIfNeeded(panel: panel)
+        }
+        // Re-sync on the next runloop turn after SwiftUI/AppKit finishes laying out SearchNavigationBar and GlassEffect layers.
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, self.isPanelActive else { return }
+            self.syncFrame(for: panel)
+        }
+    }
+
+    private func notifyIslandDismissed(for panel: NSWindow) {
+        let wasActive = isPanelActive || islandNotifiedActive
+        islandNotifiedActive = false
+        guard wasActive else { return }
+        let displayID: UInt32
+        if case let .docked(id) = dockMachine.state {
+            displayID = id
+        } else {
+            displayID = cachedGeometry?.displayID ?? (panel.screen ?? NSScreen.main).map(Self.displayID(for:)) ?? 0
+        }
+        guard displayID != 0 else { return }
+        let pill = topPillScreenRect(from: unpaddedFrame(of: panel), docked: dockMachine.isDocked)
+        let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: dockMachine.isDocked)
+        islandClient.sendState(displayID: displayID, phase: .dismissed, panelFrame: pill, cornerRadius: radius)
+    }
+
+    private func startDockedCloseMorph(panel: NSWindow, origOrderOut: (() -> Void)?, source: String) {
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        if let origOrderOut {
+            pendingOrigOrderOut = origOrderOut
+        }
+        platterManager.resetCloseTrace(
+            header: "=== GGSpotlight Close Trace @ \(Date()) pid=\(getpid()) source=\(source) visible=\(panel.isVisible) key=\(panel.isKeyWindow) docked=\(dockMachine.isDocked) ==="
+        )
+        isPanelActive = false
+        islandNotifiedActive = true
+        panel.alphaValue = 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+        panel.ignoresMouseEvents = true
+        panel.level = GGSpotlightMetrics.dockedSpotlightLevel
+        let displayID: UInt32
+        if case let .docked(id) = dockMachine.state {
+            displayID = id
+        } else {
+            displayID = cachedGeometry?.displayID ?? (panel.screen ?? NSScreen.main).map(Self.displayID(for:)) ?? 0
+        }
+        let latestGeom = (displayID != 0 ? refreshGeometry(displayID: displayID) : nil) ?? cachedGeometry
+        let sensorSize = latestGeom?.sensorRect.cgRect.size ?? CGSize(width: GGSpotlightMetrics.sensorCapWidth, height: 32.0)
+        let inertSize = latestGeom?.inertRect?.cgRect.size ?? sensorSize
+        let handoffAtCollision = latestGeom?.hasActiveLiveActivity ?? false
+        platterManager.beginDockedMorphClose(
+            panel: panel,
+            sensorSize: sensorSize,
+            inertSize: inertSize,
+            handoffAtCollision: handoffAtCollision
+        ) { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            let handoffGen = self.platterManager.morphGeneration
+            // Zero-blink handoff: notify GGIsland .dismissed FIRST while our solid black pill covers the sensor,
+            // then hide panel alpha on the next frame BEFORE running gOrigDismissSpotlight(NO) (~61 ms) so
+            // SPSpotlightPanel never obscures IslandPanel expanding back into Music / 2-pill Live Activity.
+            let tNotify0 = CACurrentMediaTime()
+            self.notifyIslandDismissed(for: panel)
+            let notifyMs = (CACurrentMediaTime() - tNotify0) * 1000.0
+            self.platterManager.appendCloseTrace(String(format: "HANDOFF_ISLAND_DISMISSED cost=%.2fms", notifyMs))
+            let handoff = DispatchWorkItem { [weak self, weak panel] in
+                guard let self, let panel, self.platterManager.morphGeneration == handoffGen else { return }
+                let tHandoff0 = CACurrentMediaTime()
+                self.pendingHandoffWorkItem = nil
+                panel.alphaValue = 0.0
+                self.platterManager.detachShadowWindow(from: panel)
+                panel.ignoresMouseEvents = false
+                let deferred = self.pendingDeferredDismiss
+                self.pendingDeferredDismiss = nil
+                let runOrderOut = self.pendingOrigOrderOut
+                self.pendingOrigOrderOut = nil
+                if let deferred {
+                    self.isRunningDeferredDismiss = true
+                    deferred.invoke()
+                    self.isRunningDeferredDismiss = false
+                } else {
+                    runOrderOut?()
+                }
+                panel.alphaValue = 1.0
+                self.endInvocation(for: panel)
+                let handoffMs = (CACurrentMediaTime() - tHandoff0) * 1000.0
+                self.platterManager.appendCloseTrace(String(format: "HANDOFF_ORIG_DISMISS cost=%.2fms", handoffMs))
+                if ProcessInfo.processInfo.environment["GG_SPOTLIGHT_TRACE"] != nil {
+                    self.dumpCloseTrace()
+                }
+            }
+            self.pendingHandoffWorkItem = handoff
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: handoff)
+        }
+    }
+
+    func dumpCloseTrace() {
+        let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+        let dir = (home as NSString).appendingPathComponent("Library/Logs/GoldenGate")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let outPath = (dir as NSString).appendingPathComponent("spotlight-close-trace.txt")
+        let lines = platterManager.lastCloseTrace.isEmpty
+            ? ["=== GGSpotlight Close Trace @ \(Date()) pid=\(getpid()) (no close captured yet) ==="]
+            : platterManager.lastCloseTrace
+        try? (lines.joined(separator: "\n") + "\n").write(toFile: outPath, atomically: true, encoding: .utf8)
+    }
+
+    private func startFloatingCloseFade(panel: NSWindow, source: String) {
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        platterManager.resetCloseTrace(
+            header: "=== GGSpotlight Close Trace @ \(Date()) pid=\(getpid()) source=\(source)_floating visible=\(panel.isVisible) key=\(panel.isKeyWindow) docked=false ==="
+        )
+        isPanelActive = false
+        panel.alphaValue = 1.0
+        panel.contentView?.layer?.removeAllAnimations()
+        panel.ignoresMouseEvents = true
+        platterManager.beginFloatingCloseFade(panel: panel) { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            self.platterManager.detachShadowWindow(from: panel)
+            panel.ignoresMouseEvents = false
+            let deferred = self.pendingDeferredDismiss
+            self.pendingDeferredDismiss = nil
+            let runOrderOut = self.pendingOrigOrderOut
+            self.pendingOrigOrderOut = nil
+            if let deferred {
+                self.isRunningDeferredDismiss = true
+                deferred.invoke()
+                self.isRunningDeferredDismiss = false
+            } else {
+                runOrderOut?()
+            }
+            self.endInvocation(for: panel)
+            self.platterManager.cancelMorphToIdle(panel: panel)
+        }
+    }
+
+    /// Defers docked & floating `dismissSpotlightWithAnimated:completion:` until our Campo close transition finishes
+    /// (docked: critically damped 480x90 -> 59x32 morph; floating: fast 0.14 s dark fade with NSGlassEffectView hidden
+    /// on frame 0 so macOS 26.6 WindowServer never lingers a white translucent capsule for 0.88 s).
+    func interceptDismiss(
+        panel: NSWindow,
+        invoke: @escaping () -> Void,
+        cancel: @escaping () -> Void
+    ) -> Bool {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion {
+            if isCloseMorphOrHandoffActive {
+                panel.alphaValue = 1.0
+                panel.contentView?.layer?.removeAllAnimations()
+                cancel()
+                return true
+            }
+            if !platterManager.isWaitingForTakeoverCollapse && (isPanelActive || platterManager.isMorphingOpen) && panel.isVisible {
+                if let prev = pendingDeferredDismiss {
+                    pendingDeferredDismiss = nil
+                    prev.cancel()
+                }
+                pendingDeferredDismiss = (invoke: invoke, cancel: cancel)
+                if dockMachine.isDocked {
+                    startDockedCloseMorph(panel: panel, origOrderOut: nil, source: "interceptDismiss")
+                } else {
+                    startFloatingCloseFade(panel: panel, source: "interceptDismiss")
+                }
+                return true
+            }
+        }
+        platterManager.resetCloseTrace(
+            header: "=== GGSpotlight Close Trace @ \(Date()) pid=\(getpid()) source=interceptDismiss_BYPASS docked=\(dockMachine.isDocked) reduceMotion=\(reduceMotion) active=\(isPanelActive) visible=\(panel.isVisible) ==="
+        )
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        if let prev = pendingDeferredDismiss {
+            pendingDeferredDismiss = nil
+            prev.cancel()
+        }
+        platterManager.cancelMorphToIdle(panel: panel)
+        platterManager.detachShadowWindow(from: panel)
+        endInvocation(for: panel)
+        return false
+    }
+
+    func handleDismiss(for panel: NSWindow) {
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        if let prev = pendingDeferredDismiss {
+            pendingDeferredDismiss = nil
+            prev.cancel()
+        }
+        platterManager.cancelMorphToIdle(panel: panel)
+        platterManager.detachShadowWindow(from: panel)
+        endInvocation(for: panel)
+    }
+
+    /// Intercepts `[panel orderOut:]` during docked dismiss so the pill morphs cleanly back into `59 x 32` solid black
+    /// before calling the original `orderOut:` and notifying `GGIsland` `.dismissed`. Returns `true` when deferred.
+    func interceptOrderOut(panel: NSWindow, origOrderOut: @escaping () -> Void) -> Bool {
+        if isRunningDeferredDismiss {
+            platterManager.detachShadowWindow(from: panel)
+            return false
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion && isCloseMorphOrHandoffActive {
+            panel.alphaValue = 1.0
+            panel.contentView?.layer?.removeAllAnimations()
+            if pendingDeferredDismiss == nil {
+                pendingOrigOrderOut = origOrderOut
+            }
+            return true
+        }
+        if dockMachine.isDocked && !reduceMotion {
+            if !platterManager.isWaitingForTakeoverCollapse && (isPanelActive || platterManager.isMorphingOpen) && panel.isVisible {
+                startDockedCloseMorph(panel: panel, origOrderOut: origOrderOut, source: "interceptOrderOut")
+                return true
+            }
+        }
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        pendingOrigOrderOut = nil
+        panel.ignoresMouseEvents = false
+        platterManager.cancelMorphToIdle(panel: panel)
+        platterManager.detachShadowWindow(from: panel)
+        endInvocation(for: panel)
+        return false
+    }
+
+    func endInvocation(for panel: NSWindow) {
+        pendingHandoffWorkItem?.cancel()
+        pendingHandoffWorkItem = nil
+        notifyIslandDismissed(for: panel)
+        isPanelActive = false
+        pendingOrigOrderOut = nil
+        if let prev = pendingDeferredDismiss {
+            pendingDeferredDismiss = nil
+            prev.cancel()
+        }
+        panel.ignoresMouseEvents = false
+        platterManager.resetPresentationState()
+        platterManager.detachShadowWindow(from: panel)
+        panel.level = GGSpotlightMetrics.nativeSpotlightLevel
+    }
+
+    func handleOrderOut(for panel: NSWindow) {
+        platterManager.cancelMorphToIdle(panel: panel)
+        platterManager.detachShadowWindow(from: panel)
+        endInvocation(for: panel)
+    }
+
+    func handleMouseDown(on panel: NSWindow) {
+        guard dockEnabled else { return }
+        platterManager.finishMorphOpenImmediately(panel: panel)
+        if let screen = panel.screen ?? NSScreen.main {
+            _ = refreshGeometry(displayID: Self.displayID(for: screen))
+        }
+        let unpadded = unpaddedFrame(of: panel)
+        let mouse = mouseLocationProvider()
+        dragStartMouse = mouse
+        lastDockedPaddedOrigin = panel.frame.origin
+        lastDockedUnpaddedSize = unpadded.size
+        dockMachine.beginDrag(at: mouse, windowOrigin: unpadded.origin)
+    }
+
+    /// Returns true if GGSpotlight handled rubberband drag (skipping original mouseDragged:).
+    func handleMouseDragged(on panel: NSWindow) -> Bool {
+        guard dockEnabled, dockMachine.isDragging else { return false }
+        let mouse = mouseLocationProvider()
+        let unpadded = unpaddedFrame(of: panel)
+        let dropRect = cachedGeometry?.islandAvailable == true ? cachedGeometry?.dropRegion.cgRect : nil
+        let result = dockMachine.updateDrag(to: mouse, windowSize: unpadded.size, dropRegion: dropRect)
+        let displayID = cachedGeometry?.displayID ?? (panel.screen ?? NSScreen.main).map(Self.displayID(for:)) ?? 0
+
+        switch result.action {
+        case let .rubberband(delta):
+            panel.setFrameOrigin(CGPoint(x: lastDockedPaddedOrigin.x + delta.width, y: lastDockedPaddedOrigin.y + delta.height))
+            let currentUnpadded = unpaddedFrame(of: panel)
+            let pill = topPillScreenRect(from: currentUnpadded, docked: true)
+            let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: true)
+            let rawDelta = CGSize(width: mouse.x - dragStartMouse.x, height: mouse.y - dragStartMouse.y)
+            islandNotifiedActive = true
+            islandClient.sendState(displayID: displayID, phase: .draggingOut, panelFrame: pill, cornerRadius: radius, dragDelta: rawDelta)
+            return true
+        case .detached:
+            // Transition smoothly from docked 480x90 -> floating 520x86 and recalibrate _dragOffset for zero-jump handoff.
+            let currentUnpadded = unpaddedFrame(of: panel)
+            let floatSize = targetUnpaddedSize(for: currentUnpadded.size, docked: false)
+            let floatOrigin = CGPoint(
+                x: (currentUnpadded.midX - floatSize.width * 0.5).rounded(),
+                y: (currentUnpadded.maxY - floatSize.height).rounded()
+            )
+            let floatUnpadded = CGRect(origin: floatOrigin, size: floatSize)
+            let floatPadded = paddedFrame(of: panel, for: floatUnpadded)
+            panel.level = GGSpotlightMetrics.nativeSpotlightLevel
+            isAdjustingFrame = true
+            ensurePanelSizeBounds(floatPadded.size, on: panel)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(floatPadded, display: true)
+            CATransaction.commit()
+            isAdjustingFrame = false
+            panel.contentView?.needsLayout = true
+            let updatedUnpadded = unpaddedFrame(of: panel)
+            floatingTopCenter = CGPoint(x: updatedUnpadded.midX, y: updatedUnpadded.maxY)
+            setDragOffset(GGSpotlightMetrics.detachedDragOffset(mouseLocation: mouse, unpaddedOrigin: updatedUnpadded.origin), on: panel)
+            platterManager.sync(panel: panel, docked: false, unpaddedSize: updatedUnpadded.size)
+            let pill = topPillScreenRect(from: updatedUnpadded, docked: false)
+            let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: false)
+            islandNotifiedActive = false
+            islandClient.sendState(displayID: displayID, phase: .detached, panelFrame: pill, cornerRadius: radius)
+            return false
+        case .floatingDrag:
+            if result.didCollapseForDragIn {
+                platterManager.setDragInCollapsed(true, panel: panel)
+            }
+            if cachedGeometry?.islandAvailable == true {
+                let pill = topPillScreenRect(from: unpadded, docked: false)
+                let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: false)
+                islandNotifiedActive = true
+                islandClient.sendState(displayID: displayID, phase: .draggingIn, panelFrame: pill, cornerRadius: radius)
+            }
+            return false
+        case .redocked, .none:
+            return false
+        }
+    }
+
+    func handleMouseUp(on panel: NSWindow) {
+        guard dockEnabled, dockMachine.isDragging else { return }
+        let screen = panel.screen ?? NSScreen.main
+        let displayID = cachedGeometry?.displayID ?? screen.map(Self.displayID(for:)) ?? 0
+        let dropRect = cachedGeometry?.islandAvailable == true ? cachedGeometry?.dropRegion.cgRect : nil
+        let unpadded = unpaddedFrame(of: panel)
+        let result = dockMachine.endDrag(windowFrame: unpadded, dropRegion: dropRect, displayID: displayID)
+
+        if case let .redocked(targetDisplay) = result.action, let geom = cachedGeometry, let screen {
+            platterManager.setDragInCollapsed(false, panel: panel, animateRestore: false)
+            let dockedSize = targetUnpaddedSize(for: unpadded.size, docked: true)
+            let targetUnpaddedOrigin = GGSpotlightMetrics.dockedOrigin(
+                windowSize: dockedSize,
+                sensorRect: geom.sensorRect.cgRect,
+                displayFrame: screen.frame
+            )
+            let targetUnpadded = CGRect(origin: targetUnpaddedOrigin, size: dockedSize)
+            let targetPadded = paddedFrame(of: panel, for: targetUnpadded)
+            lastDockedPaddedOrigin = targetPadded.origin
+            lastDockedUnpaddedSize = dockedSize
+            floatingTopCenter = nil
+            panel.level = GGSpotlightMetrics.dockedSpotlightLevel
+            isAdjustingFrame = true
+            ensurePanelSizeBounds(targetPadded.size, on: panel)
+            panel.setFrame(targetPadded, display: true)
+            isAdjustingFrame = false
+            panel.contentView?.needsLayout = true
+            platterManager.sync(panel: panel, docked: true, unpaddedSize: dockedSize, sensorSize: geom.sensorRect.cgRect.size)
+            let pill = topPillScreenRect(from: targetUnpadded, docked: true)
+            let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: true)
+            islandNotifiedActive = true
+            islandClient.sendState(displayID: targetDisplay, phase: .redocked, panelFrame: pill, cornerRadius: radius)
+        } else if !dockMachine.isDocked {
+            if result.didCollapseForDragIn {
+                platterManager.setDragInCollapsed(false, panel: panel, animateRestore: true)
+            }
+            floatingTopCenter = CGPoint(x: unpadded.midX, y: unpadded.maxY)
+            if cachedGeometry?.islandAvailable == true {
+                let pill = topPillScreenRect(from: unpadded, docked: false)
+                let radius = GGSpotlightMetrics.effectiveCornerRadius(for: pill.size, docked: false)
+                islandNotifiedActive = false
+                islandClient.sendState(displayID: displayID, phase: .detached, panelFrame: pill, cornerRadius: radius)
+            }
+        }
+    }
+
+    func dumpLiveState() {
+        let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+        let dir = (home as NSString).appendingPathComponent("Library/Logs/GoldenGate")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let outPath = (dir as NSString).appendingPathComponent("spotlight-dump.txt")
+
+        var lines: [String] = []
+        lines.append("=== GGSpotlight Live Dump @ \(Date()) pid=\(getpid()) ===")
+        lines.append("dockEnabled=\(dockEnabled) dockState=\(dockMachine.state) isDocked=\(dockMachine.isDocked)")
+        if let g = cachedGeometry {
+            lines.append("cachedGeometry ok=\(g.ok) avail=\(g.islandAvailable) sensor=\(g.sensorRect.cgRect) drop=\(g.dropRegion.cgRect)")
+        } else {
+            lines.append("cachedGeometry=nil")
+        }
+
+        let panel = activePanel ?? NSApp.windows.first(where: { NSStringFromClass(type(of: $0)) == "SPSpotlightPanel" })
+        guard let panel else {
+            lines.append("panel=nil (NSApp.windows count=\(NSApp.windows.count))")
+            try? (lines.joined(separator: "\n") + "\n").write(toFile: outPath, atomically: true, encoding: .utf8)
+            return
+        }
+
+        let unpadded = unpaddedFrame(of: panel)
+        let frameViewCls = panel.contentView?.superview.map { NSStringFromClass(type(of: $0)) } ?? "nil"
+        lines.append("panel=\(NSStringFromClass(type(of: panel))) styleMask=0x\(String(panel.styleMask.rawValue, radix: 16)) frameView=\(frameViewCls) visible=\(panel.isVisible) level=\(panel.level.rawValue) hasShadow=\(panel.hasShadow) appearance=\(panel.appearance?.name.rawValue ?? "nil") effective=\(panel.effectiveAppearance.name.rawValue)")
+        lines.append("  frame=\(panel.frame) unpadded=\(unpadded)")
+
+        if let content = panel.contentView {
+            lines.append("--- NSView Tree ---")
+            func dumpView(_ v: NSView, depth: Int) {
+                let pad = String(repeating: "  ", count: depth)
+                let cls = NSStringFromClass(type(of: v))
+                let id = v.identifier?.rawValue ?? "-"
+                var extra = ""
+                if v.responds(to: NSSelectorFromString("_adaptiveAppearance")),
+                   let val = v.value(forKey: "_adaptiveAppearance") {
+                    extra += " adaptive=\(val)"
+                }
+                if v.responds(to: NSSelectorFromString("cornerRadius")),
+                   let val = v.value(forKey: "cornerRadius") {
+                    extra += " r=\(val)"
+                }
+                lines.append("\(pad)\(cls) id=\(id) frame=\(v.frame) hidden=\(v.isHidden) alpha=\(v.alphaValue) flipped=\(v.isFlipped) app=\(v.effectiveAppearance.name.rawValue)\(extra)")
+                for sub in v.subviews {
+                    dumpView(sub, depth: depth + 1)
+                }
+            }
+            dumpView(content, depth: 0)
+
+            if let rootLayer = content.layer {
+                lines.append("--- CALayer Tree ---")
+                func dumpLayer(_ l: CALayer, depth: Int) {
+                    let pad = String(repeating: "  ", count: depth)
+                    let cls = NSStringFromClass(type(of: l))
+                    let fCount = l.filters?.count ?? 0
+                    let bfCount = l.backgroundFilters?.count ?? 0
+                    let fDesc = (l.filters ?? []).map { ($0 as AnyObject).description }.joined(separator: ",")
+                    let bfDesc = (l.backgroundFilters ?? []).map { ($0 as AnyObject).description }.joined(separator: ",")
+                    var filt = ""
+                    if fCount > 0 { filt += " filters=[\(fDesc)]" }
+                    if bfCount > 0 { filt += " bgFilters=[\(bfDesc)]" }
+                    if l.mask != nil { filt += " HAS_MASK" }
+                    lines.append("\(pad)\(cls) frame=\(l.frame) hidden=\(l.isHidden) op=\(l.opacity) r=\(l.cornerRadius) clip=\(l.masksToBounds)\(filt)")
+                    for sub in l.sublayers ?? [] {
+                        dumpLayer(sub, depth: depth + 1)
+                    }
+                }
+                dumpLayer(rootLayer, depth: 0)
+            }
+        }
+
+        try? (lines.joined(separator: "\n") + "\n").write(toFile: outPath, atomically: true, encoding: .utf8)
+
+        if let content = panel.contentView, content.bounds.width > 0, content.bounds.height > 0,
+           let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+            content.cacheDisplay(in: content.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                let pngPath = (dir as NSString).appendingPathComponent("spotlight-snapshot.png")
+                try? png.write(to: URL(fileURLWithPath: pngPath))
+            }
+        }
+    }
+
+    /// Automated live self-test triggered only by Darwin notify `com.goldengate.spotlight.selftest`.
+    /// Exercises open -> search query expansion -> 8 pt split check -> collapse -> detach/redock -> dismiss.
+    func runLiveSelfTest() {
+        let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+        let dir = (home as NSString).appendingPathComponent("Library/Logs/GoldenGate")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let outPath = (dir as NSString).appendingPathComponent("spotlight-selftest.txt")
+
+        var log: [String] = ["=== GGSpotlight Live SelfTest @ \(Date()) pid=\(getpid()) ==="]
+        func flush() {
+            try? (log.joined(separator: "\n") + "\n").write(toFile: outPath, atomically: true, encoding: .utf8)
+        }
+        func findView(_ root: NSView, matching: (NSView) -> Bool) -> NSView? {
+            if matching(root) { return root }
+            for sub in root.subviews {
+                if let found = findView(sub, matching: matching) { return found }
+            }
+            return nil
+        }
+
+        // Step 1: Ensure Spotlight is open
+        if let delegate = NSApp.delegate {
+            let selVis = NSSelectorFromString("spotlightIsVisible")
+            let visible: Bool = delegate.responds(to: selVis)
+                ? unsafeBitCast(class_getMethodImplementation(type(of: delegate), selVis)!, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(delegate, selVis)
+                : false
+            if !visible {
+                let selToggle = NSSelectorFromString("toggleSpotlightForScreen:")
+                if delegate.responds(to: selToggle) {
+                    unsafeBitCast(class_getMethodImplementation(type(of: delegate), selToggle)!, to: (@convention(c) (AnyObject, Selector, AnyObject?) -> Void).self)(delegate, selToggle, NSScreen.main)
+                }
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self else { return }
+            guard let panel = self.activePanel ?? NSApp.windows.first(where: { NSStringFromClass(type(of: $0)) == "SPSpotlightPanel" }),
+                  let content = panel.contentView else {
+                log.append("FAIL: no SPSpotlightPanel")
+                flush()
+                return
+            }
+
+            // Clear any pre-existing query first so STEP1 measures a true collapsed pill.
+            if let field = findView(content, matching: { NSStringFromClass(type(of: $0)).contains("SearchField") }) as? NSTextField,
+               !field.stringValue.isEmpty {
+                panel.makeFirstResponder(field)
+                field.stringValue = ""
+                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+                if let target = field.target, let action = field.action {
+                    NSApp.sendAction(action, to: target, from: field)
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self else { return }
+                let collapsedFrame = self.unpaddedFrame(of: panel)
+                let sdfHiddenCollapsed: Bool = {
+                    var hidden = true
+                    func checkL(_ l: CALayer) {
+                        let n = NSStringFromClass(type(of: l))
+                        if n.contains("SDFLayer") && l.superlayer === content.layer?.sublayers?.first {
+                            if !l.isHidden { hidden = false }
+                        }
+                        for s in l.sublayers ?? [] { checkL(s) }
+                    }
+                    if let rl = content.layer { checkL(rl) }
+                    return hidden
+                }()
+            let sensorCapView = findView(content) { $0.identifier == GGSpotlightSensorCapView.viewIdentifier }
+                let gradView = findView(content) { $0.identifier == GGSpotlightGlassGradientView.viewIdentifier }
+                let rimView = findView(content) { $0.identifier == GGSpotlightSpecularRimView.viewIdentifier }
+                let topShadWindowAttached = panel.childWindows?.contains(where: { $0.identifier == GGSpotlightShadowWindow.windowIdentifier }) ?? false
+                let lineView = findView(content) { NSStringFromClass(type(of: $0)).contains("LineView") }
+                let sensorCapMatchesDock = self.isDocked ? (sensorCapView != nil && !(sensorCapView!.isHidden)) : (sensorCapView == nil || sensorCapView!.isHidden)
+                log.append("STEP1_COLLAPSED frame=\(collapsedFrame) maxSize=\(panel.maxSize) level=\(panel.level.rawValue) docked=\(self.isDocked) sdfHidden=\(sdfHiddenCollapsed) sensorCapOk=\(sensorCapMatchesDock) gradActive=\(gradView != nil && !(gradView!.isHidden)) rimActive=\(rimView != nil && !(rimView!.isHidden)) topShadow=\(topShadWindowAttached) lineHidden=\(lineView?.isHidden ?? true)")
+                flush()
+
+                // Step 2: Type "Safari" into SearchField to trigger real Spotlight expansion
+                if let field = findView(content, matching: { NSStringFromClass(type(of: $0)).contains("SearchField") }) as? NSTextField {
+                    panel.makeFirstResponder(field)
+                    field.stringValue = "Safari"
+                    NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+                    if let target = field.target, let action = field.action {
+                        NSApp.sendAction(action, to: target, from: field)
+                    }
+                    log.append("STEP2_TYPED query=Safari")
+                } else {
+                    log.append("STEP2_TYPED_FAIL no SearchField")
+                }
+                flush()
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+                    guard let self else { return }
+                    let expFrame = self.unpaddedFrame(of: panel)
+                    let topV = findView(content) { $0.identifier == GGSpotlightPlatterManager.topPlatterID }
+                    let resV = findView(content) { $0.identifier == GGSpotlightPlatterManager.resultsPlatterID }
+                    let lineNow = findView(content) { NSStringFromClass(type(of: $0)).contains("LineView") }
+                    let gap = (topV != nil && resV != nil && !resV!.isHidden) ? (resV!.frame.minY - topV!.frame.maxY) : -1
+                    let topXDelta = abs(expFrame.midX - collapsedFrame.midX)
+                    let topYDelta = abs(expFrame.maxY - collapsedFrame.maxY)
+                    let widthAligned = (topV != nil && resV != nil) ? (abs(topV!.frame.width - resV!.frame.width) <= 0.5) : false
+                    log.append("STEP3_EXPANDED frame=\(expFrame) level=\(panel.level.rawValue) topXDelta=\(topXDelta) topYDelta=\(topYDelta) topPlatter=\(topV?.frame ?? .zero) resPlatter=\(resV?.frame ?? .zero) resHidden=\(resV?.isHidden ?? true) gap=\(gap) widthAligned=\(widthAligned) lineHidden=\(lineNow?.isHidden ?? true)")
+                    self.dumpLiveState()
+                    flush()
+
+                    // Step 3: Clear query & collapse back; verify setMaxSize:(480,56) cannot clip pill height
+                    if let field = findView(content, matching: { NSStringFromClass(type(of: $0)).contains("SearchField") }) as? NSTextField {
+                        field.stringValue = ""
+                        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+                    }
+
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                        guard let self else { return }
+                        panel.maxSize = NSSize(width: 480, height: 56)
+                        let backFrame = self.unpaddedFrame(of: panel)
+                        log.append("STEP4_COLLAPSED_BACK frame=\(backFrame) maxSizeAfter56=\(panel.maxSize) level=\(panel.level.rawValue) topXDelta=\(abs(backFrame.midX - collapsedFrame.midX)) topYDelta=\(abs(backFrame.maxY - collapsedFrame.maxY))")
+
+                        // Step 4: Dismiss Spotlight so external check can verify Dynamic Island alpha == 1
+                        if let delegate = NSApp.delegate {
+                            let selDismiss = NSSelectorFromString("dismissSpotlight")
+                            if delegate.responds(to: selDismiss) {
+                                unsafeBitCast(class_getMethodImplementation(type(of: delegate), selDismiss)!, to: (@convention(c) (AnyObject, Selector) -> Void).self)(delegate, selDismiss)
+                            }
+                        }
+
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                            guard let self else { return }
+                            log.append("STEP5_DISMISSED visible=\(panel.isVisible) isPanelActive=\(self.isPanelActive) islandNotifiedActive=\(self.islandNotifiedActive) level=\(panel.level.rawValue)")
+                            flush()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshGeometry(displayID: UInt32) -> SpotlightGeometryReply? {
+        if let reply = islandClient.queryGeometry(displayID: displayID) {
+            cachedGeometry = reply
+            return reply
+        }
+        cachedGeometry = nil
+        return nil
+    }
+
+    private static func displayID(for screen: NSScreen) -> UInt32 {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+}
+
+@_cdecl("gg_spotlight_validate_runtime")
+public func gg_spotlight_validate_runtime(_ errBuf: UnsafeMutablePointer<CChar>?, _ errCap: Int) -> Int32 {
+    if let err = GGSpotlightContracts.validate(lookup: .runtime()) {
+        if let errBuf, errCap > 0 {
+            err.withCString { cstr in
+                strncpy(errBuf, cstr, errCap - 1)
+                errBuf[errCap - 1] = 0
+            }
+        }
+        return 0
+    }
+    return 1
+}
+
+@_cdecl("gg_spotlight_can_toggle_delegate")
+public func gg_spotlight_can_toggle_delegate() -> Int32 {
+    GGSpotlightContracts.validateToggleDelegate() ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_set_dock_enabled")
+public func gg_spotlight_set_dock_enabled(_ enabled: Int32) {
+    GGSpotlightController.shared.setDockEnabled(enabled != 0)
+}
+
+@_cdecl("gg_spotlight_is_docked")
+public func gg_spotlight_is_docked() -> Int32 {
+    GGSpotlightController.shared.isDocked ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_const_width")
+public func gg_spotlight_const_width() -> Double {
+    GGSpotlightController.shared.standardWindowWidth()
+}
+
+@_cdecl("gg_spotlight_const_height_collapsed")
+public func gg_spotlight_const_height_collapsed() -> Double {
+    GGSpotlightController.shared.heightCollapsed()
+}
+
+@_cdecl("gg_spotlight_const_separator_height")
+public func gg_spotlight_const_separator_height() -> Double {
+    GGSpotlightController.shared.separatorHeight()
+}
+
+@_cdecl("gg_spotlight_const_corner_radius")
+public func gg_spotlight_const_corner_radius() -> Double {
+    GGSpotlightController.shared.windowCornerRadius()
+}
+
+@_cdecl("gg_spotlight_on_configure_panel")
+public func gg_spotlight_on_configure_panel(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.configurePanel(panel)
+}
+
+@_cdecl("gg_spotlight_adjust_incoming_frame")
+public func gg_spotlight_adjust_incoming_frame(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ x: Double,
+    _ y: Double,
+    _ w: Double,
+    _ h: Double,
+    _ outRect: UnsafeMutablePointer<NSRect>?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    guard let adjusted = GGSpotlightController.shared.adjustIncomingFrame(NSRect(x: x, y: y, width: w, height: h), for: panel) else {
+        return 0
+    }
+    outRect?.pointee = adjusted
+    return 1
+}
+
+@_cdecl("gg_spotlight_adjust_incoming_origin")
+public func gg_spotlight_adjust_incoming_origin(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ x: Double,
+    _ y: Double,
+    _ outOrigin: UnsafeMutablePointer<NSPoint>?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    guard let adjusted = GGSpotlightController.shared.adjustIncomingOrigin(NSPoint(x: x, y: y), for: panel) else {
+        return 0
+    }
+    outOrigin?.pointee = adjusted
+    return 1
+}
+
+@_cdecl("gg_spotlight_adjust_min_size")
+public func gg_spotlight_adjust_min_size(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ w: Double,
+    _ h: Double,
+    _ outSize: UnsafeMutablePointer<NSSize>?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    guard let adjusted = GGSpotlightController.shared.adjustMinSize(NSSize(width: w, height: h), for: panel) else {
+        return 0
+    }
+    outSize?.pointee = adjusted
+    return 1
+}
+
+@_cdecl("gg_spotlight_adjust_max_size")
+public func gg_spotlight_adjust_max_size(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ w: Double,
+    _ h: Double,
+    _ outSize: UnsafeMutablePointer<NSSize>?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    guard let adjusted = GGSpotlightController.shared.adjustMaxSize(NSSize(width: w, height: h), for: panel) else {
+        return 0
+    }
+    outSize?.pointee = adjusted
+    return 1
+}
+
+@_cdecl("gg_spotlight_on_frame_change")
+public func gg_spotlight_on_frame_change(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.syncFrame(for: panel)
+}
+
+@_cdecl("gg_spotlight_on_content_invalidated")
+public func gg_spotlight_on_content_invalidated(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.contentInvalidated(for: panel)
+}
+
+@_cdecl("gg_spotlight_dump_live")
+public func gg_spotlight_dump_live() {
+    GGSpotlightController.shared.dumpLiveState()
+}
+
+@_cdecl("gg_spotlight_dump_trace")
+public func gg_spotlight_dump_trace() {
+    GGSpotlightController.shared.dumpCloseTrace()
+}
+
+@_cdecl("gg_spotlight_run_selftest")
+public func gg_spotlight_run_selftest() {
+    GGSpotlightController.shared.runLiveSelfTest()
+}
+
+@_cdecl("gg_spotlight_docked_origin")
+public func gg_spotlight_docked_origin(
+    _ width: Double,
+    _ height: Double,
+    _ screenPtr: UnsafeMutableRawPointer?,
+    _ outX: UnsafeMutablePointer<Double>?,
+    _ outY: UnsafeMutablePointer<Double>?
+) -> Int32 {
+    let screen = screenPtr.map { Unmanaged<NSScreen>.fromOpaque($0).takeUnretainedValue() }
+    guard let origin = GGSpotlightController.shared.preferredDockedOrigin(for: CGSize(width: width, height: height), screen: screen) else {
+        return 0
+    }
+    outX?.pointee = Double(origin.x)
+    outY?.pointee = Double(origin.y)
+    return 1
+}
+
+@_cdecl("gg_spotlight_constrain_frame")
+public func gg_spotlight_constrain_frame(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ x: Double,
+    _ y: Double,
+    _ width: Double,
+    _ height: Double,
+    _ screenPtr: UnsafeMutableRawPointer?,
+    _ outRect: UnsafeMutablePointer<NSRect>?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    let screen = screenPtr.map { Unmanaged<NSScreen>.fromOpaque($0).takeUnretainedValue() }
+    let rect = NSRect(x: x, y: y, width: width, height: height)
+    guard let constrained = GGSpotlightController.shared.constrainedFrame(rect, panel: panel, toScreen: screen) else {
+        return 0
+    }
+    outRect?.pointee = constrained
+    return 1
+}
+
+@_cdecl("gg_spotlight_will_invoke")
+public func gg_spotlight_will_invoke(_ panelPtr: UnsafeMutableRawPointer?, _ resetPosition: Int32) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.willInvoke(panel: panel, resetPosition: resetPosition != 0)
+}
+
+@_cdecl("gg_spotlight_did_invoke")
+public func gg_spotlight_did_invoke(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.didInvoke(panel: panel)
+}
+
+public typealias GGSpotlightDeferredDismissFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
+@_cdecl("gg_spotlight_on_dismiss")
+public func gg_spotlight_on_dismiss(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.handleDismiss(for: panel)
+}
+
+@_cdecl("gg_spotlight_intercept_dismiss")
+public func gg_spotlight_intercept_dismiss(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ invokeFn: GGSpotlightDeferredDismissFn?,
+    _ cancelFn: GGSpotlightDeferredDismissFn?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    var consumed = false
+    let deferred = GGSpotlightController.shared.interceptDismiss(
+        panel: panel,
+        invoke: {
+            guard !consumed else { return }
+            consumed = true
+            invokeFn?(ctx)
+        },
+        cancel: {
+            guard !consumed else { return }
+            consumed = true
+            cancelFn?(ctx)
+        }
+    )
+    return deferred ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_on_order_out")
+public func gg_spotlight_on_order_out(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.handleOrderOut(for: panel)
+}
+
+public typealias GGSpotlightOrigOrderOutFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
+
+@_cdecl("gg_spotlight_intercept_order_out")
+public func gg_spotlight_intercept_order_out(
+    _ panelPtr: UnsafeMutableRawPointer?,
+    _ senderPtr: UnsafeMutableRawPointer?,
+    _ origFn: GGSpotlightOrigOrderOutFn?
+) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    let senderObj: AnyObject? = senderPtr.map { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() }
+    let deferred = GGSpotlightController.shared.interceptOrderOut(panel: panel) { [weak panel, senderObj] in
+        guard let panel, let origFn else { return }
+        let p = Unmanaged.passUnretained(panel).toOpaque()
+        let s = senderObj.map { Unmanaged.passUnretained($0).toOpaque() }
+        origFn(p, s)
+    }
+    return deferred ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_on_mouse_down")
+public func gg_spotlight_on_mouse_down(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.handleMouseDown(on: panel)
+}
+
+@_cdecl("gg_spotlight_on_mouse_dragged")
+public func gg_spotlight_on_mouse_dragged(_ panelPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let panelPtr else { return 0 }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    return GGSpotlightController.shared.handleMouseDragged(on: panel) ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_on_mouse_up")
+public func gg_spotlight_on_mouse_up(_ panelPtr: UnsafeMutableRawPointer?) {
+    guard let panelPtr else { return }
+    let panel = Unmanaged<NSWindow>.fromOpaque(panelPtr).takeUnretainedValue()
+    GGSpotlightController.shared.handleMouseUp(on: panel)
+}
+
+public typealias GGSpotlightTestIslandStateFn = @convention(c) (UnsafePointer<CChar>?) -> Void
+
+@_cdecl("gg_spotlight_set_test_island")
+public func gg_spotlight_set_test_island(
+    _ enabled: Int32,
+    _ sensorX: Double,
+    _ sensorY: Double,
+    _ sensorW: Double,
+    _ sensorH: Double,
+    _ stateFn: GGSpotlightTestIslandStateFn?
+) {
+    guard ProcessInfo.processInfo.environment["GG_SPOTLIGHT_TEST_HOST"] != nil else { return }
+    if enabled != 0 {
+        let sensor = CGRect(x: sensorX, y: sensorY, width: sensorW, height: sensorH)
+        let drop = GGSpotlightWire.dropRegion(sensorRect: sensor)
+        GGSpotlightController.shared.islandClient.queryGeometryOverride = { displayID in
+            SpotlightGeometryReply(
+                ok: true,
+                displayID: displayID == 0 ? 1 : displayID,
+                islandAvailable: true,
+                sensorRect: SpotlightWireRect(sensor),
+                dropRegion: SpotlightWireRect(drop),
+                showWhenIdle: true
+            )
+        }
+        GGSpotlightController.shared.islandClient.sendStateObserver = { phase in
+            phase.rawValue.withCString { cstr in
+                stateFn?(cstr)
+            }
+        }
+    } else {
+        GGSpotlightController.shared.islandClient.queryGeometryOverride = nil
+        GGSpotlightController.shared.islandClient.sendStateObserver = nil
+    }
+}

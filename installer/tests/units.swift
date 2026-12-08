@@ -48,7 +48,18 @@ enum ModelTests {
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
         check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
         check(islandEffects.count == 3 && Set(islandEffects.map(\.key)).count == 3, "all 3 Dynamic Island settings, no duplicate keys")
-        check(Set(allEffects.map(\.key)).count == 18 && Set(allEffects.map(\.prefKey)).count == 18, "all 18 settings have unique keys and prefKeys")
+        check(spotlightEffects.count == 2 && Set(spotlightEffects.map(\.key)).count == 2, "all 2 Spotlight Campo settings, no duplicate keys")
+        check(Set(allEffects.map(\.key)).count == 20 && Set(allEffects.map(\.prefKey)).count == 20, "all 20 settings have unique keys and prefKeys")
+        check(spotlightEffects.map(\.prefKey) == ["GGApp.spotlightCampo", "GGApp.spotlightDock"], "spotlight settings use exact GGApp keys")
+        check(spotlightEffects.allSatisfy(\.defaultOn), "spotlight Campo and docking are enabled by default")
+        check(!isSpotlightSubtoggleDisabled(key: "spotlightCampo", appOff: false, spotlightOn: false, islandOn: false), "spotlight master stays enabled when spotlight is off")
+        check(isSpotlightSubtoggleDisabled(key: "spotlightDock", appOff: false, spotlightOn: false, islandOn: true), "spotlight dock sub-toggle disabled when spotlight Campo is off")
+        check(isSpotlightSubtoggleDisabled(key: "spotlightDock", appOff: false, spotlightOn: true, islandOn: false), "spotlight dock sub-toggle disabled when Dynamic Island is off")
+        check(!isSpotlightSubtoggleDisabled(key: "spotlightDock", appOff: false, spotlightOn: true, islandOn: true), "spotlight dock sub-toggle enabled when spotlight and island are on")
+        check(systemInterfaceRestarts(key: "spotlightCampo") == ["com.apple.Spotlight"], "spotlightCampo restarts Spotlight")
+        check(systemInterfaceRestarts(key: "spotlightDock").isEmpty, "spotlightDock applies live without restarting system interfaces")
+        check(allEffects.allSatisfy { notifiesSpotlightSettings(key: $0.key) == ($0.key == "spotlightDock" || $0.key == "island") }, "spotlightDock and island post live spotlight settings notification")
+        check(spotlightSettingsNotificationName == "com.goldengate.spotlight.settings", "matches spotlight Darwin notification name")
         check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition"], "island settings use exact global defaults keys")
         check(!allEffects.contains { $0.key == "voiceMemosWaveform" }, "Voice Memos integration is not exposed as an app setting")
         check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition"], "showWhenIdle and timerNumericTransition are off by default among island settings")
@@ -105,6 +116,9 @@ enum ModelTests {
         check(featureDisplayName("keyboard-brightness") == "Keyboard Brightness", "keyboard brightness has a readable name")
         check(featureDisplayName("clock-alarm") == "Clock Alarms", "clock alarm has a readable name")
         check(featureDisplayName("clock-stopwatch") == "Clock Stopwatch", "clock stopwatch has a readable name")
+        check(featureDisplayName("music-recognition") == "Music Recognition (Shazam)", "music recognition has a readable name")
+        check(featureDisplayName("spotlightCampo") == "Spotlight Campo UI", "spotlightCampo reuses effect title")
+        check(featureDisplayName("spotlight-dock") == "Spotlight Dynamic Island Docking", "spotlight-dock has a readable name")
         check(featureDisplayName("facetime-call") == "FaceTime Calls", "FaceTime call has a readable name")
         check(featureDisplayName("focus-controls") == "Focus Controls", "focus controls has a readable name")
         check(featureDisplayName("futureFeature") == "Additional Feature", "unknown features never expose internal identifiers")
@@ -214,7 +228,7 @@ enum ModelTests {
             !$0.localizedTitle(.vietnamese).isEmpty &&
             !$0.localizedDetail(.vietnamese).isEmpty &&
             $0.localizedDetail(.vietnamese) != $0.detail
-        }, "all 18 effects have complete EN and VI localization")
+        }, "all 20 effects have complete EN and VI localization")
         let customEffect = Effect(key: "customUnknown", title: "Custom Title", detail: "Custom Detail", defaultOn: false)
         check(customEffect.localizedTitle(.vietnamese) == "Custom Title" && customEffect.localizedDetail(.vietnamese) == "Custom Detail",
               "unknown effect falls back to base title and detail")
@@ -231,11 +245,11 @@ enum ModelTests {
         let nonEffectFeatureKeys = [
             "sidebarIcon", "searchField", "settingsMoof", "settingsToolbarStyle", "voiceMemosWaveform", "screenRecording",
             "coordinatedGlass", "constantAccessors", "glassShaders", "highlightSuppression", "osd-hooks", "banner-window",
-            "focus", "focus-controls", "media-status", "timers", "clock-alarm", "clock-stopwatch", "facetime-call", "now-playing",
+            "focus", "focus-controls", "media-status", "timers", "clock-alarm", "clock-stopwatch", "facetime-call", "music-recognition", "now-playing",
             "now-playing-ca", "now-playing-colormatrix", "private-symbols", "display-brightness", "keyboard-brightness",
             "energy-mode", "lock-screen", "centerhud-hosting", "island-obstruction", "mission-control-policy",
             "keyline-backdrop", "client-layer-host", "menu-bar-suppression", "low-battery-notification",
-            "notification-suppression", "notification-suppression-dnd",
+            "notification-suppression", "notification-suppression-dnd", "spotlight-dock",
         ]
         check(nonEffectFeatureKeys.allSatisfy { key in
             let en = featureDisplayName(key, language: .english)

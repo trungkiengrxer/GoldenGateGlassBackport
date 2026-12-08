@@ -29,6 +29,8 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-obstructi
 $b/alarm-obstruction-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/stopwatch-tests ${here:h}/Sources/*.swift(N) $here/stopwatch-tests.swift
 $b/stopwatch-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/music-recognition-tests ${here:h}/Sources/*.swift(N) $here/music-recognition-tests.swift
+$b/music-recognition-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lockscreen-tests ${here:h}/Sources/*.swift(N) $here/lockscreen-tests.swift
 $b/lockscreen-tests
 clang -arch x86_64 -dynamiclib -framework CoreFoundation -o $b/hosting-fault.dylib $here/hosting-fault.c
@@ -41,6 +43,9 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/display-tests $
 $b/display-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/missioncontrol-tests ${here:h}/Sources/*.swift(N) $here/missioncontrol-tests.swift
 $b/missioncontrol-tests
+mkdir -p $b/spotlight-campo && cp $here/spotlight-campo-tests.swift $b/spotlight-campo/main.swift
+swiftc -target x86_64-apple-macos26.0 -O -framework Foundation -framework CoreGraphics -o $b/spotlight-campo-tests ${here:h}/Sources/SpotlightWire.swift ${here:h}/Sources/SpotlightCampoHost.swift $b/spotlight-campo/main.swift
+$b/spotlight-campo-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activity-tests ${here:h}/Sources/*.swift(N) ${here:h}/ClientKit/*.swift(N) $here/activity-tests.swift
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.ggisland.client</string></dict></plist>' > $b/activity-sandbox-Info.plist
 print '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/><key>com.apple.security.application-groups</key><array><string>group.test.ggisland</string></array></dict></plist>' > $b/activity-sandbox.ent

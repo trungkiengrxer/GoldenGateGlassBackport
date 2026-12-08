@@ -1,5 +1,5 @@
 // Hides duplicate Control Center Menu Bar status items (Timer, FaceTime, AudioVideoModule, SensorIndicators,
-// NowPlaying) while the matching feature is shown on the Dynamic Island, using AppKit's transient
+// NowPlaying, MusicRecognition) while the matching feature is shown on the Dynamic Island, using AppKit's transient
 // _setHideFromBar: flag so isVisible and NSUserDefaults visibility preferences remain untouched.
 import AppKit
 import ObjectiveC
@@ -10,6 +10,7 @@ final class MenuBarCoordinator {
     static let audioVideoAutosaveName = "AudioVideoModule"
     static let sensorIndicatorsAutosaveName = "SensorIndicators"
     static let nowPlayingAutosaveName = "NowPlaying"
+    static let musicRecognitionAutosaveName = "MusicRecognition"
 
     private typealias StatusItemsFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
     private typealias SetHideFromBarFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
@@ -32,7 +33,8 @@ final class MenuBarCoordinator {
     private(set) var enabled: Bool
 
     static func suppressedAutosaveNames(hasTimer: Bool, hasFaceTime: Bool,
-                                        hasMedia: Bool, hasNowPlaying: Bool) -> Set<String> {
+                                        hasMedia: Bool, hasNowPlaying: Bool,
+                                        hasMusicRecognition: Bool = false) -> Set<String> {
         var names: Set<String> = []
         if hasTimer {
             names.insert(timerAutosaveName)
@@ -51,6 +53,10 @@ final class MenuBarCoordinator {
         if hasNowPlaying {
             names.insert(nowPlayingAutosaveName)
             names.insert("com.apple.menuextra.now-playing")
+        }
+        if hasMusicRecognition {
+            names.insert(musicRecognitionAutosaveName)
+            names.insert("com.apple.menuextra.musicrecognition")
         }
         return names
     }

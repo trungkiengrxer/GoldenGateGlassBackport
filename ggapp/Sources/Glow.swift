@@ -2,13 +2,49 @@
 // glass buttons) and ToolbarPress.swift (AppKit toolbar platters). No SwiftUI, so it can be unit tested (tests/glow.swift).
 import AppKit
 
-/// 27 pointer parameters for small buttons (`automatic` < 120 pt -> `ultraSmall`, cursor source).
+/// 27.3 pointer parameters for FlexInteraction `automatic` (SwiftUICore 27.3 0x190b27694).
+struct GGFlexSpec {
+    let lift: Double
+    let pressResponse: Double, pressDamping: Double
+    let releaseResponse: Double, releaseDamping: Double
+    let bigGlow: Double, littleGlow: Double, dissipation: Double
+}
+
+/// 27 pointer parameters for small buttons (`automatic` max(w, h) < 120 pt -> `ultraSmall`, cursor source).
 enum GGFlexParams {
     static let lift = 2.5
     static let pressResponse = 0.262, pressDamping = 0.625      // tracking
     static let releaseResponse = 0.25, releaseDamping = 0.629   // spring
     static let bigGlow = 0.75, littleGlow = 0.2625
     static let littleGlowDissipation = 50.0
+
+    /// 27.3 FlexInteraction.Settings.init(.automatic, size:) (SwiftUICore 27.3 0x190b27694, cursor):
+    /// max(w, h) < 120 -> ultraSmall; >= 120 -> interpolate small (80) to large (160) with two factors:
+    /// tMax from max(w, h) drives glow, dissipation, and spring; tMin from min(w, h) drives lift.
+    static func automatic(size: CGSize) -> GGFlexSpec {
+        let hi = Double(max(size.width, size.height))
+        let lo = Double(min(size.width, size.height))
+        if hi < 120 {
+            return GGFlexSpec(lift: lift, pressResponse: pressResponse, pressDamping: pressDamping,
+                              releaseResponse: releaseResponse, releaseDamping: releaseDamping,
+                              bigGlow: bigGlow, littleGlow: littleGlow, dissipation: littleGlowDissipation)
+        }
+        let tMax = min(max((hi - 80) / 80, 0), 1)
+        let tMin = min(max((lo - 80) / 80, 0), 1)
+        func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+        return GGFlexSpec(
+            lift: lerp(2.25, 2.0, tMin),
+            pressResponse: lerp(0.262, 0.314, tMax), pressDamping: 0.625,
+            releaseResponse: 0.25, releaseDamping: lerp(0.375, 0.6, tMax),
+            bigGlow: lerp(0.75, 0.0, tMax), littleGlow: lerp(0.75, 0.0375, tMax),
+            dissipation: lerp(50.0, 25.0, tMax))
+    }
+
+    /// 27.3 FlexValue.applyInteraction (SwiftUICore 27.2.1 0x190c2265c): scale = (max(w, h) + lift) / max(w, h).
+    static func targetScale(size: CGSize, lift: Double) -> Double {
+        let m = Double(max(size.width, size.height))
+        return m > 0 ? (m + lift) / m : 1
+    }
 }
 
 /// Presses/releases between two frames, at their real times. A click shorter than a frame (released before the first
@@ -75,7 +111,7 @@ final class GGFlexGlow {
     private var start = CGPoint.zero
     private var dark: Bool?
     /// Parameter set (ParameterSet) of the variant: default ultraSmall pointer; menu pointer: 0 / 0.05 / 25.
-    private let bigGlow: Double, littleGlow: Double, dissipation: Double
+    private var bigGlow: Double, littleGlow: Double, dissipation: Double
     var bigOpacity: Double { Double(big.opacity) }
     var littleOpacity: Double { Double(little.opacity) }
 
@@ -102,8 +138,9 @@ final class GGFlexGlow {
         CATransaction.commit()
     }
 
-    /// Start of a press: start point (for the dissipation check) and filter per appearance.
-    func begin(at p: CGPoint, dark d: Bool) {
+    /// Start of a press: start point (for the dissipation check), optional per-size spec, and filter per appearance.
+    func begin(at p: CGPoint, dark d: Bool, spec: GGFlexSpec? = nil) {
+        if let spec { bigGlow = spec.bigGlow; littleGlow = spec.littleGlow; dissipation = spec.dissipation }
         start = p
         if littleS.value < 0.001 { posX = GGSpring(value: p.x, velocity: 0); posY = GGSpring(value: p.y, velocity: 0) }
         if dark != d {

@@ -60,6 +60,7 @@ final class GGFlexView: NSView, CoreInteractionView {
     private(set) var pressed = false
     private var displayLink: CADisplayLink?
     private var timeline = GGPressTimeline()
+    private var spec = GGFlexParams.automatic(size: .zero)
 
     required init(coreInteractions: CoreInteractionRepresentableInteractionsProxy) {
         self.coreInteractions = coreInteractions
@@ -92,7 +93,8 @@ final class GGFlexView: NSView, CoreInteractionView {
         pressed = true
         timeline.set(true, at: CACurrentMediaTime())
         point = p
-        glow.begin(at: p, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        spec = GGFlexParams.automatic(size: bounds.size)
+        glow.begin(at: p, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua, spec: spec)
         startTicking()
     }
 
@@ -113,13 +115,13 @@ final class GGFlexView: NSView, CoreInteractionView {
             pressed = false; timeline.set(false, at: CACurrentMediaTime())
         }
         let ws = NSWorkspace.shared
-        let m = min(bounds.width, bounds.height)
+        let sSpec = spec
         // Integrates by the real press/release times (GGPressTimeline): clicks shorter than a frame still get the effect.
         // Simplification: 27 turns the glow off per accessibilityReduceHighlightingEffects (absent on 26.6); Reduce Transparency stands in.
         var glowOff = false
         timeline.advance(to: CACurrentMediaTime()) { on, dt in
-            let target = on && !ws.accessibilityDisplayShouldReduceMotion && m > 0 ? (m + GGFlexParams.lift) / m : 1
-            let (r, z) = on ? (GGFlexParams.pressResponse, GGFlexParams.pressDamping) : (GGFlexParams.releaseResponse, GGFlexParams.releaseDamping)
+            let target = on && !ws.accessibilityDisplayShouldReduceMotion ? GGFlexParams.targetScale(size: bounds.size, lift: sSpec.lift) : 1
+            let (r, z) = on ? (sSpec.pressResponse, sSpec.pressDamping) : (sSpec.releaseResponse, sSpec.releaseDamping)
             scale.step(to: target, response: r, damping: z, dt: dt)
             glowOff = glow.step(on: on && !ws.accessibilityDisplayShouldReduceTransparency, at: point, dt: dt)
         }

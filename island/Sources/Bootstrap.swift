@@ -306,12 +306,18 @@ final class IslandHost {
     private var primaryDisplayID: CGDirectDisplayID = 0
     let activities: ActivityRegistry
     private var activityServer: ActivityServer?
+    private var spotlightCampoHost: SpotlightCampoHost?
+    private var campoPullDown = SpotlightPullGestureTracker()
+    private var campoPullUp = SpotlightPullGestureTracker()
+    private var activeCampoPillFrames: [CGDirectDisplayID: CGRect] = [:]
+    private var campoPullUpGlobalMonitor: Any?
     private var timerClient: TimerActivityClient?
     private var alarmClient: AlarmActivityClient?
     private var stopwatchClient: StopwatchActivityClient?
     private var alarmSlotActive = false
     private var timerSlotActive = false
     private var faceTimeClient: FaceTimeActivityClient?
+    private var musicRecognitionClient: MusicRecognitionActivityClient?
     private let lockScreenSpace = LockScreenSpace()
     private let centerHUDSpace = LockScreenSpace(target: .centerHUD)
     private let centerHUDHostingFailure = LockScreenSpace.compatibilityFailure(target: .centerHUD) ?? LockScreenSpace.compatibilityFailure()
@@ -392,6 +398,7 @@ final class IslandHost {
     private var nowPlayingPointerStartedOnControl = false
     private var pendingThrough: Bool?       // throughInert for the next passive show, set by the transition that knows it
     private var swipe = SwipeInteractionState<Passive>()
+    private var scrollPanStartY: CGFloat?
     private lazy var menuBarCoordinator: MenuBarCoordinator = {
         let failure = MenuBarCoordinator.compatibilityFailure()
         ggFeatureLog("menu-bar-suppression", failure)
@@ -492,6 +499,44 @@ final class IslandHost {
         }
         activityServer = ActivityServer(registry: activities, names: ActivityServer.defaultNames)
         if activityServer == nil { log.error("ActivityServer unavailable: client activities disabled") }
+        spotlightCampoHost = SpotlightCampoHost(
+            geometryProvider: { [weak self] requested in
+                guard let self else { return nil }
+                let id = requested == 0 ? self.primaryDisplayID : CGDirectDisplayID(requested)
+                guard let win = self.panels[id] else { return nil }
+                let m = self.displayController.metricsByDisplay[id]
+                let displayFrame = m?.displayFrame ?? win.frame
+                let sensorRect = m?.dynamicSensorFrame ?? CGRect(
+                    x: win.frame.minX + win.geometry.sensor.minX,
+                    y: win.frame.minY + win.geometry.sensor.minY,
+                    width: win.geometry.sensor.width,
+                    height: win.geometry.sensor.height
+                )
+                return SpotlightCampoHostGeometry(
+                    displayID: UInt32(id),
+                    sensorRect: sensorRect,
+                    displayFrame: displayFrame,
+                    showWhenIdle: showsIdlePill(),
+                    inertRect: win.geometry.inert.frame,
+                    hasActiveLiveActivity: win.zone != .inert
+                )
+            },
+            onStateChange: { [weak self] displayID, state in
+                guard let self else { return }
+                let cgID = CGDirectDisplayID(displayID)
+                switch state {
+                case let .active(frame, _):
+                    self.activeCampoPillFrames[cgID] = frame
+                case .draggingOut:
+                    break
+                case .idle, .preCollapse, .dropPreview:
+                    self.activeCampoPillFrames.removeValue(forKey: cgID)
+                }
+                self.syncCampoPullUpMonitor()
+                guard let win = self.panels[cgID] else { return }
+                win.setCampoState(state)
+            }
+        )
         let tc = TimerActivityClient(registry: activities, sensorHeight: p.geometry.sensor.height)
         tc.onAutoExpand = { [weak self] id in
             guard let self else { return }
@@ -524,6 +569,14 @@ final class IslandHost {
         let call = FaceTimeActivityClient(registry: activities, sensorHeight: p.geometry.sensor.height)
         call.isLocked = { [weak self] in self?.lockMode != .unlocked }
         faceTimeClient = call
+        let shazam = MusicRecognitionActivityClient(registry: activities, sensorHeight: p.geometry.sensor.height)
+        shazam.isLocked = { [weak self] in self?.lockMode != .unlocked }
+        shazam.onAutoExpand = { [weak self] id in
+            guard let self, self.lockMode == .unlocked else { return }
+            self.clientExpanded = id
+            self.render()
+        }
+        musicRecognitionClient = shazam
         let lo = LockScreenObserver(observeSystem: LockScreenSpace.compatibilityFailure() == nil)
         lockMode = lo.mode
         lo.onChange = { [weak self] mode, isDebug in self?.lockModeChanged(mode, isDebug: isDebug) }
@@ -590,9 +643,9 @@ final class IslandHost {
                 self?.directDrag(windowPoint: wp, contentPoint: cp, phase: phase, timestamp: ts)
             }
             win.onPointerMove = { [weak self] in self?.pointerMove($0) }
-            win.onScrollGesture = { [weak self] cp, phase, mom, dx, dy, inverted, ts in
-                self?.scrollGesture(contentPoint: cp, phase: phase, momentumPhase: mom, dx: dx, dy: dy,
-                                    inverted: inverted, timestamp: ts)
+            win.onScrollGesture = { [weak self] wp, cp, phase, mom, dx, dy, inverted, ts in
+                self?.scrollGesture(windowPoint: wp, contentPoint: cp, phase: phase, momentumPhase: mom,
+                                    dx: dx, dy: dy, inverted: inverted, timestamp: ts)
             }
         } else {
             win.onHover = { [weak self] in self?.hover($0, displayID: displayID) }
@@ -608,6 +661,7 @@ final class IslandHost {
     deinit {
         pressHoldWork?.cancel()
         removeOutsideClickMonitors()
+        removeCampoPullUpMonitor()
     }
 
     private func reconcileScreens() {
@@ -816,6 +870,7 @@ final class IslandHost {
             faceTimeClient?.cancelPointer()
             alarmClient?.cancelPointer()
             stopwatchClient?.cancelPointer()
+            musicRecognitionClient?.cancelPointer()
         }
         lockMode = newMode
         if !isDebug {
@@ -921,8 +976,12 @@ final class IslandHost {
         let hasMedia = !effectiveMedia.filter { !swipe.hidden.contains(.media($0)) }.isEmpty
             || visibleClients.contains { $0.replacesMicrophoneActivity || $0.bundleID == "com.apple.screencaptureui" }
         let hasNowPlaying = !swipe.hidden.contains(.nowPlaying) && presence.mode != nil
+        let hasMusicRecognition = visibleClients.contains {
+            $0.id == musicRecognitionClient?.activityID || $0.bundleID == MusicRecognitionActivityClient.bundleID
+        }
         menuBarCoordinator.sync(suppressedNames: MenuBarCoordinator.suppressedAutosaveNames(
-            hasTimer: hasTimer, hasFaceTime: hasFaceTime, hasMedia: hasMedia, hasNowPlaying: hasNowPlaying
+            hasTimer: hasTimer, hasFaceTime: hasFaceTime, hasMedia: hasMedia,
+            hasNowPlaying: hasNowPlaying, hasMusicRecognition: hasMusicRecognition
         ))
     }
 
@@ -930,6 +989,7 @@ final class IslandHost {
         syncMenuBar()
         alarmClient?.updateExpandedGeometry(panel.geometry)
         stopwatchClient?.updateExpandedGeometry(panel.geometry)
+        musicRecognitionClient?.updateExpandedGeometry(panel.geometry)
         for id in panels.keys {
             if case .focus? = displayController.controller(for: id)?.presentation { continue }
             clearFocusPresentation(displayID: id)
@@ -1305,6 +1365,7 @@ final class IslandHost {
     private func isLocalClient(_ id: String) -> Bool {
         id == timerClient?.activityID || id == alarmClient?.activityID
             || id == stopwatchClient?.activityID || id == faceTimeClient?.activityID
+            || id == musicRecognitionClient?.activityID
     }
 
     private func clientView(for a: ClientActivity, variant: ActivityVariant) -> NSView? {
@@ -1312,6 +1373,7 @@ final class IslandHost {
         if a.id == alarmClient?.activityID { return alarmClient?.view(for: variant) }
         if a.id == stopwatchClient?.activityID { return stopwatchClient?.view(for: variant) }
         if a.id == faceTimeClient?.activityID { return faceTimeClient?.view(for: variant) }
+        if a.id == musicRecognitionClient?.activityID { return musicRecognitionClient?.view(for: variant) }
         guard let s = a.surfaces[variant], s.contextID != 0, s.width > 0 else { return nil }
         let size = CGSize(width: s.width, height: s.height)
         if let existing = clientViews[a.id]?[variant], existing.contextID == s.contextID, existing.frame.size == size {
@@ -1375,6 +1437,7 @@ final class IslandHost {
             if a.id == alarmClient?.activityID { alarmClient?.setMode(mode) }
             if a.id == stopwatchClient?.activityID { stopwatchClient?.setMode(mode) }
             if a.id == faceTimeClient?.activityID { faceTimeClient?.setMode(mode) }
+            if a.id == musicRecognitionClient?.activityID { musicRecognitionClient?.setMode(mode) }
             activities.report(mode: mode, activityID: a.id)
         }
     }
@@ -1865,17 +1928,20 @@ final class IslandHost {
 
     private func swipeContext(at contentPoint: CGPoint?) -> SwipeContext<Passive> {
         let (zone, primary) = currentSwipeZoneAndPrimary
+        let onAdjunct: Bool
         let target: Passive?
         if case let .split(p, a) = shown {
-            let onAdjunct = contentPoint.flatMap { splitHit(at: $0)?.onAdjunct } ?? false
+            onAdjunct = contentPoint.flatMap { splitHit(at: $0)?.onAdjunct } ?? false
             target = splitExpansionTarget(onAdjunct: onAdjunct, primary: p, adjunct: a)
         } else {
+            onAdjunct = false
             target = primary
         }
         return SwipeContext(zone: zone, primary: target, isInteractiveControlHit: isInteractiveControlHit(at: contentPoint),
                             eligibleRaw: Set(rawPassiveElements), lockEligible: Set(lockEligiblePassiveElements),
                             isRTL: NSApp.userInterfaceLayoutDirection == .rightToLeft,
-                            isPointInsideTarget: contentPoint != nil)
+                            isPointInsideTarget: contentPoint != nil,
+                            isAdjunctTarget: onAdjunct)
     }
 
     private func pressHoldTarget(at p: CGPoint?) -> PressHoldTarget? {
@@ -1965,6 +2031,42 @@ final class IslandHost {
             lastPrimary = element
         }
         render()
+    }
+
+    private func removeCampoPullUpMonitor() {
+        if let m = campoPullUpGlobalMonitor { NSEvent.removeMonitor(m); campoPullUpGlobalMonitor = nil }
+        campoPullUp.reset()
+    }
+
+    private func syncCampoPullUpMonitor() {
+        guard !activeCampoPillFrames.isEmpty else {
+            removeCampoPullUpMonitor()
+            return
+        }
+        guard campoPullUpGlobalMonitor == nil else { return }
+        campoPullUpGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self else { return }
+            let screenPt = NSEvent.mouseLocation
+            switch event.type {
+            case .leftMouseDown:
+                if self.lockMode == .unlocked,
+                   self.activeCampoPillFrames.values.contains(where: { $0.contains(screenPt) }) {
+                    self.campoPullUp.begin(at: screenPt, mode: .hide)
+                } else {
+                    self.campoPullUp.reset()
+                }
+            case .leftMouseDragged:
+                guard self.lockMode == .unlocked else { self.campoPullUp.reset(); return }
+                if self.campoPullUp.update(to: screenPt) == .hide {
+                    self.campoPullUp.reset()
+                    DispatchQueue.main.async { SpotlightCampoHost.postSpotlightToggle() }
+                }
+            case .leftMouseUp:
+                self.campoPullUp.reset()
+            default:
+                break
+            }
+        }
     }
 
     private func removeOutsideClickMonitors() {
@@ -2073,13 +2175,43 @@ final class IslandHost {
 
     private func directDrag(windowPoint: CGPoint, contentPoint: CGPoint?, phase: IslandPanel.DragPhase, timestamp: TimeInterval) {
         if handleFocusDirectDrag(windowPoint: windowPoint, contentPoint: contentPoint, phase: phase, displayID: primaryDisplayID) { return }
+        // macOS 27.3 WindowManager.CampoSystemGesture (.show) + CenterHUDPrimaryTakeover:
+        // allow downward pull (>= 28 pt, vertically dominant) on Dynamic Island even when a Live Activity is active,
+        // while keeping click and long-press on idle/inert Island as no-op and preserving interactive controls.
+        let campoIdleOnPrimary = spotlightCampoHost?.router.state(for: UInt32(primaryDisplayID)) ?? .idle == .idle
+        switch phase {
+        case .began:
+            if lockMode == .unlocked, campoIdleOnPrimary, !isInteractiveControlHit(at: contentPoint) {
+                campoPullDown.begin(at: windowPoint, mode: .show)
+            } else {
+                campoPullDown.reset()
+            }
+        case .changed:
+            if campoPullDown.triggered { return }
+            if lockMode == .unlocked, !pressHold.hasFired, campoPullDown.update(to: windowPoint) == .show {
+                cancelPressHold()
+                swipe.cancelDirect()
+                panel.cancelPan()
+                SpotlightCampoHost.postSpotlightToggle()
+                return
+            }
+        case .ended:
+            if campoPullDown.end() {
+                cancelPressHold()
+                swipe.cancelDirect()
+                return
+            }
+        }
         switch phase {
         case .began:
             armPressHold(pressHoldTarget(at: contentPoint), at: windowPoint)
         case .changed:
             pressHold.updateMove(to: windowPoint, inside: panel.containsHit(windowPoint: windowPoint))
             if pressHold.target == nil { cancelPressHoldTimerOnly() }
-            if pressHold.hasFired { return }
+            if pressHold.hasFired {
+                campoPullDown.reset()
+                return
+            }
         case .ended:
             cancelPressHoldTimerOnly()
             if pressHold.end() {
@@ -2092,6 +2224,7 @@ final class IslandHost {
                                          timestamp: timestamp, context: swipeContext(at: contentPoint))
         switch outcome {
         case .interactive:
+            campoPullDown.reset()
             if let cp = contentPoint { drag(cp, phase) }
         case .tap:
             if let cp = contentPoint {
@@ -2099,25 +2232,32 @@ final class IslandHost {
                 drag(cp, .began)
                 if shown == before { drag(cp, .ended) }
             }
-        case .panning(let t): panel.setPan(translation: t)
+        case .panning(let t):
+            campoPullDown.reset()
+            panel.setPan(translation: t, onAdjunct: swipe.activePanOnAdjunct,
+                         pointerY: swipe.activePanStartY.map { CGFloat($0) })
         case .cancelPan: panel.cancelPan()
         case .hide, .reveal: render()
         case .none: break
         }
     }
 
-    private func scrollGesture(contentPoint: CGPoint?, phase: NSEvent.Phase, momentumPhase: NSEvent.Phase,
-                               dx: CGFloat, dy: CGFloat, inverted: Bool, timestamp: TimeInterval) {
+    private func scrollGesture(windowPoint: CGPoint, contentPoint: CGPoint?, phase: NSEvent.Phase,
+                               momentumPhase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, inverted: Bool,
+                               timestamp: TimeInterval) {
         if momentumPhase == [] {
             let isBegan = phase == .began || phase == .mayBegin
             let isEnded = phase == .ended || phase == .cancelled
             let isChanged = phase == .changed
+            if isBegan { scrollPanStartY = windowPoint.y }
+            defer { if isEnded { scrollPanStartY = nil } }
             if isBegan || isChanged || isEnded {
                 let outcome = swipe.handleScroll(isBegan: isBegan, isChanged: isChanged, isEnded: isEnded,
-                                                 dx: Double(inverted ? dx : -dx), dy: Double(dy), timestamp: timestamp,
-                                                 context: swipeContext(at: contentPoint))
+                                                 dx: Double(inverted ? dx : -dx),
+                                                 dy: Double(inverted ? dy : -dy),
+                                                 timestamp: timestamp, context: swipeContext(at: contentPoint))
                 switch outcome {
-                case .panning(let t): panel.setPan(translation: t); return
+                case .panning(let t): panel.setPan(translation: t, onAdjunct: swipe.activePanOnAdjunct, pointerY: scrollPanStartY); return
                 case .cancelPan: panel.cancelPan(); return
                 case .hide, .reveal: render(); return
                 case .interactive, .tap, .none: break
@@ -2134,6 +2274,8 @@ final class IslandHost {
            alarmClient?.handlePointer(at: p, phase: phase) == true { return }
         if case let .clientExpanded(id) = shown, id == stopwatchClient?.activityID,
            stopwatchClient?.handlePointer(at: p, phase: phase) == true { return }
+        if case let .clientExpanded(id) = shown, id == musicRecognitionClient?.activityID,
+           musicRecognitionClient?.handlePointer(at: p, phase: phase) == true { return }
         if phase != .began, avPanel.dragPointer(to: p, ended: phase == .ended) { return }
         if phase != .began, let target = clientPointerTarget {
             activities.reportPointer(activityID: target.id, variant: target.variant,

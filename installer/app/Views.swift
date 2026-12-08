@@ -326,6 +326,33 @@ struct ContentView: View {
             Text(s.dynamicIslandFooter)
                 .foregroundStyle(.secondary)
         }
+
+        Section {
+            ForEach(spotlightEffects, id: \.key) { effect in
+                Toggle(isOn: binding(for: effect)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(effect.localizedTitle(store.language))
+                        Text(effect.localizedDetail(store.language))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Text(systemInterfaceRestarts(key: effect.key).isEmpty ? s.appliesImmediately : s.needsSystemRestartNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(isSpotlightSubtoggleDisabled(
+                    key: effect.key,
+                    appOff: store.appOff,
+                    spotlightOn: store.spotlightCampoEnabled,
+                    islandOn: store.islandEnabled
+                ))
+            }
+        } header: {
+            Text(s.spotlight)
+        } footer: {
+            Text(s.spotlightFooter)
+                .foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder
@@ -620,8 +647,15 @@ private struct L10n {
     }
     var dynamicIslandFooter: String {
         vi
-            ? "Bao gồm Phát phương tiện, AirDrop, cuộc gọi FaceTime, hẹn giờ, báo thức và bấm giờ Đồng hồ, điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh và Số đếm ngược cuộn áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
-            : "Includes Now Playing, AirDrop, FaceTime calls, Clock timers, alarms and stopwatch, camera and microphone controls, screen sharing, and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately; toggling Dynamic Island requires Restart System Interfaces."
+            ? "Bao gồm Phát phương tiện, Nhận dạng nhạc (Shazam), AirDrop, cuộc gọi FaceTime, hẹn giờ, báo thức và bấm giờ Đồng hồ, điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh và Số đếm ngược cuộn áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
+            : "Includes Now Playing, Music Recognition (Shazam), AirDrop, FaceTime calls, Clock timers, alarms and stopwatch, camera and microphone controls, screen sharing, and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately; toggling Dynamic Island requires Restart System Interfaces."
+    }
+
+    var spotlight: String { "Spotlight" }
+    var spotlightFooter: String {
+        vi
+            ? "Giữ nguyên toàn bộ tính năng tìm kiếm của macOS 26. Khi tắt Dynamic Island hoặc tắt gắn đảo, Spotlight vẫn bật giao diện mới ở vị trí mặc định."
+            : "Keeps native macOS 26 Spotlight search intact. When Dynamic Island or docking is off, Spotlight keeps the new UI at its default floating position."
     }
 
     var effectsFooter: String {

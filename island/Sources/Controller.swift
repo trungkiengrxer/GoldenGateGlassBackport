@@ -311,10 +311,11 @@ struct SwipeContext<Element: SwipeHideable> {
     let lockEligible: Set<Element>
     let isRTL: Bool
     let isPointInsideTarget: Bool
+    let isAdjunctTarget: Bool
 
     init(zone: SwipeZone, primary: Element?, isInteractiveControlHit: Bool,
          eligibleRaw: Set<Element>, lockEligible: Set<Element>, isRTL: Bool,
-         isPointInsideTarget: Bool = true) {
+         isPointInsideTarget: Bool = true, isAdjunctTarget: Bool = false) {
         self.zone = zone
         self.primary = primary
         self.isInteractiveControlHit = isInteractiveControlHit
@@ -322,6 +323,7 @@ struct SwipeContext<Element: SwipeHideable> {
         self.lockEligible = lockEligible
         self.isRTL = isRTL
         self.isPointInsideTarget = isPointInsideTarget
+        self.isAdjunctTarget = isAdjunctTarget
     }
 }
 
@@ -340,6 +342,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
     enum Phase { case began, changed, ended }
 
     var hidden = HiddenLiveActivityStack<Element>()
+    private(set) var activePanOnAdjunct = false
+    var activePanStartY: Double? { startPoint.map { Double($0.y) } }
     private var tracker: PanTracker?
     private var startPoint: CGPoint?
     private var lastPoint: CGPoint?
@@ -348,6 +352,7 @@ struct SwipeInteractionState<Element: SwipeHideable> {
     private var engagedPan = false
     private var latchedPrimary: Element?
     private var latchedZone: SwipeZone?
+    private var latchedCapability: PanCapability = .none
 
     private var scrollTracker: PanTracker?
     private var scrollDelta: CGPoint = .zero
@@ -355,6 +360,7 @@ struct SwipeInteractionState<Element: SwipeHideable> {
     private var scrollActive = false
     private var scrollLatchedPrimary: Element?
     private var scrollLatchedZone: SwipeZone?
+    private var scrollLatchedCapability: PanCapability = .none
 
     mutating func cancelDirect() {
         startPoint = nil
@@ -364,6 +370,12 @@ struct SwipeInteractionState<Element: SwipeHideable> {
         engagedPan = false
         latchedPrimary = nil
         latchedZone = nil
+        latchedCapability = .none
+        activePanOnAdjunct = false
+    }
+
+    private func clampedVisualTranslation(_ vt: CGPoint, capability: PanCapability) -> CGPoint {
+        capability == .revealOnly ? CGPoint(x: max(0, vt.x), y: vt.y) : vt
     }
 
     mutating func handleDirect(phase: Phase, pointX: Double, pointY: Double, timestamp: Double,
@@ -378,15 +390,21 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             lastTime = timestamp
             latchedPrimary = context.primary
             latchedZone = context.zone
-            guard !owningInteractive else { return .interactive }
+            activePanOnAdjunct = context.isAdjunctTarget
+            guard !owningInteractive else {
+                latchedCapability = .none
+                activePanOnAdjunct = false
+                return .interactive
+            }
             let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            latchedCapability = cap
             tracker = cap == .none ? nil : PanTracker(source: .direct, isRTL: context.isRTL)
             return .none
 
         case .changed:
             if owningInteractive { return .interactive }
             guard let start = startPoint, var t = tracker else { return .none }
-            let dx = pointX - Double(start.x), dy = pointY - Double(start.y)
+            let dx = pointX - Double(start.x), dy = Double(start.y) - pointY
             let dt = max(timestamp - lastTime, 1.0 / 240.0)
             let vx = (pointX - Double(lastPoint?.x ?? start.x)) / dt
             lastPoint = CGPoint(x: pointX, y: pointY)
@@ -397,7 +415,7 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             }
             t.update(translation: CGPoint(x: dx, y: dy), velocityX: vx)
             tracker = t
-            return .panning(t.visualTranslation)
+            return .panning(clampedVisualTranslation(t.visualTranslation, capability: latchedCapability))
 
         case .ended:
             let activeZone = latchedZone ?? context.zone
@@ -413,7 +431,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             let latchedContext = SwipeContext(zone: activeZone, primary: activePrimary,
                                               isInteractiveControlHit: context.isInteractiveControlHit,
                                               eligibleRaw: context.eligibleRaw, lockEligible: context.lockEligible,
-                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget)
+                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget,
+                                              isAdjunctTarget: activePanOnAdjunct)
             return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: latchedContext)
         }
     }
@@ -429,6 +448,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             scrollLatchedPrimary = context.primary
             scrollLatchedZone = context.zone
             let cap = SwipePolicy.capability(for: context.zone, element: context.primary, hasHidden: !hidden.isEmpty)
+            scrollLatchedCapability = cap
+            activePanOnAdjunct = context.isAdjunctTarget
             scrollTracker = cap == .none ? nil : PanTracker(source: .indirect, isRTL: context.isRTL)
             return .none
         }
@@ -446,18 +467,24 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             }
             t.update(translation: scrollDelta, velocityX: vx)
             scrollTracker = t
-            return .panning(t.visualTranslation)
+            return .panning(clampedVisualTranslation(t.visualTranslation, capability: scrollLatchedCapability))
         }
         if isEnded {
             let activeZone = scrollLatchedZone ?? context.zone
             let activePrimary = scrollLatchedPrimary ?? context.primary
-            defer { scrollActive = false; scrollDelta = .zero; scrollTracker = nil; scrollLatchedPrimary = nil; scrollLatchedZone = nil }
+            let latchedAdjunct = activePanOnAdjunct
+            defer {
+                scrollActive = false; scrollDelta = .zero; scrollTracker = nil
+                scrollLatchedPrimary = nil; scrollLatchedZone = nil; scrollLatchedCapability = .none
+                activePanOnAdjunct = false
+            }
             guard scrollActive, let t = scrollTracker else { return .none }
             let cap = SwipePolicy.capability(for: activeZone, element: activePrimary, hasHidden: !hidden.isEmpty)
             let latchedContext = SwipeContext(zone: activeZone, primary: activePrimary,
                                               isInteractiveControlHit: context.isInteractiveControlHit,
                                               eligibleRaw: context.eligibleRaw, lockEligible: context.lockEligible,
-                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget)
+                                              isRTL: context.isRTL, isPointInsideTarget: context.isPointInsideTarget,
+                                              isAdjunctTarget: latchedAdjunct)
             return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: latchedContext)
         }
         return .none
