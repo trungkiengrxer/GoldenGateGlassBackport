@@ -20,7 +20,7 @@ for build in 25G72 25F71 25G342 unknown; do
         $t/Host.app/Contents/MacOS/host > $t/out 2>$t/err
     grep -q '^GGAPP:active$' $t/out && ok "build string $build does not gate activation" || bad "build string $build gated activation"
     log=$compatHome/Library/Logs/GoldenGate/ggapp.log
-    for name in flex flexGlassButton trafficLights toolbarPress pocket sidebar sidebarIcon windowCorners menuGlass appex legibility; do
+    for name in flex flexGlassButton trafficLights toolbarPress pocket sidebar sidebarIcon windowCorners menuGlass menuIcons appex legibility; do
         grep -Eq "^[0-9].* \[[0-9]+\] feature $name=on \(checks passed\)$" $log 2>/dev/null \
             && ok "$build $name checked on" || bad "$build $name not on with uniform status"
     done
@@ -86,6 +86,7 @@ grep -q '^SEARCHOVERRIDE:base$' $t/out && grep -q '^A02:66$' $t/out \
     && ok 'valid A02 installs code and real executable override together' || bad 'valid A02 did not install both changes'
 faultCase missing-sdf toolbarPress GG_FAIL_CLASS=CASDFElementLayer
 faultCase missing-menu-window menuGlass GG_FAIL_CLASS=NSPopupMenuWindow
+faultCase wrong-menu-image-encoding menuIcons GG_FAIL_ENCODING_CLASS=NSImage GG_FAIL_ENCODING_SELECTOR=_symbolName
 faultCase missing-glyph trafficLights GG_FAIL_GLYPH=WindowControls/CloseUnsaved
 # Mac Catalyst binds SwiftUI to /System/iOSSupport without NSHostingView: Catalyst QuartzCore fallback activates trafficLights.
 env GG_PREFS=$t/prefs.plist GG_HOME=$t/catalyst-wc GG_FAIL_SYMBOL='$s7SwiftUI13NSHostingViewCMn' \

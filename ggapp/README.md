@@ -10,6 +10,7 @@ A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that b
 | Toolbar press | AppKit toolbar platters grow and glow on press like 27 `NSToolbarPlatterView` (using 27.3 `max(w, h)` sizing and `small -> large` interpolation so wide platters and expanded search fields stay subtle with `BigGlow = 0`) |
 | Segmented control lens | `.selectOne` `NSSegmentedControl` selection pill slides smoothly (`spring 0.35 / 1.0`, critically damped) and lifts into a clear lensing `NSGlassEffectView` (`_variant = 14`, `spring 0.25 / 1.0`, `liquidLens` velocity stretch) during press and drag |
 | Sidebar | No floating sidebars, like AppKit 27 (`wantsFloatingAppearance`/`_hasFloatingAppearance` always NO); AppKit icons tinted with the accent color in key windows, labelColor otherwise; semibold selected row text without accent tint; SwiftUI `List(.sidebar)` icons and Catalyst sidebars like 27; optional 27 `SidebarRecipe` glass parameters (needs the GGGlass shader) |
+| Simplified menu icons | AppKit 27.3 image visibility: per-item overrides, inherited menu owners, popup preservation, 22 symbol / 33 action exceptions, executable-SDK compatibility and archived-image provenance; filters presentation without clearing model images or checkmarks |
 | Menu glass | Context/popup menus: a faint LittleGlow spot under the pointer while pressing or dragging in the menu (the 27 `menu` pointer set, no growth), via a `-[NSMenuTrackingSession handleEvent:]` hook in place of 27 `_NSFlexiglassInteractionDriver` |
 | Window corners | 27 radius: 16 pt for every titled window and sheet, 26 for alerts (26.6: 15/16/20/26 by window and toolbar style); window shape and shadow follow |
 | Glass tint slider | The 27 Liquid Glass slider in the Appearance pane of System Settings, and the system-wide transparency path behind it (`GGLegibility.dylib`) |
@@ -33,6 +34,7 @@ A dylib loaded into GUI apps on Intel macOS 26.5 through 26.x (before 27) that b
 | `Sources/SettingsSlider.swift`, `Sources/SettingsSlider.m` | the 27 Liquid Glass slider in the System Settings Appearance pane: `GlassStyleRow` (26.6 pane) returns a rebuilt 27 `GlassStylePicker(.settings)`; drag = preview, release = commit through GGLegibility |
 | `Sources/SettingsPreview.swift` | the slider preview like 27 `GlassStylePreviewView`: an Apple Park article scrolling under a glass toolbar, a scroll demo, the "Moof!" easter egg (Oak Ridge) and the Clarus image. Uses `Resources/SettingsPreview/` if present (see below) |
 | `Sources/MenuGlass.swift` | 27 interactive menu glass |
+| `Sources/MenuIcons.m` | 27.3 AppKit menu image visibility, owner policy, explicit overrides and copy/archive state |
 | `Sources/WindowCorners.m` | 27 window corner radius (replaces `-[NSThemeFrame _getCachedWindowCornerRadius]`) |
 | `Sources/AppexEnv.m` | injects the loader into extensions launched by a host app (System Settings panes) |
 | `Sources/VoiceMemosWaveform.m`, `Sources/VoiceMemosActivity.swift` | Voice Memos Live Activity: creates `RCActivityWaveformProcessor` on 26.6 and publishes the waveform, timer and stop button to `GGIsland` through the Island Activity API (`island/ClientKit/`) |
@@ -102,6 +104,7 @@ The Settings slider preview uses images and string tables from macOS 27 (Apple a
 | `GGApp.settingsMoof` | **unset by default**: like 27, the preview "Moof!" easter egg is enabled only when AKURLBag returns `enableOakRidge = true`; set on/off to force it (clear: `defaults delete -g GGApp.settingsMoof`) |
 | `GGApp.windowCorners` | 27 window corner radius |
 | `GGApp.menuGlass` | 27 interactive menu glass |
+| `GGApp.menuIcons` | **on by default**: simplified menu icons using AppKit 27.3 visibility; independent of menu glass; reopen apps after changing it |
 | `GGApp.appex` | brings ggapp into UI extensions launched by a host app (System Settings panes) |
 | `GGApp.legibility` | the 27 glass transparency path in regular apps (loads `GGLegibility.dylib`) |
 | `GGApp.appRecipes` | the app computes the glass 27 recipe for each glass and writes the real values plus a recipe code into the filter. Only effective when a GGGlass that understands the codes is running (notify state `com.goldengate.glass.abi` = 2); read at load, reopen apps after changing it |
@@ -121,6 +124,8 @@ Voice Memos owns its recording UI and stop action in GGApp. Its client opts into
 Screenshot also publishes a recording activity while `GGApp.island` is enabled. `ScreenshotState.swift` reads the process's native recording session and active toolbar countdown, and `ScreenshotActivity.swift` sends its AppKit surfaces through the existing authenticated Island Activity API. Its stop control calls the current native session; countdown cancellation resolves the native Touch Bar cancel item or the active toolbar's unique accessibility Cancel button. Unsupported native schemas produce no client activity. State, action validation and non-modal rendering regressions are maintained in `tests/screen-recording-tests.swift` and `tests/screen-recording-render-tests.swift`.
 
 ## Known limitations
+
+- Menu icons: SwiftUI 26 has no 27.3 per-item label-style visibility producer, so its image requests are preserved unless explicitly overridden. This is not full SwiftUI 27.3 parity. Custom-drawn menus and remote/Carbon/Catalyst consumers have not been verified. View-service bundle defaults are resolved only after NSApplication is running, with a main-bundle fallback on failure; explicit preferences skip the private probe. `tests/menu-icons.sh` checks the AppKit policy, copy/archive, owner precedence, default-on/off setting and `menu-icons-startup.sh` regressions without windows.
 
 - A failed contract disables its feature and any required dependents. Unknown build strings and image UUIDs alone do not disable APP. The optional toolbar style is unavailable on 26.5.x and uses its existing fallback.
 - Disabled `.glass` buttons still bounce when pressed (the `_Glass.regular` patch does not know the button state).

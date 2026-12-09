@@ -236,6 +236,7 @@ void gg_install_all(void) {
     callInstall("sidebar", "gg_sidebar_install", ggSetting(@"GGApp.sidebar"));
     callInstall("windowCorners", "gg_corners_install", ggSetting(@"GGApp.windowCorners"));
     callInstall("menuGlass", "gg_menu_glass_install", ggSetting(@"GGApp.menuGlass"));
+    callInstall("menuIcons", "gg_menu_icons_install", ggSetting(@"GGApp.menuIcons"));
     callInstall("appex", "gg_appex_env_install", ggSetting(@"GGApp.appex"));
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Appearance-Settings.extension"])
         callInstall("settingsSlider", "gg_settings_slider_install", ggSetting(@"GGApp.settingsSlider"));

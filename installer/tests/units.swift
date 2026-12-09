@@ -43,13 +43,13 @@ enum ModelTests {
               && systemInterfaceService(forExcludedName: "Spotlight.app") == "com.apple.Spotlight",
               "maps remaining system UI guards to launchd agents")
         check(systemInterfaceService(forExcludedName: "com.apple.finder") == nil, "regular app exclusion has no system restart service")
-        check(effects.count == 15 && Set(effects.map(\.key)).count == 15, "all 15 effects, no duplicate keys")
+        check(effects.count == 16 && Set(effects.map(\.key)).count == 16, "all 16 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
         check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
         check(islandEffects.count == 3 && Set(islandEffects.map(\.key)).count == 3, "all 3 Dynamic Island settings, no duplicate keys")
         check(spotlightEffects.count == 2 && Set(spotlightEffects.map(\.key)).count == 2, "all 2 Spotlight Campo settings, no duplicate keys")
-        check(Set(allEffects.map(\.key)).count == 20 && Set(allEffects.map(\.prefKey)).count == 20, "all 20 settings have unique keys and prefKeys")
+        check(allEffects.count == 21 && Set(allEffects.map(\.key)).count == 21 && Set(allEffects.map(\.prefKey)).count == 21, "all 21 settings have unique keys and prefKeys")
         check(spotlightEffects.map(\.prefKey) == ["GGApp.spotlightCampo", "GGApp.spotlightDock"], "spotlight settings use exact GGApp keys")
         check(spotlightEffects.allSatisfy(\.defaultOn), "spotlight Campo and docking are enabled by default")
         check(!isSpotlightSubtoggleDisabled(key: "spotlightCampo", appOff: false, spotlightOn: false, islandOn: false), "spotlight master stays enabled when spotlight is off")
@@ -200,9 +200,20 @@ enum ModelTests {
               "ISLAND excludes features reported only by older PID")
         check(latestFeatureStatuses([]).isEmpty && latestReportingPID([]) == nil, "missing feature reports stay unknown")
 
-        // Effect groups (4-section complete partition of all 15 effects)
+        let menuIcons = effects.first { $0.key == "menuIcons" }
+        check(menuIcons?.defaultOn == true && menuIcons?.prefKey == "GGApp.menuIcons",
+              "menu icon policy defaults on using an independent setting")
+        check(menuIcons?.localizedTitle(.english) == "Simplified Menu Icons"
+              && menuIcons?.localizedTitle(.vietnamese) == "Tinh gọn biểu tượng menu",
+              "menu icon toggle and status are localized")
+        check(systemInterfaceRestarts(key: "menuIcons").isEmpty,
+              "menu icon toggle only requires reopening apps, not restarting system interfaces")
+        check(!isEffectToggleDisabled(key: "menuIcons", appOff: false, values: ["menuGlass": false]),
+              "menu icon policy remains independent of menu glass")
+
+        // Effect groups form a complete partition.
         check(EffectGroup.allCases.count == 4, "effects are organized into 4 groups")
-        check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass"],
+        check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass", "menuIcons"],
               "Controls & Menus group matches exact keys")
         check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"],
               "Windows & Sidebars group matches exact keys")

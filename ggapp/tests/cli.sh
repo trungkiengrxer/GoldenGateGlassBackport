@@ -58,6 +58,8 @@ $tool set settingsSlider off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGA
 $tool set settingsMoof on >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.settingsMoof 2>/dev/null)" = 1 ] && ok "set settingsMoof on" || bad "set settingsMoof on"
 $tool set windowCorners off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.windowCorners 2>/dev/null)" = 0 ] && ok "set windowCorners off" || bad "set windowCorners off"
 $tool set menuGlass off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuGlass 2>/dev/null)" = 0 ] && ok "set menuGlass off" || bad "set menuGlass off"
+$tool set menuIcons off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuIcons 2>/dev/null)" = 0 ] && ok "set menuIcons off" || bad "set menuIcons off"
+$tool set menuIcons on >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuIcons 2>/dev/null)" = 1 ] && ok "set menuIcons on" || bad "set menuIcons on"
 $tool set spotlightCampo off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.spotlightCampo 2>/dev/null)" = 0 ] && ok "set spotlightCampo off" || bad "set spotlightCampo off"
 $tool set abc on >/dev/null 2>&1 && bad "set with an unknown key must fail" || ok "set with an unknown key fails"
 print "test log line" > $t/home/Library/Logs/GoldenGate/ggapp.log

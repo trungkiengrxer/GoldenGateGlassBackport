@@ -228,6 +228,7 @@ swiftc -target x86_64-apple-macos26.0 -O -I $bdir/fake -Xlinker -weak_framework 
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/sidebar_uikit $here/sidebar_uikit.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/sidebar_uikit || { cat $t/err; fail=1; }
 zsh $here/compatibility.sh || fail=1
+zsh $here/menu-icons.sh || fail=1
 zsh $here/voice-memos.sh || fail=1
 zsh $here/spotlight.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \

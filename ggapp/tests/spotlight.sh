@@ -34,6 +34,8 @@ prefs=$t/prefs.plist
 
 # 2a. Normal active run (Option 2: Dark Aqua pre-invoke, zero legacy chrome, zero layer.transform, two-platter 8 pt split)
 out=$(env GG_PREFS=$prefs GG_HOME=$t/h1 GG_SPOTLIGHT_TEST_HOST=1 SPOTLIGHT_SOLARIUM_HOST=1 "$t/spotlight-host" "$dylib" 2>/dev/null)
+[[ "$out" == *"FLOATING_FIXTURE_ISOLATED:1"* ]] \
+    && ok "runtime host: floating fixtures explicitly disable docking" || bad "floating fixture isolation" "$out"
 [[ "$out" == *"STATE:installed"* && "$out" == *"INVOKED:1"* && "$out" == *"DISMISSED:1"* && "$out" == *"LEVEL_AFTER_DISMISS:23"* ]] \
     && ok "runtime host: installs hooks, forwards completions, restores level 23 on dismiss" || bad "runtime host active" "$out"
 [[ "$out" == *"CONST_WIDTH:520.0"* && "$out" == *"CONST_SEP:8.0"* && "$out" == *"CONST_COLLAPSED:86.0"* ]] \

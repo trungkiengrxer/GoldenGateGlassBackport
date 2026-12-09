@@ -15,6 +15,12 @@ Produces `installer/build/GoldenGateGlass.pkg` (and `installer/build/Golden Gate
 
 Tests: `installer/tests/run.sh` (pure functions of ggd and the app, feature log parsing and merging, `ggd daemon --once` with fake commands, `check.sh`, `postinstall`, `uninstall.sh`; does not touch the real system). Eligibility checks read every retained 26.x SystemVersion plist in `apple-bin/`, with a matching-host fallback for the reference build. Missing `apple-bin/` prints SKIP; `GG_APPLE_BIN=<path>` selects an isolated test asset root.
 
+## Simplified menu icons
+
+In **Controls & Menus**, **Simplified Menu Icons** is enabled by default (`GGApp.menuIcons`). It applies the AppKit 27.3 menu-image policy independently of Interactive Menus. Turn it off to retain native 26.x visibility. Reopen affected apps after changing it; no system-interface restart is required.
+
+The policy preserves explicit visibility requests, popup value images, informative symbol/action exceptions and checkmarks. SwiftUI 26 image requests are preserved because its label-style visibility producer has not been backported. Custom-drawn menus are outside this hook.
+
 ## What is installed where
 
 | Path | Contents |

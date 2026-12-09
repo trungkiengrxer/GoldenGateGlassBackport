@@ -186,6 +186,15 @@ int main(int argc, const char *argv[]) {
         const char *state = stateFn ? stateFn() : "missing";
         printf("STATE:%s\n", state);
 
+        // Floating fixtures must not discover or send state to the user's live Island.
+        void (*setDockEnabled)(int) = dlsym(h, "gg_spotlight_set_dock_enabled");
+        int (*isDocked)(void) = dlsym(h, "gg_spotlight_is_docked");
+        typedef void (*SetTestIslandFn)(int32_t, double, double, double, double, void (*)(const char *));
+        SetTestIslandFn setTestIsland = (SetTestIslandFn)dlsym(h, "gg_spotlight_set_test_island");
+        if (setTestIsland) setTestIsland(0, 0, 0, 0, 0, NULL);
+        if (setDockEnabled) setDockEnabled(0);
+        printf("FLOATING_FIXTURE_ISOLATED:%d\n", setTestIsland && setDockEnabled && isDocked && !isDocked());
+
         // Verify SearchConstants overrides when installed (width=520 floating, separatorHeight=8.0, collapsedHeight=86.0)
         printf("CONST_WIDTH:%.1f\n", [_TtC17SpotlightAppMacOS15SearchConstants standardWindowWidth]);
         printf("CONST_SEP:%.1f\n", [_TtC17SpotlightAppMacOS15SearchConstants separatorHeight]);
@@ -409,10 +418,9 @@ int main(int argc, const char *argv[]) {
             printf("PANEL_SHADOW_OFF:%d\n", spPanel.hasShadow ? 0 : 1);
 
             // Round 11 docked close regression checks through compiled GGSpotlight.dylib hooks:
-            typedef void (*SetTestIslandFn)(int32_t, double, double, double, double, void (*)(const char *));
-            SetTestIslandFn setTestIsland = (SetTestIslandFn)dlsym(h, "gg_spotlight_set_test_island");
             if (setTestIsland && ![[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]) {
                 setTestIsland(1, 726.5, 941.0, 59.0, 32.0, hostOnIslandState);
+                if (setDockEnabled) setDockEnabled(1);
 
                 SPSpotlightPanel *dockPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(476, 843, 560, 170)
                                                                                   styleMask:NSWindowStyleMaskBorderless
@@ -551,6 +559,7 @@ int main(int argc, const char *argv[]) {
 
                 dockPanel.fakeVisible = NO;
                 [dockPanel orderOut:nil];
+                if (setDockEnabled) setDockEnabled(0);
                 setTestIsland(0, 0, 0, 0, 0, NULL);
 
                 // Floating close white-pill regression: floating invoke & dismiss suppress Spotlight.app's native

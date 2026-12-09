@@ -68,6 +68,7 @@ private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
     "trafficLights": ("Nút điều khiển cửa sổ", "Tạo hoạt ảnh cho các nút đóng, thu nhỏ và phóng to."),
     "toolbarPress": ("Nhấn nút thanh công cụ", "Hiển thị vệt sáng khi bạn nhấn vào nút trên thanh công cụ."),
     "menuGlass": ("Menu tương tác", "Tạo hoạt ảnh ánh kính khi bạn di chuyển qua các mục menu."),
+    "menuIcons": ("Tinh gọn biểu tượng menu", "Dùng quy tắc hiển thị biểu tượng menu của macOS 27.3, giữ lại các biểu tượng mang thông tin."),
     "sidebar": ("Thanh bên", "Áp dụng giao diện kính mới cho các thanh bên được hỗ trợ."),
     "sidebarCatalyst": ("Thanh bên Mac Catalyst", "Áp dụng giao diện thanh bên mới cho các ứng dụng Mac Catalyst được hỗ trợ."),
     "sidebarGlass": ("Kiểu kính thanh bên", "Dùng công thức kính của macOS 27 cho các thanh bên được hỗ trợ."),
@@ -96,6 +97,7 @@ let effects = [
     Effect(key: "sidebarGlass", title: "Sidebar Glass Recipe", detail: "Use the macOS 27 glass recipe for supported sidebars.", defaultOn: false),
     Effect(key: "windowCorners", title: "Window Corners", detail: "Apply the macOS 27 corner shape to supported windows.", defaultOn: true),
     Effect(key: "menuGlass", title: "Interactive Menus", detail: "Animate glass highlights as you move through menus.", defaultOn: true),
+    Effect(key: "menuIcons", title: "Simplified Menu Icons", detail: "Use macOS 27.3 menu icon visibility while keeping meaningful images.", defaultOn: true),
     Effect(key: "appex", title: "App Extensions", detail: "Extend the effects to supported app extensions.", defaultOn: true),
     Effect(key: "settingsSlider", title: "Liquid Glass Slider in System Settings", detail: "Show the glass transparency slider in System Settings.", defaultOn: true),
     Effect(key: "legibility", title: "Glass Transparency in Apps", detail: "Apply the glass transparency setting to supported apps.", defaultOn: true),
@@ -114,7 +116,7 @@ enum EffectGroup: String, CaseIterable, Identifiable {
     var effectKeys: [String] {
         switch self {
         case .controlsAndMenus:
-            return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass"]
+            return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass", "menuIcons"]
         case .windowsAndSidebars:
             return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"]
         case .transparencyAndRecipes:

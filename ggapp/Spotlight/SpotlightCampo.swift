@@ -4415,7 +4415,8 @@ public func gg_spotlight_set_test_island(
             }
         }
     } else {
-        GGSpotlightController.shared.islandClient.queryGeometryOverride = nil
+        // Disabling the synthetic Island must not reconnect this test host to the user's live session.
+        GGSpotlightController.shared.islandClient.queryGeometryOverride = { _ in nil }
         GGSpotlightController.shared.islandClient.sendStateObserver = nil
     }
 }

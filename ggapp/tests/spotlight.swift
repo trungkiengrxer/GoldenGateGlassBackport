@@ -878,6 +878,18 @@ let wireEv = SpotlightStateEvent(pid: 42, displayID: 1, phase: .draggingOut, pan
 check(decodeSpotlightWire(SpotlightStateEvent.self, from: encodeSpotlightWire(wireEv)) == wireEv,
       "SpotlightWire binary plist round-trips cleanly")
 
+// An absent synthetic Island must remain synthetic, never fall back to the user's live IPC port.
+let previousTestHost = ProcessInfo.processInfo.environment["GG_SPOTLIGHT_TEST_HOST"]
+setenv("GG_SPOTLIGHT_TEST_HOST", "1", 1)
+gg_spotlight_set_test_island(0, 0, 0, 0, 0, nil)
+let isolatedClient = GGSpotlightController.shared.islandClient
+check(isolatedClient.queryGeometryOverride != nil
+      && isolatedClient.queryGeometry(displayID: 1) == nil
+      && isolatedClient.sendState(displayID: 1, phase: .dismissed, panelFrame: .zero, cornerRadius: 0)?.ok == true,
+      "disabled synthetic Island keeps geometry and state IPC isolated from the live user session")
+if let previousTestHost { setenv("GG_SPOTLIGHT_TEST_HOST", previousTestHost, 1) }
+else { unsetenv("GG_SPOTLIGHT_TEST_HOST") }
+
 if failures == 0 {
     print("TOTAL: all passed")
     exit(0)
