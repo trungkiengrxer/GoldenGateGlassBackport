@@ -257,9 +257,10 @@ enum NativeAVSnapshot {
 /// Copy collections on their owning serial queues; never retain a Mirror across a native mutation.
 final class NativeAVSource {
     private var refreshing = false
+    private var pendingRefresh: (([AVAppState]) -> Void)?
     private(set) var failure: String?
     func refresh(_ completion: @escaping ([AVAppState]) -> Void) {
-        guard !refreshing else { return }
+        guard !refreshing else { pendingRefresh = completion; return }
         guard let delegate = NSApp?.delegate,
               let center = NativeAVSnapshot.field(delegate, "controlCenter"),
               let module = NativeAVSnapshot.field(center, "audioVideo"),
@@ -286,9 +287,13 @@ final class NativeAVSource {
                     let mic = NativeAVSnapshot.elements(state.flatMap { NativeAVSnapshot.field($0, "activeMic") })
                     let result = NativeAVSnapshot.addingSensors(apps, cameras: cameras, cameraAttributions: camera, microphoneAttributions: mic)
                     DispatchQueue.main.async {
-                        self.refreshing = false
                         self.failure = nil
                         completion(AVScreenSharingControls.refresh(result))
+                        self.refreshing = false
+                        if let pending = self.pendingRefresh {
+                            self.pendingRefresh = nil
+                            self.refresh(pending)
+                        }
                     }
                 }
             }

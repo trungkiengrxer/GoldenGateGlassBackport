@@ -56,14 +56,24 @@ extension PrivacyIndicatorMetrics {
 }
 
 /// 27.3 FluidSpring step (sub_10020ce5c family): exact damped-oscillator solution, omega0 = 2π / response,
-/// beta = dampingRatio * omega0; under-, critically and over-damped regimes. Retargeting keeps value and velocity.
+/// beta = dampingRatio * omega0; under-, critically and over-damped regimes.
 struct FluidSpring {
     var value: Double
     var velocity: Double
+    private var previousTarget: Double
 
-    mutating func step(to target: Double, response: Double, damping: Double, dt: Double) {
+    init(value: Double, velocity: Double) {
+        self.value = value
+        self.velocity = velocity
+        previousTarget = value
+    }
+
+    mutating func step(to target: Double, response: Double, damping: Double, dt: Double, impulse: Double = 0) {
         guard dt > 0 else { return }
         let w0 = 2 * Double.pi / response, beta = damping * w0, dx = value - target, e = exp(-beta * dt)
+        // 0x10020fa04..0x10020fbd8: use the last sampled target, not the presentation value or each input event.
+        if impulse > 0 { velocity -= (target - previousTarget) * w0 * w0 * impulse }
+        previousTarget = target
         if damping < 1 {
             let wd = w0 * (1 - damping * damping).squareRoot(), a = dx, b = (velocity + beta * dx) / wd
             let c = cos(wd * dt), s = sin(wd * dt)
@@ -94,12 +104,23 @@ struct Tween {
     init(_ v: Double) { spring = FluidSpring(value: v, velocity: 0); target = v }
     var value: Double { spring.value }
 
-    mutating func set(_ t: Double, response r: Double, damping d: Double) { target = t; response = r; damping = d }
+    private var impulse = 0.0
+
+    mutating func set(_ t: Double, response r: Double, damping d: Double, impulse: Double = 0) {
+        target = t
+        response = r
+        damping = d
+        self.impulse = impulse
+    }
+
+    mutating func transition(to t: Double, response: Double = Springs.transition.response) {
+        set(t, response: response, damping: Springs.transition.damping, impulse: Springs.transitionImpulse(response: response))
+    }
 
     /// Returns true when settled.
     mutating func step(_ dt: Double) -> Bool {
         if spring.settled(target: target) { spring = FluidSpring(value: target, velocity: 0); return true }
-        spring.step(to: target, response: response, damping: damping, dt: dt)
+        spring.step(to: target, response: response, damping: damping, dt: dt, impulse: impulse)
         return false
     }
 }
@@ -130,10 +151,14 @@ struct IslandAnimator {
 
     var targetFrame: CGRect { targetShape.frame }
 
-    /// Default: centerHUD.transitions.spring. Retargeting keeps value and velocity.
-    mutating func setTarget(_ s: IslandShape, response: Double = Springs.transition.response, damping: Double = Springs.transition.damping) {
+    private var impulse = 0.0
+
+    /// Defaults to centerHUD.transitions.spring. Non-transition callers supply their own impulse.
+    mutating func setTarget(_ s: IslandShape, response: Double = Springs.transition.response,
+                            damping: Double = Springs.transition.damping, impulse: Double? = nil) {
         self.response = response
         self.damping = damping
+        self.impulse = impulse ?? Springs.transitionImpulse(response: response)
         guard s != targetShape || !isSettled else { return }
         heightFloor = min(sensorHeight, current.frame.height, s.frame.height)
         targetShape = s
@@ -142,8 +167,8 @@ struct IslandAnimator {
     }
 
     mutating func step(_ dt: Double) -> IslandShape {
-        guard !isSettled else { return current }
-        for i in springs.indices { springs[i].step(to: target[i], response: response, damping: damping, dt: dt) }
+        guard !isSettled, dt > 0 else { return current }
+        for i in springs.indices { springs[i].step(to: target[i], response: response, damping: damping, dt: dt, impulse: impulse) }
         // shortcut: sensor-covering floor [I], until the 27.3 overshoot keyframe/settling sequence is fully decoded.
         if springs[3].value < heightFloor {
             springs[3].value = heightFloor
@@ -176,19 +201,24 @@ struct AdjunctMotion {
         self.content = content
         // 0x100106704 always builds the hidden layout; 0x100106c50 reuses an interrupted existing model.
         reveal = old?.reveal ?? Tween(0)
-        reveal.set(1, response: response, damping: Springs.transition.damping)
+        reveal.transition(to: 1, response: response)
         translation = old?.translation ?? Tween(Self.hiddenTranslation(content: content, primary: target, in: g))
-        translation.set(0, response: response, damping: Springs.transition.damping)
-        boundary.set(1, response: response, damping: Springs.transition.damping)
+        translation.transition(to: 0, response: response)
+        boundary.transition(to: 1, response: response)
     }
 
     /// 0x10010d65c targets the same hidden layout in the reverse direction.
     mutating func recombine(target: IslandShape, current: IslandShape, in g: IslandGeometry, response: Double) {
-        reveal.set(0, response: response, damping: Springs.transition.damping)
-        translation.set(Self.hiddenTranslation(content: content, primary: target, in: g),
-                        response: response, damping: Springs.transition.damping)
+        reveal.transition(to: 0, response: response)
+        translation.transition(to: Self.hiddenTranslation(content: content, primary: target, in: g), response: response)
         boundary = Tween(0)
-        boundary.set(1, response: response, damping: Springs.transition.damping)
+        boundary.transition(to: 1, response: response)
+    }
+
+    mutating func finish() {
+        reveal = Tween(reveal.target)
+        translation = Tween(translation.target)
+        boundary = Tween(1)
     }
 
     var recombinationProgress: Double { boundary.value }
@@ -245,9 +275,9 @@ private struct HoverSpring {
         self.active = active && metrics.scale > 1
         let c = Springs.contentInteraction
         let o = (active ? pointer.map { lean(pointer: $0, in: frame, maximum: metrics.lean) } : nil) ?? .zero
-        scale.set(active ? Double(metrics.scale) : 1, response: c.response, damping: c.damping)
-        x.set(Double(o.x), response: c.response, damping: c.damping)
-        y.set(Double(o.y), response: c.response, damping: c.damping)
+        scale.set(active ? Double(metrics.scale) : 1, response: c.response, damping: c.damping, impulse: c.retargetImpulse)
+        x.set(Double(o.x), response: c.response, damping: c.damping, impulse: c.retargetImpulse)
+        y.set(Double(o.y), response: c.response, damping: c.damping, impulse: c.retargetImpulse)
     }
 
     mutating func step(_ dt: Double) -> Bool {
@@ -310,9 +340,20 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    private var deferredPresentation: (state: IslandState, momentary: Bool, responseScale: Double?)?
+
     func setCampoState(_ state: SpotlightCampoHostState) {
         let prev = campoState
         campoState = state
+        if state == .idle, let latest = deferredPresentation {
+            deferredPresentation = nil
+            campoTakeoverCollapsing = false
+            campoCollapseBoundary = Tween(1)
+            present(latest.state, momentary: latest.momentary, responseScale: latest.responseScale)
+            front.scale.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
+            fade.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
+            return
+        }
         let rest = layout(shown).target
         let dir = SpotlightCampoPanelPolicy.directive(
             for: state,
@@ -341,6 +382,13 @@ final class IslandPanel: NSPanel {
             // Springs.transition (0.75/0.3843) until Springs.collisionProgress (0.9668, ~200 ms)
             // instead of snapping to the camera hole in 1 frame.
             if case .active = state {
+                if let leg = pending {
+                    // Already moving toward inert: transfer the running boundary, not a fresh spring.
+                    deferredPresentation = (leg.state, leg.momentary, leg.responseScale)
+                    pending = nil
+                    campoCollapseBoundary = leg.boundary
+                    campoTakeoverCollapsing = true
+                }
                 if campoTakeoverCollapsing {
                     // Preserve in-progress ToInert collapse across follow-up .frameChanged updates.
                     wake()
@@ -356,7 +404,7 @@ final class IslandPanel: NSPanel {
                     let t = Springs.transition
                     campoTakeoverCollapsing = true
                     campoCollapseBoundary = Tween(0)
-                    campoCollapseBoundary.set(1, response: t.response, damping: t.damping)
+                    campoCollapseBoundary.transition(to: 1)
                     primaryHover = HoverSpring()
                     adjHover = HoverSpring()
                     let current = animator.current
@@ -395,7 +443,7 @@ final class IslandPanel: NSPanel {
         switch state {
         case .preCollapse, .dropPreview:
             animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
-                               response: 0.4, damping: 0.7)
+                               response: 0.4, damping: 0.7, impulse: 0)
             keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
             wake()
         case .idle:
@@ -428,6 +476,7 @@ final class IslandPanel: NSPanel {
                         fade = Tween(0)
                         fade.set(1, response: t.response, damping: t.damping)
                         if let adjView = shown.adjunctView {
+                            if let previous = adjunct?.view, previous !== adjView { previous.removeFromSuperview() }
                             adjunct = nil
                             pendingAdjunct = nil
                             divide(adjView, primary: rest, current: animator.current, response: t.response)
@@ -439,7 +488,7 @@ final class IslandPanel: NSPanel {
             } else {
                 if prev != .idle {
                     animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
-                                       response: 0.4, damping: 0.7)
+                                       response: 0.4, damping: 0.7, impulse: 0)
                     shadowAlpha.set(Double(zone.shadow.opacity), response: 0.4, damping: 0.7)
                 }
                 keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
@@ -473,6 +522,9 @@ final class IslandPanel: NSPanel {
     private var front = ContentLayer(), back = ContentLayer()   // front: incoming, back: outgoing
     private var animator: IslandAnimator
     private var fade = Tween(1)
+    var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    private var outgoingFade = Tween(0)
+    private(set) var awaitingArrival = false
     private var primaryHover = HoverSpring(), adjHover = HoverSpring()
     private var panX = Tween(0), panY = Tween(0)
     private var panOnAdjunct = false
@@ -480,6 +532,23 @@ final class IslandPanel: NSPanel {
     private var keyLineAlpha = Tween(0), shadowAlpha = Tween(0)
     private var campoState: SpotlightCampoHostState = .idle
     private var campoTakeoverCollapsing = false
+    var onCampoReady: (() -> Void)?
+    var hasCampoActivity: Bool {
+        if let deferredPresentation {
+            if case .inert = deferredPresentation.state { return false }
+            return true
+        }
+        return zone != .inert || pending != nil
+    }
+    var isCampoReady: Bool { campoOwnsPrimary && !campoTakeoverCollapsing }
+    var isContentCovered: Bool {
+        if pending != nil { return true }
+        switch campoState {
+        case .active, .draggingOut, .dropPreview: return true
+        case .idle, .preCollapse: return false
+        }
+    }
+    var onContentRevealed: (() -> Void)?
     private var campoCollapseBoundary = Tween(1)
     /// User hide when idle (IdleHide): whether the black fill is hidden or hiding, and the time since that last changed.
     private var hidden = false, hideTime = IdleHide.duration
@@ -638,7 +707,9 @@ final class IslandPanel: NSPanel {
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
+            self?.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             self?.refreshPrivacyIndicatorStyle()
+            self?.wake()
         }
         hidden = idleHidden(.inert, showWhenIdle: showsIdlePill(), settled: true)
         render(animator.current)
@@ -649,6 +720,11 @@ final class IslandPanel: NSPanel {
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
+    }
+
+    func retireDisplay() {
+        link.invalidate()
+        orderOut(nil)
     }
 
     /// Updates frame, geometry, filter scale, and indicator density when display resolution/arrangement changes.
@@ -672,7 +748,11 @@ final class IslandPanel: NSPanel {
         if let c = geometry.privacyIndicatorCenter {
             privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY)
         }
-        relayout()
+        if case .expanded = zone, !isContentCovered {
+            let target = layout(shown).target
+            animator = IslandAnimator(target, sensorHeight: g.sensor.height)
+            render(target)
+        } else { relayout() }
         onObstructionChange?()
     }
 
@@ -701,10 +781,12 @@ final class IslandPanel: NSPanel {
     /// { from, to, waypoint }): collapse to the inert pill, then grow into `state` once the collapse passes
     /// Springs.collisionProgress [V mode and value, I when the resolver picks it: a different primary element].
     func show(_ state: IslandState, momentary: Bool = false, throughInert: Bool, responseScale: Double? = nil) {
-        guard throughInert, zone != .inert else { return show(state, momentary: momentary, responseScale: responseScale) }
+        guard throughInert, !reduceMotion, zone != .inert, !campoTakeoverCollapsing, !campoOwnsPrimary else {
+            return show(state, momentary: momentary, responseScale: responseScale)
+        }
         present(.inert, momentary: false, responseScale: nil)
         var boundary = Tween(0)
-        boundary.set(1, response: Springs.transition.response, damping: Springs.transition.damping)
+        boundary.transition(to: 1)
         pending = (state, momentary, responseScale, boundary)
     }
 
@@ -742,13 +824,24 @@ final class IslandPanel: NSPanel {
 
     private func present(_ state: IslandState, momentary: Bool, responseScale: Double?) {
         pending = nil
+        if campoTakeoverCollapsing || campoOwnsPrimary {
+            // Do not swap either container during the host's collapse. Last writer wins, including .inert.
+            deferredPresentation = (state, momentary, responseScale)
+            return
+        }
+        let defaultScale: Double
+        if case .expanded(let old, _, _, _, _) = shown,
+           case .expanded(let new, _, _, _, _) = state, old !== new {
+            defaultScale = Springs.expandedReplacementResponseScale
+        } else {
+            defaultScale = momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale
+        }
         shown = state
         let (target, views, z) = layout(state)
         zone = z
         if case .expanded(let t) = zone { expandedType = t } else { expandedType = nil }
         let t = Springs.transition
-        let scale = responseScale ?? (momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale)
-        let response = t.response * scale
+        let response = t.response * (responseScale ?? defaultScale)
         panOnAdjunct = false
         panPointerY = nil
         panX.set(0, response: response, damping: t.damping)
@@ -756,17 +849,10 @@ final class IslandPanel: NSPanel {
         let s = zone.shadow
         background.shadowRadius = s.radius
         background.shadowOffset = CGSize(width: 0, height: -s.offsetY)
-        if campoOwnsPrimary {
-            shadowAlpha = Tween(0)
-            keyLineAlpha = Tween(0)
-            hidden = false
-            hideTime = IdleHide.duration
-        } else {
-            shadowAlpha.set(Double(s.opacity), response: response, damping: t.damping)
-            let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
-            keyLineAlpha.set(keyLineOpacity(zone), response: k.response, damping: k.damping)
-            setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
-        }
+        shadowAlpha.set(Double(s.opacity), response: response, damping: t.damping)
+        let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
+        keyLineAlpha.set(keyLineOpacity(zone), response: k.response, damping: k.damping)
+        setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
 
         // Content choreography (sub_10011a8a8, island-re): the new item is set at once to blur 16.666, opacity 0 and
         // scale min(old / new) (sub_10011c0c8), then springs to blur 0, opacity 1, identity on the transition spring;
@@ -776,6 +862,9 @@ final class IslandPanel: NSPanel {
             incoming = views   // same views: new anchors only, no swap, blur, fade or entry scale
         } else {
             for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
+            // Retargeting the new item (e.g. Campo collapse) must not fade its predecessor back in.
+            outgoingFade = Tween(min(max(fade.value, 0), 1))
+            outgoingFade.set(0, response: response, damping: t.damping)
             outgoing = incoming
             incoming = views
             swap(&front, &back)   // the old front keeps its views and becomes the outgoing container
@@ -793,14 +882,9 @@ final class IslandPanel: NSPanel {
             fade = Tween(0)
             fade.set(1, response: response, damping: t.damping)
         }
+        awaitingArrival = momentary && fade.value < 1
         let current = animator.current, targetChanged = target.frame != animator.targetFrame
-        if campoOwnsPrimary {
-            animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
-        } else if campoTakeoverCollapsing {
-            animator.setTarget(geometry.inert, response: t.response, damping: t.damping)
-        } else {
-            animator.setTarget(target, response: response, damping: t.damping)
-        }
+        animator.setTarget(target, response: response, damping: t.damping)
         if let view = state.adjunctView { divide(view, primary: target, current: current, response: response) }
         else {
             pendingAdjunct = nil
@@ -816,7 +900,7 @@ final class IslandPanel: NSPanel {
     /// the same view stays steady or reverses an interrupted recombination [I spring interpolation].
     private func divide(_ view: NSView, primary: IslandShape, current: IslandShape, response: Double) {
         let t = Springs.transition, same = adjunct?.view === view
-        if same, adjunct?.leaving == false {
+        if same, adjunct?.leaving == false, adjunct?.motion.content == view.frame.size {
             pendingAdjunct = nil
             return
         }
@@ -857,7 +941,7 @@ final class IslandPanel: NSPanel {
         let l = geometry.expanded(content: size, type: nil, preference: .systemBanner)   // slider only
         followsShape = true
         let c = Springs.contentInteraction
-        animator.setTarget(l.shape, response: c.response, damping: c.damping)
+        animator.setTarget(l.shape, response: c.response, damping: c.damping, impulse: c.retargetImpulse)
         wake()
     }
 
@@ -865,6 +949,7 @@ final class IslandPanel: NSPanel {
     /// .shown) at the sensor's maxX + 6 and widens the inert pill and minimal views around it (27.3 MenuBarAgent). An
     /// empty set keeps the dot PrivacyIndicatorMetrics.exitHold, then fades it and shrinks to the indicator-free shape.
     func setPrivacyIndicators(_ kinds: Set<PrivacyIndicatorKind>) {
+        if kinds.isEmpty && (privacyExit != nil || privacyFadingOut) { return }
         privacyExit?.cancel()
         privacyExit = nil
         guard let kind = PrivacyIndicatorKind.shown(in: kinds) else {
@@ -959,8 +1044,8 @@ final class IslandPanel: NSPanel {
         let s = PanMetrics.trackingSpring
         panOnAdjunct = onAdjunct
         panPointerY = pointerY
-        panX.set(Double(translation.x), response: s.response, damping: s.damping)
-        panY.set(Double(translation.y), response: s.response, damping: s.damping)
+        panX.set(Double(translation.x), response: s.response, damping: s.damping, impulse: s.retargetImpulse)
+        panY.set(Double(translation.y), response: s.response, damping: s.damping, impulse: s.retargetImpulse)
         wake()
     }
 
@@ -1009,7 +1094,7 @@ final class IslandPanel: NSPanel {
     }
 
     private func wake() {
-        lastTimestamp = nil
+        if link.isPaused { lastTimestamp = nil }
         link.isPaused = false
     }
 
@@ -1040,16 +1125,48 @@ final class IslandPanel: NSPanel {
         advance(dt: dt)
     }
 
+    /// Resolve spatial transitions in one frame, preserving direct manipulation and normal completion callbacks.
+    private func finishReducedMotion() {
+        if let p = pending { show(p.state, momentary: p.momentary, responseScale: p.responseScale) }
+        if campoTakeoverCollapsing { campoCollapseBoundary = Tween(1) }
+        animator = IslandAnimator(animator.targetShape, sensorHeight: geometry.sensor.height)
+        primaryHover = HoverSpring()
+        adjHover = HoverSpring()
+        panX = Tween(panX.target)
+        panY = Tween(panY.target)
+        fade = Tween(fade.target)
+        outgoingFade = Tween(0)
+        front.scale = Tween(front.scale.target)
+        back.scale = Tween(back.scale.target)
+        keyLineAlpha = Tween(keyLineAlpha.target)
+        shadowAlpha = Tween(shadowAlpha.target)
+        mitosisProgress = Tween(1)
+        if let next = pendingAdjunct {
+            if let view = adjunct?.view, view.superview === island { view.removeFromSuperview() }
+            adjunct = nil
+            divide(next.view, primary: animator.current, current: animator.current, response: next.response)
+        }
+        if var a = adjunct {
+            a.motion.finish()
+            a.fade = Tween(a.fade.target)
+            adjunct = a
+        }
+    }
+
     /// Advances panel springs by `dt` seconds and renders one frame.
     func advance(dt: Double) {
+        let revealing = reduceMotion && pending != nil
+        if reduceMotion { finishReducedMotion() }
         let shape = animator.step(dt)
         if var p = pending {
             _ = p.boundary.step(dt)
             pending = p
             if p.boundary.value >= Springs.collisionProgress {
                 show(p.state, momentary: p.momentary, responseScale: p.responseScale)
+                onContentRevealed?()
             }
         }
+        let wasWaiting = campoTakeoverCollapsing
         if campoTakeoverCollapsing {
             _ = campoCollapseBoundary.step(dt)
             if campoCollapseBoundary.value >= Springs.collisionProgress {
@@ -1063,11 +1180,11 @@ final class IslandPanel: NSPanel {
         if campoState == .idle {
             setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: animator.isSettled))
         }
-        hideTime = min(hideTime + dt, IdleHide.duration)
+        hideTime = reduceMotion ? IdleHide.duration : min(hideTime + dt, IdleHide.duration)
         let tweens = [fade.step(dt), primaryHover.step(dt), adjHover.step(dt),
                       panX.step(dt), panY.step(dt), keyLineAlpha.step(dt), shadowAlpha.step(dt),
                       front.scale.step(dt), back.scale.step(dt), mitosisProgress.step(dt),
-                      hideTime >= IdleHide.duration]
+                      hideTime >= IdleHide.duration, outgoingFade.step(dt)]
         var adjunctSettled = true
         if var a = adjunct {
             let moved = a.motion.step(dt, primary: shape, in: geometry)
@@ -1095,7 +1212,13 @@ final class IslandPanel: NSPanel {
             panPointerY = nil
         }
         render(shape)
-        if !campoTakeoverCollapsing && animator.isSettled && !tweens.contains(false) && adjunctSettled {
+        // Use the first arrival at 1.0 (CenterHUD transitions.timeoutStartProgress), not spring settlement.
+        if (revealing || awaitingArrival) && !isContentCovered && fade.value >= 1 {
+            awaitingArrival = false
+            onContentRevealed?()
+        }
+        if wasWaiting && isCampoReady { onCampoReady?() }
+        if pending == nil && !campoTakeoverCollapsing && animator.isSettled && !tweens.contains(false) && adjunctSettled {
             for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
             outgoing = []
             link.isPaused = true
@@ -1123,7 +1246,8 @@ final class IslandPanel: NSPanel {
         var fill = f == (1, 1) ? path
             : islandPath(IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2))
         // Adjunct capsule: keeps interContainerPadding past primary's hovered & panned trailing edge, with its own hover transform.
-        let adj = campoOwnsPrimary ? nil : layoutShapes.adjunct
+        let hideAdjunct = campoOwnsPrimary || campoState == .dropPreview
+        let adj = hideAdjunct ? nil : layoutShapes.adjunct
         var hit = path
         if let adj {
             let both = CGMutablePath(), adjPath = islandPath(adj)
@@ -1177,8 +1301,8 @@ final class IslandPanel: NSPanel {
         keyLineGroup.opacity = campoOwnsPrimary ? 0
             : (joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
                ? 0 : Float(min(max(keyLineAlpha.value, 0), 1)))
-        island.hitPath = (hidden || campoState != .idle) ? nil : hit   // hidden or Campo-yielded island takes no clicks or hover
-        if campoOwnsPrimary, let a = adjunct, a.view.superview === island {
+        island.hitPath = (hidden || pending != nil || campoState != .idle) ? nil : hit   // hidden or Campo-yielded island takes no clicks or hover
+        if hideAdjunct, let a = adjunct, a.view.superview === island {
             a.view.alphaValue = 0
         } else if let a = adjunct, let adj, a.view.superview === island {
             let s = a.view.bounds.size, p = min(max(a.fade.value, 0), 1)
@@ -1207,7 +1331,9 @@ final class IslandPanel: NSPanel {
         let campoContentScale = (campoState == .idle || campoState == .preCollapse || campoTakeoverCollapsing) ? 1.0 : 0.0
         let rawFade = min(max(fade.value, 0), 1)
         place(incoming, panLocal.frame, alpha: rawFade * campoContentScale, followShape: followsShape, extraBlur: panBlur)
-        place(outgoing, panLocal.frame, alpha: (1 - rawFade) * campoContentScale, followShape: false, extraBlur: panBlur)
+        // A view can already have moved to the new primary or adjunct during a split role change.
+        outgoing.removeAll { $0.0.superview !== back.view }
+        place(outgoing, panLocal.frame, alpha: min(max(outgoingFade.value, 0), 1) * campoContentScale, followShape: false, extraBlur: panBlur)
         CATransaction.commit()
     }
 
@@ -1227,6 +1353,14 @@ final class IslandPanel: NSPanel {
             v.wantsLayer = true
             v.layer?.filters = blur > 0.05 ? [CIFilter(name: "CIGaussianBlur", parameters: ["inputRadius": blur])!] : nil
         }
+    }
+
+    /// Hit the full animated capsule, not just the (often much smaller) icon inside it.
+    func containsAdjunct(contentPoint p: CGPoint) -> Bool {
+        guard !isContentCovered, let primary = incoming.first?.0, let a = adjunct, !a.leaving,
+              a.view === shown.adjunctView, let shape = splitShapes(for: animator.current).adjunct else { return false }
+        let local = primary.isFlipped ? p : CGPoint(x: p.x, y: primary.bounds.height - p.y)
+        return islandPath(shape).contains(island.convert(local, from: primary))
     }
 
     func containsHit(windowPoint: NSPoint) -> Bool {

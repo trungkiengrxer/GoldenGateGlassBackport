@@ -11,6 +11,14 @@ struct NowPlayingInfo: Equatable {
     var rate: Double
     var timestamp: Date
     var artwork: Data?
+    fileprivate var contentID: String?
+    fileprivate var uniqueID: UInt64?
+
+    func matchesItem(_ other: NowPlayingInfo) -> Bool {
+        if let contentID, let next = other.contentID, contentID != next { return false }
+        if let uniqueID, let next = other.uniqueID, uniqueID != next { return false }
+        return title == other.title && artist == other.artist && (title != nil || artist != nil)
+    }
 
     /// kMRMediaRemoteNowPlayingInfo* keys (the CFString values equal the symbol names). nil without title and artist.
     init?(mediaRemote d: [String: Any], now: Date = Date()) {
@@ -19,6 +27,9 @@ struct NowPlayingInfo: Equatable {
         guard title != nil || artist != nil else { return nil }
         self.init(title: title, artist: artist, duration: value("Duration"), elapsed: value("ElapsedTime") ?? 0,
                   rate: value("PlaybackRate") ?? 0, timestamp: value("Timestamp") ?? now, artwork: value("ArtworkData"))
+        if let id: String = value("ContentItemIdentifier"), !id.isEmpty { contentID = id }
+        if let id: NSNumber = value("UniqueIdentifier"), CFGetTypeID(id) != CFBooleanGetTypeID(),
+           let number = UInt64(id.stringValue), number != 0 { uniqueID = number }
     }
 
     init(title: String?, artist: String?, duration: Double?, elapsed: Double, rate: Double, timestamp: Date, artwork: Data?) {
@@ -87,7 +98,18 @@ struct NowPlayingPresence {
     }
 }
 
-enum NowPlayingCommand: UInt32 { case play = 0, pause = 1, togglePlayPause = 2, nextTrack = 4, previousTrack = 5 }   // MRCommand
+enum NowPlayingCommand: UInt32 {
+    case play = 0, pause = 1, togglePlayPause = 2, nextTrack = 4, previousTrack = 5
+    case skipForward = 17, skipBackward = 18
+
+    var skipAction: Self? {
+        switch self {
+        case .previousTrack: return .skipBackward
+        case .nextTrack: return .skipForward
+        default: return nil
+        }
+    }
+}
 
 /// MediaRemote.framework entry points, resolved once. nil when the framework or a symbol is missing.
 final class MediaRemote {
@@ -117,6 +139,15 @@ final class MediaRemote {
 
     let register: Register, getInfo: GetInfo, getPlaying: GetPlaying, getPID: GetPID, send: Send
     let setElapsedTime: SetElapsed?   // optional: Now Playing still works without seeking
+    typealias GetCommands = @convention(c) (DispatchQueue, @escaping @convention(block) (CFArray?) -> Void) -> Void
+    typealias CommandID = @convention(c) (AnyObject) -> UInt32
+    typealias Enabled = @convention(c) (AnyObject) -> DarwinBoolean
+    typealias CopyOptions = @convention(c) (AnyObject) -> Unmanaged<CFDictionary>?
+    let getCommands: GetCommands?
+    let commandID: CommandID?
+    let enabled: Enabled?
+    let copyOptions: CopyOptions?
+    let preferredKey: String?, intervalKey: String?, skipOption: String?
     let notifications: [Notification.Name]
 
     private init?() {
@@ -136,7 +167,34 @@ final class MediaRemote {
               let n3 = name("kMRMediaRemoteNowPlayingApplicationDidChangeNotification") else { return nil }
         register = r; getInfo = i; getPlaying = p; getPID = d; send = s
         setElapsedTime = fn("MRMediaRemoteSetElapsedTime", SetElapsed.self)
-        notifications = [n1, n2, n3]
+        getCommands = fn("MRMediaRemoteGetSupportedCommands", GetCommands.self)
+        commandID = fn("MRMediaRemoteCommandInfoGetCommand", CommandID.self)
+        enabled = fn("MRMediaRemoteCommandInfoGetEnabled", Enabled.self)
+        copyOptions = fn("MRMediaRemoteCommandInfoCopyOptions", CopyOptions.self)
+        preferredKey = name("kMRMediaRemoteCommandInfoPreferredIntervalsKey")?.rawValue
+        intervalKey = name("kMRMediaRemoteCommandInfoSkipInterval")?.rawValue
+        skipOption = name("kMRMediaRemoteOptionSkipInterval")?.rawValue
+        notifications = [n1, n2, n3, name("kMRMediaRemoteSupportedCommandsDidChangeNotification")].compactMap { $0 }
+    }
+
+    // 27.3 NowPlayingUI 0x2a165e510/5d8 reads each direction's preferred interval separately.
+    func skipIntervals(_ commands: CFArray?) -> [NowPlayingCommand: Double] {
+        guard let commandID, let enabled, let copyOptions, skipOption != nil,
+              let type = NSClassFromString("MRCommandInfo"), let items = commands as? [NSObject] else { return [:] }
+        var result: [NowPlayingCommand: Double] = [:]
+        for item in items where item.isKind(of: type) {
+            guard let command = NowPlayingCommand(rawValue: commandID(item)),
+                  command == .skipBackward || command == .skipForward, enabled(item).boolValue,
+                  let options = copyOptions(item)?.takeRetainedValue() as? [String: Any] else { continue }
+            let preferred = preferredKey.flatMap { options[$0] as? [Any] } ?? []
+            let fallback = intervalKey.flatMap { options[$0] }
+            for case let value as NSNumber in preferred + [fallback].compactMap({ $0 }) {
+                guard CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite, value.doubleValue > 0 else { continue }
+                result[command] = value.doubleValue
+                break
+            }
+        }
+        return result
     }
 }
 
@@ -146,6 +204,8 @@ final class NowPlayingSource {
         var info: NowPlayingInfo?
         var isPlaying = false
         var bundleID: String?
+        var skipIntervals: [NowPlayingCommand: Double] = [:]
+        var playerPID: Int32 = 0
     }
 
     private(set) var state = State()
@@ -166,17 +226,16 @@ final class NowPlayingSource {
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
-    /// Resolves incoming MediaRemote fields against previous state; carries artwork across only for the same track & app.
+    /// Keep artwork and transport choices only while refreshing the same item.
     static func resolveState(info: NowPlayingInfo?, isPlaying: Bool, bundleID: String?, previous: State) -> State {
-        var resolved = info
-        if var cur = resolved, cur.artwork == nil,
-           let old = previous.info, bundleID == previous.bundleID,
-           cur.title == old.title, cur.artist == old.artist,
-           cur.title != nil || cur.artist != nil {
-            cur.artwork = old.artwork
-            resolved = cur
+        var resolved = State(info: info, isPlaying: isPlaying, bundleID: bundleID)
+        if let cur = info, let old = previous.info, bundleID == previous.bundleID, cur.matchesItem(old) {
+            resolved.info?.contentID = cur.contentID ?? old.contentID
+            resolved.info?.uniqueID = cur.uniqueID ?? old.uniqueID
+            if cur.artwork == nil { resolved.info?.artwork = old.artwork }
+            resolved.skipIntervals = previous.skipIntervals
         }
-        return State(info: resolved, isPlaying: isPlaying, bundleID: bundleID)
+        return resolved
     }
 
     func refresh() {
@@ -190,17 +249,34 @@ final class NowPlayingSource {
                 self.mr.getPID(.main) { [weak self] pid in
                     guard let self, self.generation == gen else { return }
                     let bundle = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier : nil
-                    let s = Self.resolveState(info: info, isPlaying: playing.boolValue, bundleID: bundle, previous: self.state)
-                    guard s != self.state else { return }
-                    self.state = s
-                    self.onChange?(s)
+                    let previous = pid > 0 && pid == self.state.playerPID ? self.state : State()
+                    var s = Self.resolveState(info: info, isPlaying: playing.boolValue, bundleID: bundle, previous: previous)
+                    s.playerPID = pid
+                    if s != self.state {
+                        self.state = s
+                        self.onChange?(s)
+                    }
+                    guard self.generation == gen, info != nil, pid > 0 else { return }
+                    self.mr.getCommands?(.main) { [weak self] commands in
+                        guard let self, self.generation == gen else { return }
+                        let intervals = self.mr.skipIntervals(commands)
+                        guard intervals != self.state.skipIntervals else { return }
+                        self.state.skipIntervals = intervals
+                        self.onChange?(self.state)
+                    }
                 }
             }
         }
     }
 
     @discardableResult
-    func send(_ c: NowPlayingCommand) -> Bool { mr.send(c.rawValue, nil).boolValue }
+    func send(_ c: NowPlayingCommand) -> Bool {
+        if c == .skipForward || c == .skipBackward {
+            guard let key = mr.skipOption, let seconds = state.skipIntervals[c], seconds.isFinite, seconds > 0 else { return false }
+            return mr.send(c.rawValue, [key: seconds] as CFDictionary).boolValue
+        }
+        return mr.send(c.rawValue, nil).boolValue
+    }
 
     /// MRMediaRemoteSetElapsedTime (27.3 TimelineControlAction.seek(to:)). False when the symbol is missing.
     @discardableResult

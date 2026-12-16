@@ -161,6 +161,59 @@ enum NowPlayingTests {
         ok(near(seek ?? -1, 100) && m.scrub == nil, "scrubCommitsOnRelease")
         ok(near(m.info?.elapsed(at: t0.addingTimeInterval(5)) ?? -1, 100), "optimisticElapsedAfterSeek")
 
+        m.beginScrub(x: 100, now: t0)
+        m.press(.nextTrack)
+        m.update(.init(info: m.info, isPlaying: false, bundleID: "test.other.player"))
+        ok(m.release() == nil, "sourceChangeCancelsTransportButton")
+        ok(m.scrub == nil && m.endScrub(now: t0) == nil, "sameTrackNewSourceCancelsScrub")
+
+        func item(_ id: String?) -> NowPlayingInfo {
+            var fields: [String: Any] = ["kMRMediaRemoteNowPlayingInfoTitle": "Episode", "kMRMediaRemoteNowPlayingInfoDuration": 200.0]
+            fields["kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] = id
+            return NowPlayingInfo(mediaRemote: fields, now: t0)!
+        }
+        var episode = item("first")
+        episode.artwork = Data([1])
+        let first = NowPlayingSource.State(info: episode, bundleID: "test.player", skipIntervals: [.skipBackward: 15])
+        let second = NowPlayingSource.resolveState(info: item("second"), isPlaying: true, bundleID: first.bundleID, previous: first)
+        ok(second.info?.artwork == nil && second.skipIntervals.isEmpty, "sameTitleDifferentIDDoesNotBorrowCoverOrSkip")
+        func numeric(_ id: UInt64) -> NowPlayingInfo {
+            NowPlayingInfo(mediaRemote: ["kMRMediaRemoteNowPlayingInfoTitle": "Episode",
+                                         "kMRMediaRemoteNowPlayingInfoUniqueIdentifier": NSNumber(value: id)], now: t0)!
+        }
+        let numericState = NowPlayingSource.State(info: numeric(.max), skipIntervals: [.skipForward: 30])
+        let changed = NowPlayingSource.resolveState(info: numeric(.max - 1), isPlaying: true, bundleID: nil, previous: numericState)
+        ok(changed.skipIntervals.isEmpty, "numericItemIdentityDoesNotRoundLargeIDs")
+        let partial = NowPlayingSource.resolveState(info: item(nil), isPlaying: true, bundleID: first.bundleID, previous: first)
+        let afterGap = NowPlayingSource.resolveState(info: item("second"), isPlaying: true, bundleID: first.bundleID, previous: partial)
+        ok(afterGap.skipIntervals.isEmpty && afterGap.info?.artwork == nil, "missingItemIDCannotEraseLastKnownIdentity")
+        m.update(first)
+        m.beginScrub(x: 100, now: t0)
+        m.press(.nextTrack)
+        m.update(.init(info: item("second"), bundleID: first.bundleID, skipIntervals: first.skipIntervals))
+        ok(m.release() == nil && m.endScrub(now: t0) == nil, "sameTitleDifferentIDCancelsInput")
+        m.update(first)
+        m.beginScrub(x: 100, now: t0)
+        m.press(.nextTrack)
+        m.update(.init(info: item("first"), bundleID: first.bundleID, skipIntervals: first.skipIntervals))
+        ok(m.release() == .nextTrack && m.endScrub(now: t0) != nil, "sameItemRefreshKeepsInput")
+        m.press(.previousTrack)
+        m.update(.init(info: m.info, bundleID: first.bundleID, skipIntervals: [.skipBackward: 15, .skipForward: 30]))
+        ok(m.release() == .skipBackward, "oppositeControlRefreshKeepsPress")
+        var restarted = first
+        restarted.playerPID = 100
+        m.update(restarted)
+        m.press(.nextTrack)
+        m.beginScrub(x: 100, now: t0)
+        restarted.playerPID = 101
+        m.update(restarted)
+        ok(m.release() == nil && m.endScrub(now: t0) == nil, "restartedPlayerCannotInheritPressOrSeek")
+        m.update(.init(info: m.info, bundleID: "test.new.player"))
+        m.press(.previousTrack)
+        _ = m.release(now: t0)
+        m.update(.init(info: m.info, bundleID: first.bundleID))
+        ok(!m.flipsBackward(at: t0.addingTimeInterval(1)), "previousDirectionCannotLeakAcrossPlayers")
+
         // Scrubbing while paused, track change mid-scrub, cancelScrub, and unseekable tracks.
         m.beginScrub(x: 100, now: t0)
         m.update(.init(info: NowPlayingInfo(title: "b", artist: nil, duration: 150, elapsed: 0, rate: 1, timestamp: t0, artwork: nil),
@@ -204,6 +257,24 @@ enum NowPlayingTests {
         ok(m.pressed == .nextTrack, "pressShowsHighlight")
         ok(m.release() == .nextTrack && m.pressed == nil && m.skipCount[.nextTrack] == 1, "releaseFiresAndBounces")
         ok(m.release() == nil, "releaseWithoutPress")
+        var video = NowPlayingSource.State(skipIntervals: [.skipBackward: 15, .skipForward: 30])
+        m.update(video)
+        m.press(.previousTrack)
+        ok(m.release() == .skipBackward && !m.flipsBackward(), "videoRewindsInsteadOfFlippingTrack")
+        m.press(.nextTrack)
+        ok(m.release() == .skipForward, "videoSkipsInsteadOfChangingTrack")
+        m.press(.nextTrack)
+        _ = m.release()
+        ok(m.skipCount[.skipForward] == 2 && m.skipCount[.skipBackward] == 1, "skipAnimationsAdvanceIndependently")
+        m.press(.previousTrack)
+        m.cancelPress()
+        ok(m.release() == nil && m.skipCount[.skipBackward] == 1, "cancelledSkipDoesNotAnimate")
+        m.press(.nextTrack)
+        video.skipIntervals = [.skipBackward: 10]
+        m.update(video)
+        ok(m.release() == nil, "changingTransportDuringPressCancelsAction")
+        m.press(.nextTrack)
+        ok(m.release() == .nextTrack, "skipControlsAreIndependent")
 
         // Waveform rapid toggle should ramp smoothly from current amplitude instead of jumping to 1.0.
         let wm = NowPlayingModel()
@@ -219,13 +290,34 @@ enum NowPlayingTests {
         // Stale artwork carryover must stay within same bundleID & track.
         let prev = NowPlayingSource.State(
             info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 10, rate: 1, timestamp: Date(), artwork: Data([9])),
-            isPlaying: true, bundleID: "com.apple.Music"
+            isPlaying: true, bundleID: "com.apple.Music", skipIntervals: [.skipForward: 30]
         )
+        let nextItem = NowPlayingSource.resolveState(
+            info: NowPlayingInfo(title: "Next", artist: "Artist", duration: 100, elapsed: 0, rate: 1, timestamp: Date(), artwork: nil),
+            isPlaying: true, bundleID: prev.bundleID, previous: prev
+        )
+        ok(nextItem.skipIntervals.isEmpty, "newItemDoesNotInheritVideoControls")
         let sameApp = NowPlayingSource.resolveState(
             info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 12, rate: 1, timestamp: Date(), artwork: nil),
             isPlaying: true, bundleID: "com.apple.Music", previous: prev
         )
         ok(sameApp.info?.artwork == Data([9]), "artworkCarryOverSameTrackAndApp")
+        ok(sameApp.skipIntervals == prev.skipIntervals, "sameItemKeepsVideoControlsDuringRefresh")
+        let coverModel = NowPlayingModel()
+        var coverState = prev
+        let cover = NSImage(size: NSSize(width: 8, height: 8), flipped: false) { r in NSColor.red.setFill(); r.fill(); return true }.tiffRepresentation!
+        coverState.info?.artwork = cover
+        coverModel.update(coverState)
+        let original = coverModel.image
+        coverModel.update(nextItem)
+        ok(coverModel.image == nil, "missingCoverDoesNotDisplayPreviousTrack")
+        coverState = nextItem
+        coverState.info?.artwork = cover
+        coverModel.update(coverState)
+        ok(original != nil && original === coverModel.image, "sameAlbumAfterMetadataGapKeepsSeed")
+        coverModel.update(.init())
+        coverModel.update(coverState)
+        ok(original !== coverModel.image, "stoppedSessionDropsCoverSeed")
         let otherApp = NowPlayingSource.resolveState(
             info: NowPlayingInfo(title: "Song", artist: "Artist", duration: 100, elapsed: 12, rate: 1, timestamp: Date(), artwork: nil),
             isPlaying: true, bundleID: "com.apple.Safari", previous: prev
@@ -296,6 +388,17 @@ enum NowPlayingTests {
         ok(f.react(to: a, backward: true) == .flip && f.targetFace == 0, "flipBackward")
         ok(f.react(to: nil, backward: false) == .placeholder && f.react(to: b, backward: false) == .firstDraw,
            "flipPlaceholderResetsSeed")
+        ok(!f.isFlipping && f.edge(0) == nil && f.react(to: c, backward: false) == .flip,
+           "flipInterruptedByPlaceholderCanRestart")
+        var delayed = FlipModel()
+        _ = delayed.react(to: a, backward: false)
+        _ = delayed.react(to: nil, backward: false)
+        ok(delayed.react(to: b, backward: true) == .flip && delayed.edge(1) === b,
+           "lateArtworkAfterStableCoverFlipsBackward")
+        var stale = FlipModel()
+        _ = stale.react(to: a, backward: false)
+        _ = stale.react(to: b, backward: true)
+        ok(stale.edge(-1) == nil && stale.edge(1) === b, "flipStaleEdgeCannotConsumeNewArtwork")
 
         // ArtworkLegibilityModifier color matrix: grey 0.402, alpha 0.198 - Rec.709 luminance.
         let lm = M.legibilityMatrix
@@ -548,6 +651,13 @@ enum NowPlayingTests {
         ok(NowPlayingMetrics.glyphWidth("backward.fill", 24) > 24, "glyphWiderThanPointSize")
         ok(NowPlayingMetrics.control(at: CGPoint(x: 143, y: 30), isPlaying: true) == nil, "hitOutsideControls")
         ok(NowPlayingMetrics.control(at: CGPoint(x: 20, y: y), isPlaying: true) == nil, "hitBesideControls")
+        let rowTop = NowPlayingMetrics.expandedHeight - NowPlayingMetrics.margin - NowPlayingMetrics.controlsRow
+        ok(NowPlayingMetrics.control(at: CGPoint(x: 100, y: y)) == nil, "gapBetweenSkipAndPauseIsNotAButton")
+        ok(NowPlayingMetrics.control(at: CGPoint(x: 68, y: rowTop - 9)) == .previousTrack, "skipHitExtendsAboveGlyph")
+        ok(!NowPlayingMetrics.timelineHit(CGPoint(x: 68, y: rowTop - 9), duration: 100), "timelineDoesNotStealSkipHit")
+        ok(NowPlayingMetrics.control(at: CGPoint(x: 218, y: rowTop + NowPlayingMetrics.controlsRow + 9)) == .nextTrack,
+           "skipHitExtendsBelowGlyph")
+        ok(NowPlayingMetrics.control(at: CGPoint(x: 218, y: rowTop - 11)) == nil, "skipHitStopsBeyondTenPoints")
     }
 
     /// The island is always black: the compact placeholder must be visible whatever the host's appearance is.
@@ -572,5 +682,32 @@ enum NowPlayingTests {
         // Read-only: resolving symbols sends nothing and changes nothing.
         ok(MediaRemote.shared != nil, "mediaRemoteSymbolsResolve")
         ok(MediaRemote.shared?.setElapsedTime != nil, "mediaRemoteSeekResolves")
+        // Construct private command descriptors in memory; never send playback commands to a player.
+        typealias Create = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>
+        typealias SetID = @convention(c) (AnyObject, UInt32) -> Void
+        typealias SetEnabled = @convention(c) (AnyObject, DarwinBoolean) -> Void
+        typealias SetOptions = @convention(c) (AnyObject, CFDictionary) -> Void
+        guard let mr = MediaRemote.shared, mr.getCommands != nil, mr.skipOption != nil,
+              let preferred = mr.preferredKey, let interval = mr.intervalKey,
+              let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY),
+              let create = dlsym(h, "MRMediaRemoteCommandInfoCreate"), let setID = dlsym(h, "MRMediaRemoteCommandInfoSetCommand"),
+              let enable = dlsym(h, "MRMediaRemoteCommandInfoSetEnabled"), let options = dlsym(h, "MRMediaRemoteCommandInfoSetOptions") else {
+            ok(false, "mediaRemoteCommandDescriptors"); return
+        }
+        func item(_ id: UInt32, _ active: Bool, _ values: [String: Any]) -> AnyObject {
+            let object = unsafeBitCast(create, to: Create.self)(nil).takeRetainedValue()
+            unsafeBitCast(setID, to: SetID.self)(object, id)
+            unsafeBitCast(enable, to: SetEnabled.self)(object, DarwinBoolean(active))
+            unsafeBitCast(options, to: SetOptions.self)(object, values as CFDictionary)
+            return object
+        }
+        let commands = [item(17, true, [preferred: [30, 60]]), item(18, true, [interval: 15])]
+        ok(mr.skipIntervals(commands as CFArray) == [.skipForward: 30, .skipBackward: 15], "mediaRemotePreferredAndFallbackIntervals")
+        let mixed = [item(17, true, [preferred: ["bad", 30] as [Any]]), item(18, true, [interval: 15]),
+                     item(18, true, [interval: false])]
+        ok(mr.skipIntervals(mixed as CFArray)[.skipForward] == 30, "skipIntervalIgnoresMalformedPreference")
+        ok(mr.skipIntervals(mixed as CFArray)[.skipBackward] == 15, "invalidDuplicateCannotEraseValidInterval")
+        let invalid = [item(17, false, [interval: 15]), item(18, true, [preferred: [Double.nan, -1.0, 0.0]]), item(4, true, [interval: 30])]
+        ok(mr.skipIntervals(invalid as CFArray).isEmpty, "mediaRemoteIgnoresDisabledInvalidAndTrackCommands")
     }
 }

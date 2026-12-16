@@ -1,7 +1,9 @@
 // Window-free unit tests for Timer (ClockAngel 27.3 layout, formatting, ring progress, MTTimer mapping,
 // multi-timer selection, expanded hit-testing, and ActivityRegistry ranking with Now Playing).
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 
 @main
 struct TimerTests {
@@ -23,6 +25,10 @@ struct TimerTests {
         testMultiTimerSelection()
         testExpandedMetricsAndHitTesting()
         testRankingWithNowPlaying()
+        MainActor.assumeIsolated {
+            testFiringRendering()
+            testFiringObstruction()
+        }
 
         print("timer-tests: \(passed) OK, \(failed) FAIL")
         if failed > 0 { exit(1) }
@@ -173,16 +179,85 @@ struct TimerTests {
         check(TimerMetrics.buttonAction(at: sCenter, phase: .running) == .cancel, "secondary running -> cancel")
         check(TimerMetrics.buttonAction(at: pCenter, phase: .paused) == .resume, "primary paused -> resume")
         check(TimerMetrics.buttonAction(at: sCenter, phase: .paused) == .cancel, "secondary paused -> cancel")
-        check(TimerMetrics.buttonAction(at: pCenter, phase: .firing) == .repeatTimer, "primary firing -> repeatTimer")
-        check(TimerMetrics.buttonAction(at: sCenter, phase: .firing) == .dismiss, "secondary firing -> dismiss")
+        // Apple Developer 111467, 80 s: label leading, Repeat and Dismiss trailing.
+        check(TimerMetrics.buttonAction(at: CGPoint(x: 184, y: 31.5), phase: .firing) == .repeatTimer, "primary firing -> repeatTimer")
+        check(TimerMetrics.buttonAction(at: CGPoint(x: 230, y: 31.5), phase: .firing) == .dismiss, "secondary firing -> dismiss")
+        check(TimerMetrics.buttonAction(at: pCenter, phase: .firing) == nil &&
+              TimerMetrics.buttonAction(at: sCenter, phase: .firing) == nil, "firing label is not actionable")
+        check(TimerMetrics.buttonAction(at: sCenter, phase: .firing, rtl: true) == .repeatTimer, "RTL firing mirrors repeat")
+        check(TimerMetrics.buttonAction(at: pCenter, phase: .firing, rtl: true) == .dismiss, "RTL firing mirrors dismiss")
         check(TimerMetrics.buttonAction(at: outside, phase: .running) == nil, "outside buttons -> nil (collapse)")
         check(TimerMetrics.buttonAction(at: gapPoint, phase: .running) == nil, "8pt gap between buttons -> nil")
+    }
+
+    @MainActor static func testFiringObstruction() {
+        var geometry = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 520, height: 160), scale: 2)
+        geometry.privacyIndicatorDiameter = 7
+        let registry = ActivityRegistry { HostMetrics(compactMaxWidth: 112, compactHeight: 34, minimalMaxWidth: 45,
+            minimalHeight: 34, expandedMaxWidth: 408, sensorWidth: 59) }
+        let client = TimerActivityClient(registry: registry, sensorHeight: 34, connectBridge: false)
+        client.setDebugTimer(duration: 60, remaining: 0, phase: .firing)
+        let first = registry.activities[0]
+        let initial = first.interactiveRects[.expanded]![0]
+        let down = CGPoint(x: initial.midX, y: initial.midY)
+        check(client.handlePointer(at: down, phase: .began), "firing press starts on Repeat")
+        client.updateExpandedGeometry(geometry)
+        let size = client.view(for: .expanded)!.frame.size
+        check(!client.handlePointer(at: down, phase: .ended), "moving controls invalidates the old press")
+        check(size.width == 276, "dot widens Timer without resizing buttons")
+        let mask = geometry.clientObstruction.offsetBy(dx: size.width / 2, dy: 0)
+        let buttons = registry.activities[0].interactiveRects[.expanded]!
+        check(buttons.allSatisfy { !$0.intersects(mask) }, "firing buttons clear camera and privacy dot")
+        check(registry.activities[0].id == first.id && registry.activities[0].surfaces[.expanded]?.width == size.width,
+              "updated firing size retains identity and matches published surface")
+    }
+
+    @MainActor static func testFiringRendering() {
+        let snapshot = TimerSnapshot(id: "sample", title: "Ready!", duration: 60, remaining: 0, fireDate: nil, phase: .firing)
+        let model = TimerViewModel(snapshot: snapshot, now: Date())
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            let rtl = direction == .rightToLeft
+            let renderer = ImageRenderer(content: TimerExpandedView(model: model)
+                .environment(\.layoutDirection, direction).background(Color.black))
+            renderer.scale = 1
+            guard let image = renderer.cgImage, image.width == 260, image.height == 63 else {
+                check(false, "firing surface must render at 260x63")
+                continue
+            }
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            // The 21 pt firing title must not reuse the smaller running caption or occupy the leading padding.
+            let titleInk = (0..<150).filter { x in
+                (15..<48).contains { y in
+                    (bitmap.colorAt(x: rtl ? 259 - x : x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.3
+                }
+            }
+            check((titleInk.first ?? 0) >= 16 && (titleInk.last ?? 0) >= 73,
+                  "firing title has 11+5 leading inset and full-size type, rtl=\(rtl)")
+            // Sample the button fills away from both glyphs and the title baseline.
+            let repeatColor = bitmap.colorAt(x: rtl ? 76 : 184, y: 18)?.usingColorSpace(.sRGB)
+            let dismissColor = bitmap.colorAt(x: rtl ? 30 : 230, y: 18)?.usingColorSpace(.sRGB)
+            check((repeatColor?.redComponent ?? 0) > 0.2 && (repeatColor?.blueComponent ?? 1) < 0.1,
+                  "rendered repeat fill aligns with hit frame, rtl=\(rtl)")
+            check((dismissColor?.blueComponent ?? 0) > 0.15, "rendered dismiss fill aligns with hit frame, rtl=\(rtl)")
+            if let path = ProcessInfo.processInfo.environment["GG_TIMER_RENDER_DIR"] {
+                let file = URL(fileURLWithPath: path).appendingPathComponent(rtl ? "timer-rtl.png" : "timer-ltr.png")
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: file)
+            }
+        }
     }
 
     // 6. Ranking & split/swallow behavior with Now Playing (RE-27-BEHAVIOR 22.25)
     static func testRankingWithNowPlaying() {
         let timerEl = PassiveElement.client("1/timer-1")
         let elements: [PassiveElement] = [timerEl, .nowPlaying]
+        let incomingMusic = orderedPassiveElements(airDrop: false, media: [], highClients: [],
+                                                   standardClients: ["1/timer-1"], hasNowPlaying: true,
+                                                   clientOrder: ["1/timer-1": 0], playbackOrder: 1)
+        check(incomingMusic == [.nowPlaying, timerEl], "ProLED 700.500s: newly arrived playback leads existing passive timer")
+        let incomingTimer = orderedPassiveElements(airDrop: false, media: [], highClients: [],
+                                                   standardClients: ["1/timer-1"], hasNowPlaying: true,
+                                                   clientOrder: ["1/timer-1": 1], playbackOrder: 0)
+        check(incomingTimer == [timerEl, .nowPlaying], "timer arriving after playback wins the passive tie")
         // Beside Now Playing expanded, Timer is swallowed (adjunctBesideExpanded == false)
         check(adjunctBesideExpanded(expanded: .nowPlaying, elements: elements) == nil,
               "Timer swallowed beside Now Playing expanded (RE 22.25)")

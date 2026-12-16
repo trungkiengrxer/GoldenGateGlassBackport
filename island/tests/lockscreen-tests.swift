@@ -106,6 +106,11 @@ struct LockScreenTests {
         check(!LockScreenPolicy.allowsBannerDisplay(mode: .blackshield), "banner blocked blackshield")
         check(!LockScreenPolicy.allowsBannerDisplay(mode: .screenOff), "banner blocked screenOff")
 
+        check(!LockScreenPolicy.allowsDisplay(otherClient, bundleID: TimerActivityClient.bundleID, isAirDropFinished: false,
+                                               mode: .lockedLogin, activityKind: "unknown"), "unknown Clock activity does not inherit Timer visibility")
+        check(!LockScreenPolicy.allowsUserExpansion(otherClient, bundleID: TimerActivityClient.bundleID, mode: .lockedLogin,
+                                                     activityKind: "unknown"), "unknown Clock activity cannot expand by default")
+
         // Display on lockedLogin
         check(LockScreenPolicy.allowsDisplay(.nowPlaying, bundleID: nil, isAirDropFinished: false, mode: .lockedLogin),
               "Now Playing visible on lock screen")

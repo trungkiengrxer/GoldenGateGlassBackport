@@ -284,6 +284,52 @@ private func ok(_ c: Bool, _ name: String) {
                "registry.v2MetadataAndEvents")
         }
 
+        do {
+            let (r, _, _, _) = make()
+            let tok = hello(r, pid: 28, bundle: "test.reuse")!.token
+            let key = ActivityVariant.expanded.rawValue
+            let first = [key: ActivitySurface(contextID: 9, width: 240, height: 140)]
+            let second = [key: ActivitySurface(contextID: 10, width: 240, height: 140)]
+            let req = StartRequest(token: tok, activityID: "card", kind: "controls", priority: .standard,
+                                   surfaces: first, interactiveRects: [key: [ActivityRect(x: 12, y: 14, width: 90, height: 32)]])
+            _ = r.handle(ActivityMessage.start.rawValue, encodeActivity(req))
+            let id = r.activities[0].id
+            r.reportTap(activityID: id, variant: .expanded, point: .zero)
+            _ = update(r, token: tok, id: "card", surfaces: [key: ActivitySurface(contextID: 9, width: 80, height: 140)])
+            ok(r.activities[0].interactiveRects[.expanded] == [CGRect(x: 12, y: 14, width: 68, height: 32)], "registry.resizeClipsOldHitRegions")
+            _ = update(r, token: tok, id: "card", surfaces: second)
+            ok(r.activities[0].interactiveRects[.expanded] == nil && poll(r, token: tok) == [], "registry.newContextDropsOldHitRegionsAndTaps")
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            let down = poll(r, token: tok)
+            _ = update(r, token: tok, id: "card", surfaces: first)
+            r.reportPointer(activityID: id, variant: .expanded, phase: .drag, point: .zero)
+            r.reportPointer(activityID: id, variant: .expanded, phase: .up, point: .zero)
+            ok(down == [.pointer(activityID: "card", variant: .expanded, phase: .down, x: 0, y: 0)]
+               && poll(r, token: tok) == [], "registry.replacedContextCannotFinishPolledPress")
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            _ = poll(r, token: tok)
+            _ = update(r, token: tok, id: "card", surfaces: [key: ActivitySurface(contextID: 9, width: 120, height: 140)])
+            r.reportPointer(activityID: id, variant: .expanded, phase: .up, point: .zero)
+            ok(poll(r, token: tok) == [.pointer(activityID: "card", variant: .expanded, phase: .up, x: 0, y: 0)],
+               "registry.resizedContextKeepsPolledPress")
+            _ = update(r, token: tok, id: "card", surfaces: second)
+            r.report(mode: .expanded, activityID: id)
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            _ = end(r, token: tok, id: "card", dismissAfter: 5)
+            _ = start(r, token: tok, id: "card", surfaces: second)
+            r.report(mode: .expanded, activityID: id)
+            ok(poll(r, token: tok) == [.mode(activityID: "card", mode: .expanded)], "registry.restartDropsOldPointerAndResendsMode")
+            _ = start(r, token: tok, id: "other", surfaces: first)
+            _ = start(r, token: tok, id: "card", surfaces: second)
+            ok(poll(r, token: tok) == [.ended(activityID: "other")], "registry.oldEndCannotTerminateReusedID")
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            for i in 1...2000 { r.reportPointer(activityID: id, variant: .expanded, phase: .drag, point: CGPoint(x: i, y: 0)) }
+            r.reportPointer(activityID: id, variant: .expanded, phase: .up, point: CGPoint(x: 2000, y: 0))
+            ok(poll(r, token: tok) == [.pointer(activityID: "card", variant: .expanded, phase: .down, x: 0, y: 0),
+                                        .pointer(activityID: "card", variant: .expanded, phase: .drag, x: 2000, y: 0),
+                                        .pointer(activityID: "card", variant: .expanded, phase: .up, x: 2000, y: 0)], "registry.stalledDragPreservesEdgesAndLastPoint")
+        }
+
         // startClamps
         do {
             let (r, changes, _, _) = make()
@@ -371,6 +417,59 @@ private func ok(_ c: Bool, _ name: String) {
             ok(ev1 == [.mode(activityID: "a1", mode: .compact), .tap(activityID: "a1", variant: .expanded, x: 12, y: 34)]
                && ev2 == [] && notified() == [t, t],
                "registry.pollOrder")
+        }
+
+        do {
+            let (r, _, notified, _) = make()
+            let token = hello(r, pid: 10, bundle: "com.hover")!.token
+            _ = start(r, token: token, id: "hover", surfaces: [:])
+            let cid = r.activities[0].id
+            r.reportPointer(activityID: cid, variant: .expanded, phase: .down, point: .zero)
+            for x in 1...500 {
+                r.reportPointer(activityID: cid, variant: .expanded, phase: .hoverMove, point: CGPoint(x: x, y: 0))
+            }
+            r.reportPointer(activityID: cid, variant: .expanded, phase: .up, point: .zero)
+            ok(poll(r, token: token) == [.pointer(activityID: "hover", variant: .expanded, phase: .down, x: 0, y: 0),
+                                         .pointer(activityID: "hover", variant: .expanded, phase: .hoverMove, x: 500, y: 0),
+                                         .pointer(activityID: "hover", variant: .expanded, phase: .up, x: 0, y: 0)] && notified().count == 3,
+               "registry.hoverCoalescesBetweenPointerEdges")
+        }
+
+        do {
+            let (r, _, notified, _) = make()
+            let token = hello(r, pid: getpid(), bundle: "local.timer")!.token
+            _ = start(r, token: token, id: "timer", surfaces: [:])
+            let id = r.activities[0].id
+            r.isLocalActivity = { $0 == id }
+            r.report(mode: .expanded, activityID: id)
+            r.reportPointer(activityID: id, variant: .expanded, phase: .hoverMove, point: .zero)
+            ok(notified().isEmpty && poll(r, token: token) == [], "registry.localProviderDoesNotAccumulateEvents")
+        }
+
+        do {
+            let (r, _, _, _) = make()
+            let token = hello(r, pid: 201, bundle: "test.stalled")!.token
+            _ = start(r, token: token, id: "slow", surfaces: [:])
+            let id = r.activities[0].id
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            for i in 0..<4000 {
+                r.reportScroll(activityID: id, variant: .expanded, point: .zero, deltaX: Double(i), deltaY: 1)
+                r.reportPointer(activityID: id, variant: .expanded, phase: .drag, point: CGPoint(x: i, y: 0))
+            }
+            r.reportPointer(activityID: id, variant: .expanded, phase: .up, point: .zero)
+            r.report(mode: .hidden, activityID: id)
+            let batch = poll(r, token: token) ?? []
+            ok(batch.count <= 256 && batch.first == .pointer(activityID: "slow", variant: .expanded, phase: .down, x: 0, y: 0)
+               && batch.contains(.pointer(activityID: "slow", variant: .expanded, phase: .up, x: 0, y: 0))
+               && batch.last == .mode(activityID: "slow", mode: .hidden), "registry.slowReaderBackpressurePreservesLifecycle")
+            r.reportTap(activityID: id, variant: .expanded, point: .zero)
+            ok(poll(r, token: token)?.count == 1, "registry.pollRestoresInputDelivery")
+            for _ in 0..<300 { r.reportTap(activityID: id, variant: .expanded, point: .zero) }
+            r.reportPointer(activityID: id, variant: .expanded, phase: .down, point: .zero)
+            let queued = poll(r, token: token) ?? []
+            r.reportPointer(activityID: id, variant: .expanded, phase: .up, point: .zero)
+            ok(!queued.isEmpty && queued.allSatisfy { if case .tap = $0 { return true }; return false }
+               && poll(r, token: token) == [], "registry.refusedDownCannotSendUnpairedUp")
         }
 
         // modeDedup
@@ -887,6 +986,77 @@ private func ok(_ c: Bool, _ name: String) {
         var emptyAfterEnd = false
         srv2.onServer { emptyAfterEnd = srv2.registry.activities.isEmpty }
         ok(emptyAfterEnd, "api.endRemoves")
+
+        var expandedViews: [NSView] = []
+        let delayed = IslandActivity(kind: "delayed", compactLeadingView: { NSView() },
+                                     compactTrailingView: { NSView() }, minimalView: { NSView() }, expandedView: {
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+            expandedViews.append(view)
+            return view
+        })
+        let began = delayed.start()
+        delayed.end(dismissAfter: 0.25)
+        ok(began && expandedViews.first?.window != nil, "api.retainsRetiringSurfaceWhileHostStillShowsIt")
+        let restarted = delayed.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        ok(restarted && expandedViews.count == 2 && expandedViews.first?.window == nil && expandedViews.last?.window != nil,
+           "api.retiringDeadlineNeverClosesRestartedSurface")
+        delayed.end()
+
+        var owners: [NSView] = []
+        func newOwner(_ kind: String) -> IslandActivity {
+            IslandActivity(id: "stable", kind: kind, compactLeadingView: { NSView() }, compactTrailingView: { NSView() },
+                           minimalView: { NSView() }, expandedView: {
+                let view = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 50))
+                owners.append(view)
+                return view
+            })
+        }
+        let old = newOwner("old"), current = newOwner("current")
+        let both = old.start() && current.start()
+        ok(both && owners.count == 2 && owners.first?.window == nil && owners.last?.window != nil,
+           "api.sameIDReplacementRetiresPreviousOwner")
+        old.end()
+        var keepsCurrent = false
+        srv2.onServer { keepsCurrent = srv2.registry.activities.first?.kind == "current" }
+        ok(keepsCurrent && owners.last?.window != nil, "api.staleEndCannotRemoveCurrentOwner")
+        current.end()
+
+        // A callback can replace the owner before the rest of a single poll batch is dispatched.
+        let original = newOwner("batch-original"), replacement = newOwner("batch-replacement")
+        var replaced = false, taps: [CGFloat] = []
+        original.onTap = { _, _ in replaced = replacement.start() }
+        replacement.onTap = { _, point in taps.append(point.x) }
+        func queueTaps(_ xs: [CGFloat]) {
+            srv2.onServer {
+                guard let id = srv2.registry.activities.first?.id else { return }
+                for x in xs { srv2.registry.reportTap(activityID: id, variant: .expanded, point: CGPoint(x: x, y: 1)) }
+            }
+        }
+        let startedBatch = original.start()
+        queueTaps([1, 2])
+        let replaceDeadline = Date().addingTimeInterval(2)
+        while !replaced && Date() < replaceDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        queueTaps([3])
+        let batchDeadline = Date().addingTimeInterval(2)
+        while !taps.contains(3) && Date() < batchDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        ok(startedBatch && replaced && taps == [3], "api.pollBatchCannotLeakToReplacement \(taps)")
+        replacement.end()
+
+        let hovering = newOwner("hovering"), successor = newOwner("successor")
+        var inheritedHidden = false, switched = false
+        hovering.onHover = { inside in if !inside { switched = successor.start() } }
+        successor.onModeChange = { mode in if mode == .hidden { inheritedHidden = true } }
+        let startedHover = hovering.start()
+        srv2.onServer {
+            guard let id = srv2.registry.activities.first?.id else { return }
+            srv2.registry.reportPointer(activityID: id, variant: .expanded, phase: .hoverMove, point: .zero)
+            srv2.registry.report(mode: .hidden, activityID: id)
+        }
+        let switchDeadline = Date().addingTimeInterval(2)
+        while !switched && Date() < switchDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        ok(startedHover && switched && !inheritedHidden, "api.hoverExitCannotHideReplacementInSameEvent")
+        successor.end()
 
         // End-to-end SwiftUI Button click + lockScreen/AV flags via IslandActivity -> TestServer -> ClientSession.poll
         var btnHits = 0

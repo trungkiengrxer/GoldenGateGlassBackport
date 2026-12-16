@@ -75,6 +75,12 @@ enum LockScreenAction: Equatable {
 /// 27.3 CenterHUD lock-screen visibility, expansion (sub_1001f3270, 0x1000b21e8, 0x1000ad3f0, 0x1000b9e5c) [V]
 /// and security boundary rules (never launch apps, open files, or reveal private actions while locked).
 enum LockScreenPolicy {
+    private static func isTimer(_ element: PassiveElement, bundleID: String?, kind: String?) -> Bool {
+        guard bundleID == TimerActivityClient.bundleID, case let .client(id) = element else { return false }
+        if let kind { return kind == "timer" }
+        return id.hasSuffix("/" + TimerActivityClient.rawActivityID)
+    }
+
     static func allowsBannerDisplay(mode: LockScreenMode) -> Bool {
         !mode.shouldHideIsland
     }
@@ -90,7 +96,7 @@ enum LockScreenPolicy {
         case .nowPlaying, .media:
             return true
         case .client:
-            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" && activityKind != "stopwatch" { return true }
+            if isTimer(element, bundleID: bundleID, kind: activityKind) { return true }
             return showLiveActivities && showsOnLockScreen
         }
     }
@@ -107,7 +113,7 @@ enum LockScreenPolicy {
             return true
         case .client:
             // ClockAngel also owns Alarm and Stopwatch; the Timer exception must not grant their controls lock-screen access.
-            if bundleID == TimerActivityClient.bundleID && activityKind != "alarm" && activityKind != "stopwatch" { return true }
+            if isTimer(element, bundleID: bundleID, kind: activityKind) { return true }
             return showLiveActivities && showsOnLockScreen && allowsLockScreenExpansion
         case .airDrop, .media:
             return false

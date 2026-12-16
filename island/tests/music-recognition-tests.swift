@@ -316,6 +316,19 @@ struct MusicRecognitionTests {
             "cancel",
         ], "bridge.fullLifecycleEvents")
 
+        let next = FakeSHManagedSession()
+        events.removeAll()
+        fake.session(nil, didFindMatch: FakeMatch(items: [item]))
+        check(events.isEmpty, "bridge.cancelledSessionCannotRevive")
+        next.matchAmbientAudioSnippet()
+        fake.didCalculateSpectralData([0.5] as NSArray)
+        fake.session(nil, didNotFindMatchForSignature: nil, error: nil)
+        fake.cancel()
+        check(events == ["start"], "bridge.previousSessionCannotDisturbNewListener")
+        next.session(nil, didFindMatch: FakeMatch(items: [item]))
+        next.cancel()
+        check(events == ["start", "match:One More Time:Daft Punk:true"], "bridge.cleanupDoesNotEraseResult")
+
         // When bridge is deactivated, sendNotifications passes through un-suppressed
         bridge?.setSuppressNotifications(false)
         fake.setSendNotifications(ObjCBool(true))

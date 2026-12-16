@@ -27,7 +27,10 @@ final class AVPanelModel: ObservableObject {
         var next = presentation
         next.update(applications)
         guard next != presentation else { return }
-        if next.selectedAppID != presentation.selectedAppID { expandedEffect = nil }
+        if next.selectedAppID != presentation.selectedAppID {
+            cancelPointer()
+            expandedEffect = nil
+        }
         icons = Dictionary(uniqueKeysWithValues: applications.compactMap { app in
             if let icon = icons[app.id] { return (app.id, icon) }
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.id) else { return nil }
@@ -60,7 +63,7 @@ final class AVPanelModel: ObservableObject {
     func activate(_ control: AVControl) {
         switch control {
         case .application(let id):
-            if id != presentation.selectedAppID { expandedEffect = nil }
+            if id != presentation.selectedAppID { cancelPointer(); expandedEffect = nil }
             presentation.selectApp(id)
         case .openApplication:
             if let id = presentation.selectedAppID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {

@@ -206,6 +206,15 @@ private final class AttributionSnapshot: NSObject {
         ok(boundary.value < Springs.collisionProgress, "through.progressBeforeBoundary")
         _ = boundary.step(0.01)
         ok(boundary.value >= Springs.collisionProgress, "through.boundary")
+
+        var transition = Tween(0)
+        transition.transition(to: 1)
+        for _ in 0..<12 { _ = transition.step(1.0 / 60) }
+        ok(near(transition.value, 0.952921011367, 1e-8) && transition.value < Springs.collisionProgress,
+           "through.transitionBeforeCollision")
+        _ = transition.step(1.0 / 60)
+        ok(near(transition.value, 0.982030992607, 1e-8) && transition.value >= Springs.collisionProgress,
+           "through.transitionAtCollision")
     }
 
     /// Binary hidden/visible endpoints and spring continuity (RE 22.29), sampled at 60 fps like IslandPanel.tick.
@@ -238,7 +247,7 @@ private final class AttributionSnapshot: NSObject {
         ok(contact.map { $0.a.frame.width < final.frame.width && $0.a.frame.width > final.frame.width / 2 } == true,
            "timeline.tapAdjunctContact \(String(describing: contact.map { ($0.t, $0.a.frame.width) }))")
         var boundary = Tween(0)
-        boundary.set(1, response: r, damping: Springs.transition.damping)
+        boundary.transition(to: 1, response: r)
         let boundaryIndex = leg1.indices.first { _ in
             _ = boundary.step(1.0 / 60)
             return boundary.value >= Springs.collisionProgress
@@ -309,7 +318,7 @@ private final class AttributionSnapshot: NSObject {
         ok(interrupted.recombinationProgress == 0, "timeline.recombinationStartsNewBoundary")
         _ = interrupted.step(0.05, primary: body, in: g)
         var clock = Tween(0)
-        clock.set(1, response: r, damping: Springs.transition.damping)
+        clock.transition(to: 1, response: r)
         _ = clock.step(0.05)
         ok(interrupted.recombinationProgress == clock.value, "timeline.boundaryIndependentOfGeometry")
         let square = g.expanded(content: CGSize(width: 152, height: 153), type: .square, preference: .systemBanner).shape

@@ -38,10 +38,15 @@ final class ActivityRegistry {
     private(set) var activities: [ClientActivity] = []  // ranked: priority high > standard > low, then lower order first
 
     private var nextToken: UInt64 = 1
-    private var nextOrder = 0
+    private(set) var nextOrder = 0
     private var clients: [UInt64: Client] = [:]
     private var watchedPIDs: Set<Int32> = []
+    // Local transport budget, not an Apple animation constant. Reserve space for up, hoverExit, mode and ended.
+    private static let eventLimit = 256
     private var events: [UInt64: [ActivityEvent]] = [:]
+    // Capture survives polling, but not replacement of the pressed surface.
+    private(set) var pointerTarget: (id: String, variant: ActivityVariant)?
+    func cancelPointer() { pointerTarget = nil }
     private var lastMode: [String: ActivityMode] = [:]
     private var pendingDismiss: [String: DispatchWorkItem] = [:]
 
@@ -79,7 +84,13 @@ final class ActivityRegistry {
             let activityID: String
             if let idx = activities.firstIndex(where: { $0.token == req.token && $0.activityID == req.activityID }) {
                 let old = activities[idx]
-                pendingDismiss.removeValue(forKey: old.id)?.cancel()
+                if let pending = pendingDismiss.removeValue(forKey: old.id) {
+                    pending.cancel()
+                    discardEvents(for: old)
+                    lastMode[old.id] = nil
+                } else if old.surfaces != surfaces {
+                    discardEvents(for: old, replacingWith: surfaces)
+                }
                 let updated = ClientActivity(token: req.token, pid: client.pid, bundleID: client.bundleID,
                                              activityID: req.activityID, kind: req.kind, priority: req.priority,
                                              surfaces: surfaces, order: old.order,
@@ -92,6 +103,13 @@ final class ActivityRegistry {
                 sortActivities()
                 onChange?()
             } else {
+                // A delayed .ended for a reused ID must not tear down the new registration on its first poll.
+                events[req.token]?.removeAll { $0 == .ended(activityID: req.activityID) }
+                // Keep outstanding terminal notifications intact if the client keeps registering without polling.
+                if let queue = events[req.token], queue.count >= Self.eventLimit - 4,
+                   queue.count(where: { if case .ended = $0 { return true }; return false }) >= Self.eventLimit - 4 {
+                    return encodeActivity(ActivityReply(ok: false, error: "poll pending events before starting"))
+                }
                 // 27.3 maximumLiveActivitiesPerApp = 1: replace any existing activity from the same bundle.
                 let replaced = activities.filter { $0.bundleID == client.bundleID }
                 if !replaced.isEmpty {
@@ -99,6 +117,7 @@ final class ActivityRegistry {
                     for old in replaced {
                         pendingDismiss.removeValue(forKey: old.id)?.cancel()
                         lastMode.removeValue(forKey: old.id)
+                        discardEvents(for: old)
                         enqueue(.ended(activityID: old.activityID), for: old.token)
                     }
                 }
@@ -116,7 +135,7 @@ final class ActivityRegistry {
                 sortActivities()
                 onChange?()
             }
-            if let pref = req.preferredMode {
+            if let pref = req.preferredMode, activities.contains(where: { $0.id == activityID }) {
                 onExpandRequest?(activityID, pref == .expanded)
             }
             return encodeActivity(ActivityReply(ok: true, error: nil))
@@ -127,9 +146,21 @@ final class ActivityRegistry {
                 return encodeActivity(ActivityReply(ok: false, error: "unknown activity"))
             }
             let surfaces = clampedSurfaces(req.surfaces)
-            let rects = req.interactiveRects.map { parsedRects($0, surfaces: surfaces) }
+            var rects = req.interactiveRects.map { parsedRects($0, surfaces: surfaces) }
             var changed = false
             if activities[idx].surfaces != surfaces {
+                let old = activities[idx]
+                discardEvents(for: old, replacingWith: surfaces)
+                if rects == nil {
+                    // Legacy clients may omit unchanged rectangles. Only reuse them on the same context.
+                    var kept: [ActivityVariant: [CGRect]] = [:]
+                    for (variant, list) in old.interactiveRects {
+                        guard let surface = surfaces[variant], old.surfaces[variant]?.contextID == surface.contextID else { continue }
+                        let bounds = CGRect(x: 0, y: 0, width: surface.width, height: surface.height)
+                        kept[variant] = list.map { $0.intersection(bounds) }.filter { !$0.isEmpty }
+                    }
+                    rects = kept
+                }
                 activities[idx].surfaces = surfaces
                 changed = true
             }
@@ -141,9 +172,10 @@ final class ActivityRegistry {
                 activities[idx].expandedLayout = layout
                 changed = true
             }
+            let updatedID = activities[idx].id
             if changed { onChange?() }
-            if let pref = req.preferredMode {
-                onExpandRequest?(activities[idx].id, pref == .expanded)
+            if let pref = req.preferredMode, activities.contains(where: { $0.id == updatedID }) {
+                onExpandRequest?(updatedID, pref == .expanded)
             }
             return encodeActivity(ActivityReply(ok: true, error: nil))
 
@@ -153,6 +185,7 @@ final class ActivityRegistry {
                 return encodeActivity(ActivityReply(ok: false, error: "unknown activity"))
             }
             let id = activities[idx].id
+            discardEvents(for: activities[idx])
             pendingDismiss.removeValue(forKey: id)?.cancel()
             if req.dismissAfter <= 0 {
                 removeActivity(id: id)
@@ -185,6 +218,7 @@ final class ActivityRegistry {
         guard !dead.isEmpty else { return }
         activities.removeAll { $0.pid == pid }
         for a in dead {
+            if pointerTarget?.id == a.id { cancelPointer() }
             pendingDismiss.removeValue(forKey: a.id)?.cancel()
             lastMode.removeValue(forKey: a.id)
         }
@@ -205,6 +239,11 @@ final class ActivityRegistry {
 
     /// Delivers pointer lifecycle (down/drag/up/hover) only to v2+ clients so v1 PollReply decoders stay compatible.
     func reportPointer(activityID id: String, variant: ActivityVariant, phase: ActivityPointerPhase, point: CGPoint) {
+        if phase == .down { cancelPointer() }
+        if phase == .drag || phase == .up {
+            guard pointerTarget?.id == id, pointerTarget?.variant == variant else { return }
+            if phase == .up { cancelPointer() }
+        }
         guard let a = activities.first(where: { $0.id == id }), (clients[a.token]?.version ?? 1) >= 2 else { return }
         enqueue(.pointer(activityID: a.activityID, variant: variant, phase: phase, x: Double(point.x), y: Double(point.y)),
                 for: a.token)
@@ -245,7 +284,57 @@ final class ActivityRegistry {
         return out
     }
 
+    private func discardEvents(for old: ClientActivity, replacingWith next: [ActivityVariant: ActivitySurface]? = nil) {
+        if let target = pointerTarget, target.id == old.id,
+           next == nil || next?[target.variant]?.contextID != old.surfaces[target.variant]?.contextID {
+            cancelPointer()
+        }
+        events[old.token]?.removeAll { event in
+            switch event {
+            case let .mode(id, _), let .ended(id): return next == nil && id == old.activityID
+            case let .tap(id, v, _, _), let .pointer(id, v, _, _, _), let .scroll(id, v, _, _, _, _):
+                return id == old.activityID && (next == nil || next?[v]?.contextID != old.surfaces[v]?.contextID)
+            }
+        }
+    }
+
+    var isLocalActivity: ((String) -> Bool)?
+
     private func enqueue(_ event: ActivityEvent, for token: UInt64) {
+        let id: String
+        switch event {
+        case let .mode(raw, _), let .tap(raw, _, _, _), let .ended(raw),
+             let .pointer(raw, _, _, _, _), let .scroll(raw, _, _, _, _, _): id = raw
+        }
+        let key = "\(token)/\(id)"
+        guard pendingDismiss[key] == nil, isLocalActivity?(key) != true else { return }
+        if case let .pointer(_, variant, phase, _, _) = event, phase == .hoverMove || phase == .drag,
+           let last = events[token]?.indices.last,
+           case .pointer(id, variant, phase, _, _)? = events[token]?[last] {
+            events[token]?[last] = event
+            return
+        }
+        if (events[token]?.count ?? 0) >= Self.eventLimit - 4 {
+            // Never discard an accepted down or its up. Under pressure shed motion samples before discrete input.
+            events[token]?.removeAll { queued in
+                switch queued {
+                case .scroll, .pointer(_, _, .drag, _, _), .pointer(_, _, .hoverMove, _, _): return true
+                case .mode:
+                    if case .mode = event { return true }
+                    return false
+                default: return false
+                }
+            }
+            if (events[token]?.count ?? 0) >= Self.eventLimit - 4 {
+                switch event {
+                case .mode, .ended: break
+                case .pointer(_, _, .up, _, _), .pointer(_, _, .hoverExit, _, _):
+                    guard (events[token]?.count ?? 0) < Self.eventLimit - 1 else { return }
+                default: return
+                }
+            }
+        }
+        if case let .pointer(_, variant, .down, _, _) = event { pointerTarget = (key, variant) }
         events[token, default: []].append(event)
         notifyClient?(token)
     }

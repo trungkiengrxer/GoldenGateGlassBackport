@@ -668,49 +668,52 @@ final class ShazamSessionBridge {
     }
 
     private func handleStart(_ session: NSObject) {
-        let oid = ObjectIdentifier(session)
-        let alreadyListening = (listeningSessionID == oid)
-        lastSession = session
-        listeningSessionID = oid
         if shouldSuppressNotifications(), let orig = hookState.origSetSendNotifications {
             typealias SetNotifFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
             unsafeBitCast(orig, to: SetNotifFn.self)(session, NSSelectorFromString("setSendNotifications:"), ObjCBool(false))
         }
-        guard !alreadyListening else { return }
-        deliverOnMain { [weak self, weak session] in
-            guard let self, let session else { return }
+        deliverOnMain { [weak self] in
+            guard let self, self.lastSession !== session || self.listeningSessionID == nil else { return }
+            self.lastSession = session
+            self.listeningSessionID = ObjectIdentifier(session)
             self.onStart?(session)
         }
     }
 
-    private func handleSpectral(_ data: AnyObject?) {
-        guard let array = data as? [NSNumber] else { return }
-        let bars = MusicRecognitionMetrics.sixBarLevels(from: array.map(\.floatValue))
-        deliverOnMain { [weak self] in self?.onSpectral?(bars) }
+    // The delegate receiver is the managed session. The callback argument can be
+    // a child SHSession, so compare the receiver at delivery, not the child.
+    private func deliver(_ owner: AnyObject, terminal: Bool, _ body: @escaping (ShazamSessionBridge) -> Void) {
+        deliverOnMain { [weak self] in
+            guard let self, self.lastSession === owner, self.listeningSessionID == ObjectIdentifier(owner) else { return }
+            if terminal { self.listeningSessionID = nil }
+            body(self)
+        }
     }
 
-    private func handleMatch(_ match: AnyObject?) {
-        listeningSessionID = nil
+    private func handleSpectral(_ data: AnyObject?, owner: AnyObject) {
+        guard let array = data as? [NSNumber] else { return }
+        let bars = MusicRecognitionMetrics.sixBarLevels(from: array.map(\.floatValue))
+        deliver(owner, terminal: false) { $0.onSpectral?(bars) }
+    }
+
+    private func handleMatch(_ match: AnyObject?, owner: AnyObject) {
         guard let matchObj = match as? NSObject,
               let items = matchObj.value(forKey: "mediaItems") as? [NSObject],
               let first = items.first,
               let track = Self.extractTrack(from: first) else {
-            deliverOnMain { [weak self] in self?.onNoMatch?(.notFound) }
+            deliver(owner, terminal: true) { $0.onNoMatch?(.notFound) }
             return
         }
-        deliverOnMain { [weak self] in self?.onMatch?(track) }
+        deliver(owner, terminal: true) { $0.onMatch?(track) }
     }
 
-    private func handleNoMatch(_ error: NSError?) {
-        listeningSessionID = nil
+    private func handleNoMatch(_ error: NSError?, owner: AnyObject) {
         let reason: MusicRecognitionNoMatchReason = Self.isInternetConnectionError(error) ? .noConnection : .notFound
-        deliverOnMain { [weak self] in self?.onNoMatch?(reason) }
+        deliver(owner, terminal: true) { $0.onNoMatch?(reason) }
     }
 
     private func handleCancel(_ session: NSObject) {
-        guard listeningSessionID == ObjectIdentifier(session) || lastSession === session else { return }
-        listeningSessionID = nil
-        deliverOnMain { [weak self] in self?.onCancel?() }
+        deliver(session, terminal: true) { $0.onCancel?() }
     }
 
     static func extractTrack(from mediaItem: NSObject) -> MusicRecognitionTrack? {
@@ -819,7 +822,7 @@ final class ShazamSessionBridge {
             let orig = method_getImplementation(m)
             state.origDidCalculateSpectral = orig
             let block: @convention(block) (AnyObject, AnyObject?) -> Void = { obj, data in
-                state.bridge?.handleSpectral(data)
+                state.bridge?.handleSpectral(data, owner: obj)
                 typealias Fn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
                 unsafeBitCast(orig, to: Fn.self)(obj, NSSelectorFromString("didCalculateSpectralData:"), data)
             }
@@ -831,7 +834,7 @@ final class ShazamSessionBridge {
             let orig = method_getImplementation(m)
             state.origDidFindMatch = orig
             let block: @convention(block) (AnyObject, AnyObject?, AnyObject?) -> Void = { obj, session, match in
-                state.bridge?.handleMatch(match)
+                state.bridge?.handleMatch(match, owner: obj)
                 typealias Fn = @convention(c) (AnyObject, Selector, AnyObject?, AnyObject?) -> Void
                 unsafeBitCast(orig, to: Fn.self)(obj, NSSelectorFromString("session:didFindMatch:"), session, match)
             }
@@ -843,7 +846,7 @@ final class ShazamSessionBridge {
             let orig = method_getImplementation(m)
             state.origDidNotFindMatch = orig
             let block: @convention(block) (AnyObject, AnyObject?, AnyObject?, NSError?) -> Void = { obj, session, sig, err in
-                state.bridge?.handleNoMatch(err)
+                state.bridge?.handleNoMatch(err, owner: obj)
                 typealias Fn = @convention(c) (AnyObject, Selector, AnyObject?, AnyObject?, NSError?) -> Void
                 unsafeBitCast(orig, to: Fn.self)(obj, NSSelectorFromString("session:didNotFindMatchForSignature:error:"), session, sig, err)
             }

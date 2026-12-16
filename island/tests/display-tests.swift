@@ -136,6 +136,20 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         ok(brightnessExt?.targetDisplayID == 222 && brightnessExt?.event == .level(.displayBrightness, value: 0.75, fadeMs: 1000),
            "routing.parseShowDisplayBrightness")
 
+        let direct = "showDisplayBrightness:value:max:isEnabled:"
+        ok(DisplayRouter.shouldForwardToClassicOSD(direct, [1, 0.75, 1.0, false], activeDisplayIDs: [1], mainDisplayID: 1),
+           "routing.disabledBrightnessStaysNative")
+        ok(parseTargetedOSD(direct, [1, Double.nan, 1.0, true]) == nil
+           && parseTargetedOSD(direct, [1, 1.0, Double.infinity, true]) == nil,
+           "routing.nonFiniteBrightnessStaysNative")
+        ok(parseTargetedOSD(chiclets, [5, 1, 500, 1000, 5000, 10000, 1]) == nil,
+           "routing.lockedLevelStaysNative")
+        ok(parseTargetedOSD(chiclets, [5.5, 1, 500, 1000, 5000, 10000, 0]) == nil
+           && parseTargetedOSD(chiclets, [5, 1, 500, 1000, Double.nan, 10000, 0]) == nil,
+           "routing.invalidLevelCannotBeTruncated")
+        ok(parseOSD("showLowBattery:", [Double.nan]) == nil && parseOSD("showLowBattery:", [Double.infinity]) == nil,
+           "routing.nonFiniteBatteryNeverReachesPercentageConversion")
+
         // When only main display (1) has an island (emulate mode):
         // - event targeting 222 returns nil (must NOT show on display 1's island) and forwards to classic 26.6 OSD.
         // - event targeting 0 (nil) or 1 routes to display 1 and is suppressed from classic 26.6 OSD.

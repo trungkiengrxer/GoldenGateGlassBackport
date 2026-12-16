@@ -133,16 +133,36 @@ enum TimerMetrics {
                width: buttonSize, height: buttonSize)
     }
 
+    static func expandedSize(phase: TimerPhase, obstruction: CGRect?, rtl: Bool) -> CGSize {
+        let top = (expandedSize.height - buttonSize) / 2
+        guard let obstruction, obstruction.maxY > top, obstruction.minY < top + buttonSize else { return expandedSize }
+        let left = (phase != .firing) != rtl
+        let extent = left ? -obstruction.minX : obstruction.maxX
+        let required = 2 * (extent + expandedHorizontalPadding + 2 * buttonSize + buttonSpacing)
+        return CGSize(width: min(IslandGeometry.maximumExpandedWidth, max(expandedSize.width, required)), height: expandedSize.height)
+    }
+
+    static func controls(phase: TimerPhase, in size: CGSize = expandedSize, rtl: Bool) -> [CGRect] {
+        let frames = [primaryButtonFrame(in: size), secondaryButtonFrame(in: size)]
+        let shift = phase == .firing ? size.width - expandedHorizontalPadding - frames[1].maxX : 0
+        return frames.map { frame in
+            var rect = frame.offsetBy(dx: shift, dy: 0)
+            if rtl { rect.origin.x = size.width - rect.maxX }
+            return rect
+        }
+    }
+
     /// Hit-tests expanded Timer controls (top-left origin). Returns nil outside buttons so the host collapses.
-    static func buttonAction(at point: CGPoint, phase: TimerPhase, in size: CGSize = expandedSize) -> TimerButtonAction? {
-        if primaryButtonFrame(in: size).contains(point) {
+    static func buttonAction(at point: CGPoint, phase: TimerPhase, in size: CGSize = expandedSize, rtl: Bool = false) -> TimerButtonAction? {
+        let frames = controls(phase: phase, in: size, rtl: rtl)
+        if frames[0].contains(point) {
             switch phase {
             case .running: return .pause
             case .paused: return .resume
             case .firing: return .repeatTimer
             }
         }
-        if secondaryButtonFrame(in: size).contains(point) {
+        if frames[1].contains(point) {
             return phase == .firing ? .dismiss : .cancel
         }
         return nil
@@ -208,6 +228,7 @@ enum TimerSelection {
 // MARK: - SwiftUI Views (27.3 ClockAngel layout)
 
 final class TimerViewModel: ObservableObject {
+    @Published var expandedSize = TimerMetrics.expandedSize
     @Published var snapshot: TimerSnapshot
     @Published var now: Date
 
@@ -289,7 +310,7 @@ struct TimerCompactTrailingView: View {
         let hasHours = text.filter { $0 == ":" }.count >= 2
         Text(text)
             .font(.system(size: TimerMetrics.compactTrailingFontSize(hasHours: hasHours), weight: .medium, design: .rounded).monospacedDigit())
-            .foregroundStyle(TimerMetrics.accentColor.opacity(s.phase == .paused ? TimerMetrics.pausedTextOpacity : 1))
+            .foregroundStyle(s.phase == .firing ? Color.red : TimerMetrics.accentColor.opacity(s.phase == .paused ? TimerMetrics.pausedTextOpacity : 1))
             .lineLimit(1)
             .timerNumericTransition(value: text)
             .frame(height: sensorHeight)
@@ -319,6 +340,16 @@ struct TimerExpandedView: View {
         let primaryFontSize = s.phase == .firing ? m.repeatFontSize : m.playPauseFontSize
 
         HStack(alignment: .center, spacing: 0) {
+            if s.phase == .firing {
+                // ClockAngel 0x10003a390/0x10003aaf4 -> 0x10003a570, weight 0x10003a788, inset 0x10003a858.
+                ViewThatFits(in: .horizontal) {
+                    Text(s.title).font(.system(size: 21, weight: .regular)).fixedSize()
+                    Text(s.title).font(.system(size: 18, weight: .regular)).lineLimit(1)
+                }
+                .padding(.leading, 5)
+                .foregroundStyle(m.accentColor)
+                Spacer(minLength: m.controlsToTextGap)
+            }
             HStack(alignment: .center, spacing: m.buttonSpacing) {
                 ZStack {
                     Circle().fill(m.accentColor.opacity(m.accentBackgroundOpacity))
@@ -338,22 +369,23 @@ struct TimerExpandedView: View {
                 .frame(width: m.buttonSize, height: m.buttonSize)
             }
 
-            Spacer(minLength: m.controlsToTextGap)
-
-            HStack(alignment: .firstTextBaseline, spacing: m.labelDigitsSpacing) {
-                Text(s.title)
-                    .font(.system(size: tier.label, weight: .medium))
-                    .foregroundStyle(m.accentColor)
-                    .lineLimit(1)
-                Text(timeStr)
-                    .font(.system(size: tier.digits, weight: .light, design: .rounded).monospacedDigit())
-                    .foregroundStyle(m.accentColor.opacity(s.phase == .paused ? m.pausedTextOpacity : 1))
-                    .lineLimit(1)
-                    .timerNumericTransition(value: timeStr)
+            if s.phase != .firing {
+                Spacer(minLength: m.controlsToTextGap)
+                HStack(alignment: .firstTextBaseline, spacing: m.labelDigitsSpacing) {
+                    Text(s.title)
+                        .font(.system(size: tier.label, weight: .medium))
+                        .foregroundStyle(m.accentColor)
+                        .lineLimit(1)
+                    Text(timeStr)
+                        .font(.system(size: tier.digits, weight: .light, design: .rounded).monospacedDigit())
+                        .foregroundStyle(m.accentColor.opacity(s.phase == .paused ? m.pausedTextOpacity : 1))
+                        .lineLimit(1)
+                        .timerNumericTransition(value: timeStr)
+                }
             }
         }
         .padding(.horizontal, m.expandedHorizontalPadding)
-        .frame(width: m.expandedSize.width, height: m.expandedSize.height)
+        .frame(width: model.expandedSize.width, height: model.expandedSize.height)
     }
 }
 
@@ -419,13 +451,20 @@ final class MobileTimerBridge {
         for tok in observers { nc.removeObserver(tok) }
     }
 
+    private var refreshGeneration: UInt64 = 0
+
     func refresh() {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         guard let future = manager.perform(NSSelectorFromString("timers"))?.takeUnretainedValue() as? NSObject else { return }
         let successSel = NSSelectorFromString("addSuccessBlock:")
         guard future.responds(to: successSel) else { return }
         let block: @convention(block) (AnyObject?) -> Void = { [weak self] result in
             guard let list = result as? [NSObject] else { return }
-            DispatchQueue.main.async { self?.apply(list) }
+            DispatchQueue.main.async {
+                guard let self, self.refreshGeneration == generation else { return }
+                self.apply(list)
+            }
         }
         _ = future.perform(successSel, with: block)
     }
@@ -501,6 +540,7 @@ final class TimerActivityClient {
     private var tickTimer: Timer?
     private var lastTrailingWidth: CGFloat = 0
     private var lastPhase: TimerPhase?
+    var isFiring: Bool { active && lastPhase == .firing }
     private var debugOverride: TimerSnapshot?
     private var suppressedByAlarm = false
     private var latestSnapshot: TimerSnapshot?
@@ -570,11 +610,32 @@ final class TimerActivityClient {
         updateTicking()
     }
 
-    /// Handles a tap inside the expanded Timer surface (top-left origin). Returns true if a control handled it.
-    func handleExpandedTap(at point: CGPoint) -> Bool {
-        guard active else { return false }
+    private var obstruction: CGRect?
+    func updateExpandedGeometry(_ geometry: IslandGeometry) {
+        guard obstruction != geometry.clientObstruction else { return }
+        obstruction = geometry.clientObstruction
+        cancelPointer()
+        if active { publish(latestSnapshot) }
+    }
+
+    private var pressed: (id: String, phase: TimerPhase, action: TimerButtonAction)?
+    func cancelPointer() { pressed = nil }
+
+    func handlePointer(at point: CGPoint, phase: IslandPanel.DragPhase) -> Bool {
+        guard active else { pressed = nil; return false }
         let snap = viewModel.snapshot
-        guard let action = TimerMetrics.buttonAction(at: point, phase: snap.phase) else { return false }
+        let action = TimerMetrics.buttonAction(at: point, phase: snap.phase, in: viewModel.expandedSize,
+                                               rtl: expandedView.userInterfaceLayoutDirection == .rightToLeft)
+        switch phase {
+        case .began:
+            pressed = action.map { (snap.id, snap.phase, $0) }
+            return pressed != nil
+        case .changed: return pressed != nil
+        case .ended: break
+        }
+        guard let target = pressed else { return false }
+        pressed = nil
+        guard target.id == snap.id, target.phase == snap.phase, let action, action == target.action else { return true }
         if debugOverride != nil {
             applyDebugAction(action)
         } else {
@@ -655,8 +716,9 @@ final class TimerActivityClient {
         let now = Date()
         let becameActive = !active
         if becameActive { onPresenceChange?(true) }
-        let becameFiring = snap.phase == .firing && lastPhase != .firing
+        let becameFiring = snap.phase == .firing && (lastPhase != .firing || viewModel.snapshot.id != snap.id)
         let priorityChanged = (lastPhase == .firing) != (snap.phase == .firing)
+        if lastPhase != snap.phase || viewModel.snapshot.id != snap.id { pressed = nil }
         lastPhase = snap.phase
         viewModel.snapshot = snap
         viewModel.now = now
@@ -668,12 +730,22 @@ final class TimerActivityClient {
         trailingView.frame.size = CGSize(width: trailingW, height: sensorHeight)
         lastTrailingWidth = trailingW
 
+        let rtl = expandedView.userInterfaceLayoutDirection == .rightToLeft
+        let size = TimerMetrics.expandedSize(phase: snap.phase, obstruction: obstruction, rtl: rtl)
+        let resized = viewModel.expandedSize != size
+        if resized {
+            viewModel.expandedSize = size
+            expandedView.frame.size = size
+        }
         let surfaces = buildSurfaces(trailingWidth: trailingW)
         let priority: ActivityPriority = snap.phase == .firing ? .high : .standard
-        if !active || priorityChanged {
+        if !active || priorityChanged || resized {
             active = true
+            let controls = TimerMetrics.controls(phase: snap.phase, in: size, rtl: rtl)
+                .map { ActivityRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
             let req = StartRequest(token: token, activityID: Self.rawActivityID, kind: "timer",
-                                   priority: priority, surfaces: surfaces)
+                                   priority: priority, surfaces: surfaces,
+                                   interactiveRects: [ActivityVariant.expanded.rawValue: controls])
             _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(req))
         } else {
             let req = UpdateRequest(token: token, activityID: Self.rawActivityID, surfaces: surfaces)
@@ -691,7 +763,7 @@ final class TimerActivityClient {
             ActivityVariant.compactLeading.rawValue: ActivitySurface(contextID: 0, width: Double(lead.width), height: Double(lead.height)),
             ActivityVariant.compactTrailing.rawValue: ActivitySurface(contextID: 0, width: Double(trailingWidth), height: Double(sensorHeight)),
             ActivityVariant.minimal.rawValue: ActivitySurface(contextID: 0, width: Double(TimerMetrics.minimalSize.width), height: Double(TimerMetrics.minimalSize.height)),
-            ActivityVariant.expanded.rawValue: ActivitySurface(contextID: 0, width: Double(TimerMetrics.expandedSize.width), height: Double(TimerMetrics.expandedSize.height)),
+            ActivityVariant.expanded.rawValue: ActivitySurface(contextID: 0, width: viewModel.expandedSize.width, height: viewModel.expandedSize.height),
         ]
     }
 

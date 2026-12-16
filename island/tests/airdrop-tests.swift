@@ -498,6 +498,40 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(rx2FailedOut.shouldEmit && rx2FailedOut.progress == nil && rx2FailedOut.sawReceiveFailure,
            "tracker.receiveFailedClearsWithoutReady")
 
+        // The last KVO delivery is queued, but XPC and removal can run on main first.
+        let monitor = AirDropMonitor(observeSystem: false)!
+        var reports: [AirDropProgress?] = []
+        monitor.onChange = { [weak monitor] value in
+            reports.append(value)
+            if value == nil { monitor?.clearSession() }
+        }
+        let proxy = Progress(totalUnitCount: 100)
+        monitor.receive(rxActive)
+        monitor.add(proxy)
+        proxy.completedUnitCount = 100
+        monitor.receive(rxOpen)
+        monitor.remove(proxy)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        ok(reports.count == 2 && reports[1]?.receivedFile?.lastPathComponent == "photo.heic",
+           "monitor.queuedProgressCannotEraseReady")
+        reports.removeAll()
+        let failed = Progress(totalUnitCount: 100)
+        monitor.receive(rx2Active)
+        monitor.add(failed)
+        failed.completedUnitCount = 50
+        monitor.receive(rx2Failed)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        monitor.remove(failed)
+        ok(reports.count == 2 && reports[1] == nil, "monitor.noProxyRevivalAfterFailureAndSynchronousClear")
+        reports.removeAll()
+        let next = Progress(totalUnitCount: 100)
+        monitor.add(next)
+        next.completedUnitCount = 25
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        monitor.remove(next)
+        ok(reports.contains { $0?.fraction == 0.25 } && reports.last.flatMap { $0 }?.isFinished == true,
+           "monitor.nextProxyStillReportsProgressAndCompletion")
+
         // Multi-session aggregation + outgoing completed (no ReadyForOpen).
         var sendTracker = AirDropSnapshotTracker()
         _ = sendTracker.apply(emptySnap!)
@@ -525,6 +559,19 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(multiOut.shouldEmit && multiOut.progress?.itemCount == 2 && near(multiOut.progress?.fraction ?? -1, 0.5),
            "tracker.multiSessionCountAndBytes")
 
+        var inconsistent = multiSnap.records
+        inconsistent[0].completedBytes = inconsistent[0].totalBytes * 2
+        inconsistent[1].completedBytes = 0
+        var aggregate = AirDropSnapshotTracker()
+        _ = aggregate.apply(emptySnap!)
+        let bounded = aggregate.apply(AirDropTransfersSnapshot(records: inconsistent))
+        let expected = Double(inconsistent[0].totalBytes) / 400
+        ok(near(bounded.progress?.fraction ?? -1, expected), "tracker.excessBytesCannotAdvanceOtherTransfer")
+        ok(airDropProgress([(200, 100), (0, 300)])?.fraction == 0.25, "progress.excessBytesStayWithinOneFile")
+
+        ok(airDropProgress([(.max, .max), (0, .max)])?.fraction == 0.5, "progress.totalBeyondInt64")
+        ok(airDropProgress([(90, 0), (10, 100)])?.fraction == 0.1, "progress.unknownSizeDoesNotInflateOtherFile")
+
         let txDoneSnap = snap([
             "receiveTransfers": [],
             "sendTransfers": [
@@ -538,12 +585,45 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
                 ],
             ],
         ])!
+        var overlap = AirDropSnapshotTracker()
+        _ = overlap.apply(rxActive)
+        let concurrent = AirDropTransfersSnapshot(records: rxOpen.records + multiSnap.records.filter { $0.direction == .sending })
+        let busy = overlap.apply(concurrent)
+        ok(busy.activeTransferIDs == ["TX-M"], "tracker.keepsSendingDuringReceiveFinish")
+        let deferred = overlap.apply(txDoneSnap)
+        ok(deferred.emittedReceiveFinish && deferred.lastFile?.lastPathComponent == "photo.heic",
+           "tracker.receiveFinishSurvivesOverlappingSendAndRecordRemoval")
+        ok(!overlap.apply(txDoneSnap).emittedReceiveFinish, "tracker.deferredFinishIsDeliveredOnce")
+        var failedWhileSending = AirDropSnapshotTracker()
+        _ = failedWhileSending.apply(rx2Active)
+        let failure = failedWhileSending.apply(.init(records: rx2Failed.records + multiSnap.records.filter { $0.direction == .sending }))
+        ok(failure.sawReceiveFailure && failure.activeTransferIDs == ["TX-M"], "tracker.failureNotLostBehindActiveSend")
+
+        var missingURL = rxOpen.records[0]
+        missingURL.id = "RX-without-url"
+        missingURL.completedURLs = []
+        var parallel = AirDropSnapshotTracker()
+        _ = parallel.apply(emptySnap!)
+        let first = parallel.apply(.init(records: rxOpen.records + [missingURL]))
+        let second = parallel.nextReceive()
+        ok(first.progress?.receivedFile?.lastPathComponent == "photo.heic" && second?.isFinished == true
+           && second?.receivedFile == nil && parallel.nextReceive() == nil,
+           "tracker.simultaneousReceivesNeverShareFileActions")
+
         let txDoneOut = sendTracker.apply(txDoneSnap)
         ok(txDoneOut.shouldEmit
            && txDoneOut.progress?.direction == .sending
            && txDoneOut.progress?.isFinished == true
            && txDoneOut.progress.map(airDropShouldShowReadyForOpen) == false,
            "tracker.outgoingCompletedNoReadyForOpen")
+
+        var subscription: AirDropTransfersXPCClient.Subscription? = .init()
+        var deliveries: [String] = []
+        subscription?.deliver { deliveries.append("obsolete") }
+        subscription = .init()
+        subscription?.deliver { deliveries.append("current") }
+        withExtendedLifetime(subscription) { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03)) }
+        ok(deliveries == ["current"], "xpc.replacedSubscriptionCannotDeliverQueuedSnapshot")
 
         // Live host contract & XPC monitor smoke check on macOS 26.6.
         ok(AirDropTransfersXPCClient.compatibilityFailure() == nil, "xpc.hostCompatibility")

@@ -162,39 +162,43 @@ struct SpotlightPullGestureTracker {
 
     var isActive: Bool { startPoint != nil }
 
-    mutating func begin(at point: CGPoint, mode: Mode) {
+    private(set) var pullSpeed = 0.0
+    private var lastY: CGFloat = 0
+    private var lastTime: TimeInterval = 0
+
+    mutating func begin(at point: CGPoint, mode: Mode, timestamp: TimeInterval = 0) {
+        pullSpeed = 0
+        lastY = point.y
+        lastTime = timestamp
         self.mode = mode
         self.startPoint = point
         self.triggered = false
     }
 
-    mutating func update(to point: CGPoint) -> SpotlightPullGestureAction {
+    mutating func update(to point: CGPoint, timestamp: TimeInterval = 0) -> SpotlightPullGestureAction {
         guard !triggered, let mode, let start = startPoint else { return .none }
         let dx = abs(point.x - start.x)
-        switch mode {
-        case .show:
-            let pullDown = start.y - point.y
-            guard pullDown >= Self.threshold, pullDown >= dx * Self.verticalDominanceRatio else { return .none }
-            triggered = true
-            return .show
-        case .hide:
-            let pullUp = point.y - start.y
-            guard pullUp >= Self.threshold, pullUp >= dx * Self.verticalDominanceRatio else { return .none }
-            triggered = true
-            return .hide
-        }
+        let direction: CGFloat = mode == .show ? -1 : 1
+        let distance = (point.y - start.y) * direction
+        let dt = timestamp - lastTime
+        let speed = dt > 0 ? (point.y - lastY) * direction / dt : 0
+        lastY = point.y
+        lastTime = timestamp
+        guard distance >= Self.threshold, distance >= dx * Self.verticalDominanceRatio else { return .none }
+        pullSpeed = speed.isFinite ? max(0, speed) : 0
+        triggered = true
+        return mode == .show ? .show : .hide
     }
 
     @discardableResult
     mutating func end() -> Bool {
         let wasTriggered = triggered
-        mode = nil
-        startPoint = nil
-        triggered = false
+        reset()
         return wasTriggered
     }
 
     mutating func reset() {
+        pullSpeed = 0
         mode = nil
         startPoint = nil
         triggered = false
@@ -257,7 +261,53 @@ final class SpotlightCampoRouter {
     var watchPID: ((Int32) -> Void)?
 
     private var states: [UInt32: SpotlightCampoHostState] = [:]
-    private var clientDisplays: [Int32: Set<UInt32>] = [:]
+    private struct Owner: Equatable {
+        let pid: Int32
+        let session: UInt64?
+    }
+    private var owners: [UInt32: Owner] = [:]
+    // Retain only the last versioned event per watched process for exact ACK replay.
+    private var lastEvent: [Int32: SpotlightStateEvent] = [:]
+    private var releaseTokens: [UInt32: (id: UUID, token: Int32)] = [:]
+
+    deinit {
+        for channel in releaseTokens.values where channel.token != NOTIFY_TOKEN_INVALID { notify_cancel(channel.token) }
+    }
+
+    private func observeRelease(_ id: UUID?, display: UInt32, owner: Owner) {
+        if let old = releaseTokens.removeValue(forKey: display), old.token != NOTIFY_TOKEN_INVALID { notify_cancel(old.token) }
+        guard let id else { return }
+        var token: Int32 = NOTIFY_TOKEN_INVALID
+        let status = notify_register_dispatch(spotlightReleaseNotification(id), &token, .main) { [weak self] _ in
+            guard let self, self.owners[display] == owner, self.releaseTokens[display]?.id == id else { return }
+            self.removeDisplay(display)
+        }
+        // Claim identity must survive even if the optional fallback channel is unavailable.
+        releaseTokens[display] = (id, status == NOTIFY_STATUS_OK ? token : NOTIFY_TOKEN_INVALID)
+    }
+
+    fileprivate var pendingPull: (display: UInt32, session: UInt32?, speed: Double)?
+
+    func removeDisplay(_ id: UInt32) {
+        if pendingPull?.display == id { pendingPull = nil }
+        if let channel = releaseTokens.removeValue(forKey: id), channel.token != NOTIFY_TOKEN_INVALID { notify_cancel(channel.token) }
+        owners[id] = nil
+        setState(.idle, for: id)
+    }
+
+    func hideRequest(displayID: UInt32) -> SpotlightVisibilityRequest? {
+        guard let session = owners[displayID]?.session else { return nil }
+        switch state(for: displayID) {
+        case .active, .draggingOut: return SpotlightVisibilityRequest(displayID: displayID, hideSession: session)
+        default: return nil
+        }
+    }
+
+    func signalReady(displayID: UInt32) {
+        guard let owner = owners[displayID], let session = owner.session,
+              case .active = state(for: displayID) else { return }
+        notify_post(spotlightReadyNotification(pid: owner.pid, session: session))
+    }
 
     init(
         geometryProvider: @escaping (UInt32) -> SpotlightCampoHostGeometry?,
@@ -272,7 +322,11 @@ final class SpotlightCampoRouter {
     }
 
     func resetAll() {
-        clientDisplays.removeAll()
+        pendingPull = nil
+        for channel in releaseTokens.values where channel.token != NOTIFY_TOKEN_INVALID { notify_cancel(channel.token) }
+        releaseTokens.removeAll()
+        owners.removeAll()
+        lastEvent.removeAll()
         for displayID in Array(states.keys) {
             setState(.idle, for: displayID)
         }
@@ -315,6 +369,11 @@ final class SpotlightCampoRouter {
                 ))
             }
             let drop = GGSpotlightWire.dropRegion(sensorRect: geom.sensorRect)
+            var speed: Double?
+            if req.fromPull == true, pendingPull?.display == geom.displayID, pendingPull?.session == req.hideSession {
+                speed = pendingPull?.speed
+                pendingPull = nil
+            }
             return encodeSpotlightWire(SpotlightGeometryReply(
                 ok: true,
                 displayID: geom.displayID,
@@ -323,7 +382,9 @@ final class SpotlightCampoRouter {
                 dropRegion: SpotlightWireRect(drop),
                 showWhenIdle: geom.showWhenIdle,
                 inertRect: geom.inertRect.map(SpotlightWireRect.init),
-                hasActiveLiveActivity: geom.hasActiveLiveActivity
+                hasActiveLiveActivity: geom.hasActiveLiveActivity,
+                supportsTakeoverSignal: true,
+                pullSpeed: speed
             ))
 
         case .stateUpdate:
@@ -331,24 +392,74 @@ final class SpotlightCampoRouter {
                   ev.version == spotlightCampoProtocolVersion else {
                 return encodeSpotlightWire(SpotlightAckReply(ok: false, inDropZone: false, dropRegion: nil))
             }
-            let geom = geometryProvider(ev.displayID)
-            let drop = geom.map { GGSpotlightWire.dropRegion(sensorRect: $0.sensorRect) }
-            let targetDisplay = geom?.displayID ?? ev.displayID
-
-            if ev.pid > 0 {
+            let refused = SpotlightAckReply(ok: false, inDropZone: false, dropRegion: nil)
+            guard ev.pid > 0, let geom = geometryProvider(ev.displayID) else { return encodeSpotlightWire(refused) }
+            let targetDisplay = geom.displayID
+            let drop: CGRect? = GGSpotlightWire.dropRegion(sensorRect: geom.sensorRect)
+            let owner = Owner(pid: ev.pid, session: ev.session)
+            let current = owners[targetDisplay]
+            let terminal = ev.phase == .dismissed || ev.phase == .detached
+            if !terminal {
+                let r = ev.panelFrame
+                guard r.x.isFinite, r.y.isFinite, r.width >= 0, r.height >= 0,
+                      (r.x + r.width).isFinite, (r.y + r.height).isFinite,
+                      ev.cornerRadius.isFinite, ev.cornerRadius >= 0,
+                      ev.dragDeltaX.isFinite, ev.dragDeltaY.isFinite else { return encodeSpotlightWire(refused) }
+            }
+            if let seq = ev.sequence, let last = lastEvent[ev.pid], let previous = last.sequence {
+                if seq <= previous {
+                    return encodeSpotlightWire(SpotlightAckReply(ok: terminal && ev == last, inDropZone: false, dropRegion: nil))
+                }
+                if let session = ev.session, let latest = last.session {
+                    guard session >= latest else { return encodeSpotlightWire(refused) }
+                    // A still-open floating panel can acquire a fresh claim after changing displays.
+                    if session == latest, last.phase == .dismissed, !terminal,
+                       ev.releaseID == nil || ev.releaseID == last.releaseID { return encodeSpotlightWire(refused) }
+                }
+            }
+            switch ev.phase {
+            case .willShow: break
+            case .redocked, .draggingIn:
+                guard current == nil || current == owner else { return encodeSpotlightWire(refused) }
+            case .dismissed, .detached:
+                guard current == nil || current == owner else { return encodeSpotlightWire(refused) }
+                if let claim = releaseTokens[targetDisplay], ev.releaseID != claim.id { return encodeSpotlightWire(refused) }
+                // A timed-out acquisition can still be in flight. Record the terminal sequence even when idle.
+                if current == nil, ev.sequence != nil {
+                    lastEvent[ev.pid] = ev
+                    watchPID?(ev.pid)
+                    return encodeSpotlightWire(SpotlightAckReply(ok: true, inDropZone: false, dropRegion: nil))
+                }
+            case .frameChanged, .draggingOut:
+                guard current == owner else { return encodeSpotlightWire(refused) }
+            }
+            if ev.sequence != nil { lastEvent[ev.pid] = ev }
+            if !terminal && current != owner {
+                owners[targetDisplay] = owner
                 watchPID?(ev.pid)
-                clientDisplays[ev.pid, default: []].insert(targetDisplay)
+                guard owners[targetDisplay] == owner else { return encodeSpotlightWire(refused) }
+            }
+            if !terminal && (current != owner || (ev.releaseID != nil && releaseTokens[targetDisplay]?.id != ev.releaseID)) {
+                observeRelease(ev.releaseID, display: targetDisplay, owner: owner)
             }
 
             let frame = ev.panelFrame.cgRect
-            let inDropZone = drop.map { Self.isFrameInRegion(frame, region: $0) } ?? false
+            let inDropZone = ev.session == nil
+                ? (drop.map { Self.isFrameInRegion(frame, region: $0) } ?? false)
+                : GGSpotlightWire.proximity(content: frame, target: geom.inertRect ?? geom.sensorRect) >= 0.5
             let inPreCollapseZone = drop.map {
                 Self.isFrameInRegion(frame, region: GGSpotlightWire.preCollapseRegion(for: $0))
             } ?? false
 
             switch ev.phase {
             case .willShow, .frameChanged, .redocked:
-                setState(.active(frame: frame, cornerRadius: CGFloat(ev.cornerRadius)), for: targetDisplay)
+                let active = SpotlightCampoHostState.active(frame: frame, cornerRadius: CGFloat(ev.cornerRadius))
+                if current != owner && state(for: targetDisplay) == active {
+                    // Readiness belongs to the incoming session even when both panels have identical geometry.
+                    onStateChange(targetDisplay, active)
+                } else {
+                    setState(active, for: targetDisplay)
+                }
             case .draggingOut:
                 setState(.draggingOut(frame: frame, cornerRadius: CGFloat(ev.cornerRadius), dragDelta: CGSize(width: ev.dragDeltaX, height: ev.dragDeltaY)), for: targetDisplay)
             case .draggingIn:
@@ -360,7 +471,7 @@ final class SpotlightCampoRouter {
                     setState(.idle, for: targetDisplay)
                 }
             case .detached, .dismissed:
-                setState(.idle, for: targetDisplay)
+                removeDisplay(targetDisplay)
             }
 
             return encodeSpotlightWire(SpotlightAckReply(
@@ -372,9 +483,9 @@ final class SpotlightCampoRouter {
     }
 
     func clientDied(pid: Int32) {
-        guard let displays = clientDisplays.removeValue(forKey: pid) else { return }
-        for displayID in displays {
-            setState(.idle, for: displayID)
+        lastEvent[pid] = nil
+        for (displayID, owner) in owners where owner.pid == pid {
+            removeDisplay(displayID)
         }
     }
 
@@ -410,15 +521,26 @@ final class SpotlightCampoHost {
     private var source: CFRunLoopSource?
     private var pidSources: [Int32: DispatchSourceProcess] = [:]
 
-    static func postSpotlightToggle() {
-        notify_post(spotlightToggleNotificationName)
+    private var visibilityToken: Int32 = NOTIFY_TOKEN_INVALID
+    private let visibilityName: String
+
+    func requestVisibility(_ request: SpotlightVisibilityRequest, pullSpeed: Double = 0) {
+        if request.hideSession != nil, router.hideRequest(displayID: request.displayID) != request { return }
+        if visibilityToken == NOTIFY_TOKEN_INVALID {
+            guard notify_register_check(visibilityName, &visibilityToken) == NOTIFY_STATUS_OK else { return }
+        }
+        guard notify_set_state(visibilityToken, request.state) == NOTIFY_STATUS_OK else { return }
+        router.pendingPull = pullSpeed.isFinite && pullSpeed > 0 ? (request.displayID, request.hideSession, pullSpeed) : nil
+        if notify_post(visibilityName) != NOTIFY_STATUS_OK { router.pendingPull = nil }
     }
 
     init?(
         portName: String = spotlightCampoPortName,
+        visibilityName: String = spotlightVisibilityNotificationName,
         geometryProvider: @escaping (UInt32) -> SpotlightCampoHostGeometry?,
         onStateChange: @escaping (UInt32, SpotlightCampoHostState) -> Void
     ) {
+        self.visibilityName = visibilityName
         self.router = SpotlightCampoRouter(geometryProvider: geometryProvider, onStateChange: onStateChange)
         self.runLoop = CFRunLoopGetCurrent()
 
@@ -445,6 +567,10 @@ final class SpotlightCampoHost {
     deinit { stop() }
 
     func stop() {
+        if visibilityToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(visibilityToken)
+            visibilityToken = NOTIFY_TOKEN_INVALID
+        }
         for (_, src) in pidSources { src.cancel() }
         pidSources.removeAll()
         router.resetAll()

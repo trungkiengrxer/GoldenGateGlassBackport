@@ -159,9 +159,12 @@ func shouldShowIdlePill(showWhenIdle: Bool, privacyDiameter: CGFloat, hasHiddenA
 /// Springs (FluidSpringParameters dampingRatio / response).
 enum Springs {
     static let transition = (damping: 0.75, response: 0.3843)            // centerHUD.transitions.spring
-    static let contentInteraction = (damping: 1.0, response: 0.3974)     // centerHUD.interaction.contentInteractionSpring
+    static let contentInteraction = (damping: 1.0, response: 0.3974, retargetImpulse: 0.02)
+    // MenuBarAgent 0x1002169e4: scale both response and impulse, except for the impulse-free content spring.
+    static func transitionImpulse(response: Double) -> Double { 0.008 * (response / transition.response) }
     static let momentaryArrivalResponseScale = 0.6                       // centerHUD.transitionPolicy
     static let momentaryDepartureResponseScale = 1.0
+    static let expandedReplacementResponseScale = 0.6                   // transitionPolicy +0x5e0
     static let longPressDuration = 0.2                                   // centerHUD.interaction.longPressDuration
     static let longPressExpansionResponseScale = 0.78                    // 27.3 longPress expansion responseScale (0.30 s)
     /// centerHUD.settling.collisionProgress: throughInert starts its fromInert leg once the toInert leg passes this

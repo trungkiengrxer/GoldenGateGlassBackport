@@ -32,10 +32,15 @@ private let chicletsSelector = "showImage:onDisplayID:priority:msecUntilFade:fil
 /// Bridge event -> island event. OSD image ids seen in ControlCenter 26.6 (M2 log): 1 display brightness, 4 volume at
 /// 0 / muted, 5 and 23 volume. Anything else returns nil and stays with 26.6.
 func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
-    func num(_ i: Int) -> Double? { i < args.count ? (args[i] as? NSNumber)?.doubleValue : nil }
-    if event == chicletsSelector, let image = num(0), let fade = num(3), let filled = num(4), let total = num(5), total > 0 {
+    func num(_ i: Int) -> Double? {
+        guard i < args.count, let value = (args[i] as? NSNumber)?.doubleValue, value.isFinite else { return nil }
+        return value
+    }
+    if event == chicletsSelector {
+        guard let image = num(0).flatMap(Int.init(exactly:)), let fade = num(3).flatMap(UInt32.init(exactly:)),
+              let filled = num(4), let total = num(5), total > 0, num(6) == 0 else { return nil }
         let kind: LevelKind
-        switch Int(image) {
+        switch image {
         case 1: kind = .displayBrightness
         case 4, 5, 23: kind = .volume
         default: return nil
@@ -49,9 +54,12 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
               let symbol = s[2], !symbol.isEmpty, let color = s[3], !color.isEmpty else { return nil }
         return .focus(FocusActivity(identifier: id, name: name, symbol: symbol, colorName: color))
     }
+    if event == "showDisplayBrightness:value:max:isEnabled:" {
+        guard let value = num(1), let maximum = num(2), maximum > 0, num(3) == 1 else { return nil }
+        return .level(.displayBrightness, value: min(max(value / maximum, 0), 1), fadeMs: 1000)
+    }
     if event == "showKeyboardBrightness:max:isEnabled:" || event == "showVolume:max:isEnabled:" || event == "showMute:max:isEnabled:" {
-        guard let value = num(0), value.isFinite, let maximum = num(1), maximum.isFinite, maximum > 0,
-              num(2) == 1,
+        guard let value = num(0), let maximum = num(1), maximum > 0, num(2) == 1,
               event != "showKeyboardBrightness:max:isEnabled:" || SystemControls.keyboardBrightnessFailure() == nil else { return nil }
         return .level(event == "showKeyboardBrightness:max:isEnabled:" ? .keyboardBrightness : .volume,
                       value: min(max(value / maximum, 0), 1), fadeMs: 1000)
@@ -64,7 +72,8 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
         guard num(1) == 1, let name = text(0), !name.isEmpty else { return .focus(nil) }
         return .focus(FocusActivity(identifier: name, name: name, symbol: "moon.fill", colorName: "systemIndigoColor"))
     case "showLowBattery:":
-        return num(0).map { .lowBattery(level: $0) }
+        guard let level = num(0), (0...1).contains(level) else { return nil }
+        return .lowBattery(level: level)
     case "showAccessory:text:", "showAccessory:text:batteryLevel:":
         guard let name = text(0) else { return nil }
         let level = num(2).flatMap(fraction)
@@ -99,18 +108,33 @@ struct IslandController {
     static let bannerDuration = 4.0            // battery, accessory, SmartRouting: protocol default (nil -> standard)
     static let focusSuppression = 1.5          // [I] 26.6 posts the queued Focus banner ~0.25 s after the change
     static let idleAfterInteraction = 0.5      // pointer over the island holds it; released 0.5 s after it leaves
-    // ponytail: [I] 27.3 starts the countdown when the presentation transition completes; here it starts at the event.
+    // CenterHUDClientElementAutoDismissComponent (RE-27-BEHAVIOR §3). The remaining-time formula is inferred.
+    private var deferred: (remaining: Double, expires: Double)?
 
     private(set) var presentation: Presentation? {
         didSet {
+            if dragging, case let .level(previous, _)? = oldValue {
+                if case let .level(current, _)? = presentation { dragging = current == previous }
+                else { dragging = false }
+            }
             guard case let .focus(current, _)? = presentation,
                   case let .focus(previous, _)? = oldValue,
                   current.identifier == previous.identifier else { focusExpanded = false; return }
         }
     }
-    private(set) var deadline: Double?
+    private(set) var deadline: Double? { didSet { deferred = nil } }
     private(set) var focusExpanded = false
-    var nextDeadline: Double? { hovering || dragging ? nil : deadline }
+    var nextDeadline: Double? { deferred?.expires ?? (hovering || dragging ? nil : deadline) }
+
+    mutating func setPresented(_ ready: Bool, now: Double) {
+        guard let deadline, presentation != nil else { return }
+        if ready, let deferred {
+            self.deadline = now >= deferred.expires ? now : now + deferred.remaining
+        } else if !ready, deferred == nil {
+            let remaining = max(0, deadline - now)
+            deferred = (remaining, now + min(remaining * 5, 30))
+        }
+    }
     private var hovering = false, dragging = false
     private var lastFocus: FocusActivity?
     private var power: (isCharging: Bool, lowPowerMode: Bool)?
@@ -171,14 +195,21 @@ struct IslandController {
     }
 
     mutating func tick(now: Double) {
-        guard !hovering, !dragging, let d = deadline, now >= d else { return }
+        guard let d = nextDeadline, now >= d else { return }
         presentation = nil
         deadline = nil
     }
 
     mutating func setHovering(_ h: Bool, now: Double) {
+        guard hovering != h else { return }
         hovering = h
-        if !h, presentation != nil { deadline = now + Self.idleAfterInteraction }
+        if !h, presentation != nil, deferred == nil { deadline = now + Self.idleAfterInteraction }
+    }
+
+    mutating func cancelInteraction(now: Double) {
+        guard dragging || hovering else { return }
+        hovering = false
+        setDragging(false, now: now)
     }
 
     mutating func setDragging(_ d: Bool, now: Double) {
@@ -186,8 +217,10 @@ struct IslandController {
         if !d, presentation != nil { deadline = now + Self.idleAfterInteraction }
     }
 
-    mutating func dragged(to value: Double) {
-        if case let .level(kind, _)? = presentation { presentation = .level(kind, min(max(value, 0), 1)) }
+    @discardableResult mutating func dragged(to value: Double) -> Bool {
+        guard dragging, case let .level(kind, _)? = presentation else { return false }
+        presentation = .level(kind, min(max(value, 0), 1))
+        return true
     }
 
     @discardableResult
@@ -198,7 +231,25 @@ struct IslandController {
         return true
     }
 
-    func suppressesBanner(now: Double) -> Bool { now < suppressUntil }
+    func suppressesBanner(now: Double) -> Bool {
+        guard let presentation, now < suppressUntil else { return false }
+        if case .level = presentation { return false }
+        return true
+    }
+}
+
+struct RecordingStopPress {
+    private var recording: Date?
+    var active: Bool { recording != nil }
+    mutating func cancel() { recording = nil }
+
+    mutating func handle(_ phase: IslandPanel.DragPhase, start: Date?, inside: Bool) -> Bool {
+        if phase == .began { recording = inside ? start : nil; return false }
+        guard let recording, recording == start else { cancel(); return false }
+        guard phase == .ended else { return false }
+        cancel()
+        return inside
+    }
 }
 
 enum PanCapability: Equatable { case none, revealOnly, hideOrReveal }
@@ -424,7 +475,8 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             if owningInteractive { return .interactive }
             // Suppress tap when cursor left the pill vertically without engaging a pan; inert cannot tap either.
             guard engagedPan, let t = tracker else {
-                guard startPoint != nil, context.isPointInsideTarget else { return .none }
+                guard startPoint != nil, context.isPointInsideTarget, latchedPrimary == context.primary,
+                      latchedZone == context.zone, activePanOnAdjunct == context.isAdjunctTarget else { return .none }
                 return .tap
             }
             let cap = SwipePolicy.capability(for: activeZone, element: activePrimary, hasHidden: !hidden.isEmpty)
@@ -435,6 +487,16 @@ struct SwipeInteractionState<Element: SwipeHideable> {
                                               isAdjunctTarget: activePanOnAdjunct)
             return resolve(direction: t.releaseDirection(canCollapse: cap == .hideOrReveal), context: latchedContext)
         }
+    }
+
+    mutating func cancelScroll() {
+        scrollActive = false
+        scrollDelta = .zero
+        scrollTracker = nil
+        scrollLatchedPrimary = nil
+        scrollLatchedZone = nil
+        scrollLatchedCapability = .none
+        activePanOnAdjunct = false
     }
 
     mutating func handleScroll(isBegan: Bool, isChanged: Bool, isEnded: Bool,
@@ -451,14 +513,13 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             scrollLatchedCapability = cap
             activePanOnAdjunct = context.isAdjunctTarget
             scrollTracker = cap == .none ? nil : PanTracker(source: .indirect, isRTL: context.isRTL)
-            return .none
         }
-        if isChanged {
+        if isChanged || (isBegan && (dx != 0 || dy != 0)) {
             guard var t = scrollTracker else { return .none }
             scrollDelta.x += dx
             scrollDelta.y += dy
             let dt = max(timestamp - scrollLastTime, 1.0 / 240.0)
-            let vx = dx / dt
+            let vx = isBegan ? 0 : dx / dt
             scrollLastTime = timestamp
             if !scrollActive {
                 guard abs(Double(scrollDelta.x)) * PanMetrics.indirectSwipeSensitivity >= PanMetrics.startSideDeadZone,
@@ -473,11 +534,7 @@ struct SwipeInteractionState<Element: SwipeHideable> {
             let activeZone = scrollLatchedZone ?? context.zone
             let activePrimary = scrollLatchedPrimary ?? context.primary
             let latchedAdjunct = activePanOnAdjunct
-            defer {
-                scrollActive = false; scrollDelta = .zero; scrollTracker = nil
-                scrollLatchedPrimary = nil; scrollLatchedZone = nil; scrollLatchedCapability = .none
-                activePanOnAdjunct = false
-            }
+            defer { cancelScroll() }
             guard scrollActive, let t = scrollTracker else { return .none }
             let cap = SwipePolicy.capability(for: activeZone, element: activePrimary, hasHidden: !hidden.isEmpty)
             let latchedContext = SwipeContext(zone: activeZone, primary: activePrimary,
@@ -493,7 +550,7 @@ struct SwipeInteractionState<Element: SwipeHideable> {
     private mutating func resolve(direction: PanDirection, context: SwipeContext<Element>) -> SwipeOutcome<Element> {
         switch direction {
         case .collapse:
-            if let primary = context.primary, primary.isUserHideable {
+            if let primary = context.primary, context.eligibleRaw.contains(primary), primary.isUserHideable {
                 hidden.hide(primary)
                 return .hide(primary)
             }
@@ -537,17 +594,8 @@ func parseOSDTargetDisplayID(_ event: String, _ args: [Any]) -> CGDirectDisplayI
 
 /// Parses OSD bridge event together with its explicit targetDisplayID (RouteSystemBannersStep 0x100018c6c).
 func parseTargetedOSD(_ event: String, _ args: [Any]) -> TargetedIslandEvent? {
-    if let e = parseOSD(event, args) {
-        return TargetedIslandEvent(event: e, targetDisplayID: parseOSDTargetDisplayID(event, args))
-    }
-    if event == "showDisplayBrightness:value:max:isEnabled:",
-       args.count >= 3,
-       let v = (args[1] as? NSNumber)?.doubleValue,
-       let m = (args[2] as? NSNumber)?.doubleValue, m > 0 {
-        return TargetedIslandEvent(event: .level(.displayBrightness, value: min(max(v / m, 0), 1), fadeMs: 1000),
-                                   targetDisplayID: parseOSDTargetDisplayID(event, args))
-    }
-    return nil
+    guard let e = parseOSD(event, args) else { return nil }
+    return TargetedIslandEvent(event: e, targetDisplayID: parseOSDTargetDisplayID(event, args))
 }
 
 /// Routes banners strictly by targetDisplayID when specified, or falls back to main / first active display (0x100018c24..0x100018c88).

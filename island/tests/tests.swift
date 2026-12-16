@@ -164,10 +164,44 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         dr.setDragging(true, now: 0.1); dr.dragged(to: 0.7)
         _ = dr.handle(.level(.volume, value: 0.5, fadeMs: 1000), now: 0.2)
         expect(dr.presentation == .level(.volume, 0.7), "ownChangeIgnoredWhileDragging")
+        var replaced = dr
+        _ = replaced.handle(.focus(gaming), now: 1)
+        replaced.tick(now: 5)
+        expect(replaced.presentation == nil, "replacementFocusExpiresWithoutSliderMouseUp")
+        _ = dr.handle(.level(.displayBrightness, value: 0.2, fadeMs: 1000), now: 1)
+        dr.dragged(to: 0.9)
+        expect(dr.presentation == .level(.displayBrightness, 0.2) && dr.nextDeadline == 2,
+               "volumeDragCannotChangeReplacementBrightness")
 
         var f = IslandController()
         expect(f.handle(.focus(gaming), now: 0) && f.presentation == .focus(gaming, isOn: true) && f.deadline == 4, "focusShowsCompact")   // timeoutMode standard = 4 s
         expect(f.suppressesBanner(now: 1.0) && !f.suppressesBanner(now: 2.0), "suppressWindow")
+        var stale = f
+        _ = stale.handle(.level(.volume, value: 0.3, fadeMs: 1000), now: 0.1)
+        expect(!stale.suppressesBanner(now: 0.2), "levelDoesNotInheritFocusSuppression")
+        var late = f
+        late.setHovering(false, now: 0.1)
+        expect(late.deadline == 4, "redundantExitDoesNotShortenNewBanner")
+        var held = f
+        held.setPresented(false, now: 1)
+        held.setPresented(false, now: 2)
+        held.tick(now: 6)
+        expect(held.nextDeadline == 16 && held.presentation != nil, "deferredBannerKeepsOriginalExpiry")
+        held.setPresented(true, now: 7)
+        held.setPresented(true, now: 8)
+        expect(held.nextDeadline == 10, "resumeOnlyRemainingVisibleTime")
+        held.tick(now: 10)
+        expect(held.presentation == nil, "resumedBannerExpires")
+        var expired = f
+        expired.setPresented(false, now: 0)
+        expired.tick(now: 20)
+        expect(expired.presentation == nil && !expired.suppressesBanner(now: 20), "deferredBannerCannotReturnAfterExpiry")
+        var replacedWhileCovered = f
+        replacedWhileCovered.setPresented(false, now: 0)
+        _ = replacedWhileCovered.handle(.level(.volume, value: 0.2, fadeMs: 1000), now: 2)
+        replacedWhileCovered.setPresented(false, now: 2)
+        replacedWhileCovered.setPresented(true, now: 2.25)
+        expect(replacedWhileCovered.nextDeadline == 3.25, "newHUDGetsItsOwnVisibleTime")
         f.tick(now: 5)
         // RE-27-BEHAVIOR s18: Focus off shows the same compact with the last activity, grey, "Off", standard 4 s.
         expect(f.handle(.focus(nil), now: 10) && f.presentation == .focus(gaming, isOn: false) && f.deadline == 14
@@ -449,13 +483,26 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         for _ in 0..<180 { _ = a.step(1.0 / 60) }
         expect(a.isSettled && a.current == compact, "animatorSettles")
 
+        // Preserve the original zero-impulse continuity bound (also used by Campo preview).
+        let expanded = g.expanded(content: nil, type: nil, preference: .defaultPill).shape
         var b = IslandAnimator(g.inert)
-        b.setTarget(g.expanded(content: nil, type: nil, preference: .defaultPill).shape)
+        b.setTarget(expanded, impulse: 0)
         for _ in 0..<6 { _ = b.step(1.0 / 60) }
         let before = b.current
-        b.setTarget(g.inert)
+        b.setTarget(g.inert, impulse: 0)
         let after = b.step(1.0 / 60)
         expect(abs(after.frame.width - before.frame.width) < 15 && !b.isSettled, "animatorRetargetIsContinuous")
+
+        // Closed form for 58 -> 250 pt, then back at 100 ms. The target switch changes velocity, never position.
+        var reversing = IslandAnimator(g.inert)
+        reversing.setTarget(expanded)
+        for _ in 0..<6 { _ = reversing.step(1.0 / 60) }
+        let atTurn = reversing.current
+        reversing.setTarget(g.inert)
+        expect(reversing.current == atTurn && near(atTurn.frame.width, 157.3099947746, 1e-8), "transitionNoPositionJump")
+        let nextFrame = reversing.step(1.0 / 60)
+        expect(!reversing.isSettled && near(nextFrame.frame.width - atTurn.frame.width, 19.8065199617, 1e-8),
+               "transitionReversalInheritsVelocityAndImpulse")
 
         let body = g.expanded(content: CGSize(width: 286, height: 152), type: nil, preference: .standard).shape
         for target in [g.inert, compact, g.minimal(width: 30, hasAdjunct: true).shape] {
@@ -490,6 +537,40 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         fast.setTarget(target, response: Springs.transition.response * Springs.momentaryArrivalResponseScale, damping: Springs.transition.damping)
         for _ in 0..<6 { _ = slow.step(1.0 / 60); _ = fast.step(1.0 / 60) }
         expect(Springs.momentaryArrivalResponseScale == 0.6 && fast.current.frame.width > slow.current.frame.width, "momentaryArrivalFaster")
+
+        // MenuBarAgent 0x10020fa04..0x10020fbd8: subtract the target delta impulse once per positive timestep.
+        for hz in [30.0, 60.0, 120.0] {
+            let dt = 1 / hz
+            var shape = IslandAnimator(g.inert)
+            var width = FluidSpring(value: g.inert.frame.width, velocity: 0)
+            var previous = width.value
+            var error = 0.0
+            for (next, scale) in [(body, 1.0), (body, 1.0), (compact, 0.6), (body, 0.78)] {
+                let response = 0.3843 * scale, omega = 2 * Double.pi / response
+                shape.setTarget(g.inert)
+                _ = shape.step(0)
+                shape.setTarget(next, response: response, damping: 0.75)
+                width.velocity -= (next.frame.width - previous) * omega * omega * (0.008 * scale)
+                width.step(to: next.frame.width, response: response, damping: 0.75, dt: dt)
+                previous = next.frame.width
+                error = max(error, abs(shape.step(dt).frame.width - width.value))
+            }
+            expect(error < 1e-8, "geometryRetargetImpulseAt\(hz)Hz error=\(error)")
+            var content = Tween(0)
+            content.set(1, response: 0.3843, damping: 0.75)
+            _ = content.step(dt)
+            var reference = FluidSpring(value: 0, velocity: 0)
+            reference.step(to: 1, response: 0.3843, damping: 0.75, dt: dt)
+            expect(near(content.value, reference.value, 1e-9), "contentHasNoRetargetImpulseAt\(hz)Hz")
+            var motion = AdjunctMotion(dividing: nil, content: CGSize(width: 16, height: 16), target: compact,
+                                       current: compact, in: g, response: 0.3843)
+            _ = motion.step(dt, primary: compact, in: g)
+            let omega = 2 * Double.pi / 0.3843
+            var unit = FluidSpring(value: 0, velocity: -omega * omega * 0.008)
+            unit.step(to: 1, response: 0.3843, damping: 0.75, dt: dt)
+            expect(near(motion.reveal.value, unit.value, 1e-9) && near(motion.recombinationProgress, unit.value, 1e-9),
+                   "adjunctGeometryAndBoundaryImpulseAt\(hz)Hz")
+        }
 
         // FluidSpring stepped frame by frame with centerHUD.transitions.spring (dampingRatio 0.75, response 0.3843)
         // against the closed form of RE section 7: x = 1 - e^(-beta t) (cos(wd t) + beta / wd sin(wd t)).

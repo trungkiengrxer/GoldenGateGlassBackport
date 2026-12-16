@@ -18,14 +18,21 @@ struct AirDropProgress: Equatable {
     var direction: AirDropDirection = .receiving
     var peerName: String? = nil
     var statusDescription: String? = nil
+    // Never resolve an action from another transfer's most recent URL.
+    var receivedFile: URL? = nil
 }
 
 /// Combined fraction of the files in flight, by bytes. itemCount is transfer sessions in 27.3 (0x10000cb9c), not files;
 /// fallback NSProgress publishes per file with no session id, so concurrent files count as one session.
 func airDropProgress(_ items: [(completed: Int64, total: Int64)]) -> AirDropProgress? {
     guard !items.isEmpty else { return nil }
-    let total = items.reduce(0) { $0 + max($1.total, 0) }, done = items.reduce(0) { $0 + max($1.completed, 0) }
-    return AirDropProgress(fraction: total > 0 ? min(Double(done) / Double(total), 1) : 0, itemCount: 1, isFinished: false)
+    // Counters can arrive out of order. Bound each file before adding, without overflowing Int64.
+    var total = 0.0, done = 0.0
+    for item in items where item.total > 0 {
+        total += Double(item.total)
+        done += Double(min(max(item.completed, 0), item.total))
+    }
+    return AirDropProgress(fraction: total > 0 ? done / total : 0, itemCount: 1, isFinished: false)
 }
 
 /// State after the last item is unpublished: finished, or nothing when the transfer was cancelled.
@@ -323,11 +330,15 @@ struct AirDropSnapshotTracker {
     private var initialized = false
     private var seenTerminalIDs: Set<String> = []
     private var activeIDs: Set<String> = []
+    private var pendingReceives: [AirDropTransferRecord] = []
 
-    mutating func reset() {
-        initialized = false
-        seenTerminalIDs.removeAll()
-        activeIDs.removeAll()
+    mutating func reset() { self = Self() }
+
+    mutating func nextReceive() -> AirDropProgress? {
+        guard activeIDs.isEmpty, !pendingReceives.isEmpty else { return nil }
+        let receive = pendingReceives.removeFirst()
+        return AirDropProgress(fraction: 1, itemCount: 1, isFinished: true, peerName: receive.peerName,
+                               receivedFile: receive.completedURLs.last(where: { $0.isFileURL }))
     }
 
     mutating func apply(_ snapshot: AirDropTransfersSnapshot) -> Output {
@@ -347,6 +358,10 @@ struct AirDropSnapshotTracker {
             seenTerminalIDs.insert(r.id)
         }
 
+        let sawReceiveFail = newlyFailed.contains { $0.direction == .receiving }
+        for record in newlyFinished where record.direction == .receiving {
+            if !pendingReceives.contains(where: { $0.id == record.id }) { pendingReceives.append(record) }
+        }
         let hadActive = !activeIDs.isEmpty
         activeIDs = Set(active.map(\.id))
 
@@ -354,9 +369,7 @@ struct AirDropSnapshotTracker {
             let allHaveBytes = active.allSatisfy { $0.totalBytes > 0 }
             let fraction: Double
             if allHaveBytes {
-                let total = active.reduce(Int64(0)) { $0 + $1.totalBytes }
-                let done = active.reduce(Int64(0)) { $0 + $1.completedBytes }
-                fraction = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0
+                fraction = airDropProgress(active.map { ($0.completedBytes, $0.totalBytes) })?.fraction ?? 0
             } else {
                 let sum = active.reduce(0.0) { $0 + min(max($1.fraction, 0), 1) }
                 fraction = min(max(sum / Double(active.count), 0), 1)
@@ -378,32 +391,22 @@ struct AirDropSnapshotTracker {
                 lastSender: sender,
                 activeTransferIDs: active.map(\.id),
                 emittedReceiveFinish: false,
-                sawReceiveFailure: false,
+                sawReceiveFailure: sawReceiveFail,
                 shouldEmit: true
             )
         }
 
-        if let finished = newlyFinished.first(where: { $0.direction == .receiving }) ?? newlyFinished.first {
-            let isReceive = finished.direction == .receiving
-            return Output(
-                progress: AirDropProgress(
-                    fraction: 1,
-                    itemCount: 1,
-                    isFinished: true,
-                    direction: finished.direction,
-                    peerName: finished.peerName,
-                    statusDescription: nil
-                ),
-                lastFile: isReceive ? finished.completedURLs.last : nil,
-                lastSender: isReceive ? finished.peerName : nil,
-                activeTransferIDs: [],
-                emittedReceiveFinish: isReceive,
-                sawReceiveFailure: false,
-                shouldEmit: true
-            )
+        // Duplicate idle snapshots must not advance the queue behind a visible Ready card.
+        if hadActive || !newlyFinished.isEmpty, let receive = nextReceive() {
+            return Output(progress: receive, lastFile: receive.receivedFile, lastSender: receive.peerName,
+                          activeTransferIDs: [], emittedReceiveFinish: true, sawReceiveFailure: sawReceiveFail, shouldEmit: true)
+        }
+        if let sent = newlyFinished.first(where: { $0.direction == .sending }) {
+            let progress = AirDropProgress(fraction: 1, itemCount: 1, isFinished: true, direction: .sending, peerName: sent.peerName)
+            return Output(progress: progress, lastFile: nil, lastSender: nil, activeTransferIDs: [],
+                          emittedReceiveFinish: false, sawReceiveFailure: sawReceiveFail, shouldEmit: true)
         }
 
-        let sawReceiveFail = newlyFailed.contains { $0.direction == .receiving }
         if hadActive || !newlyFailed.isEmpty {
             return Output(
                 progress: nil,
@@ -461,6 +464,16 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
     private static let sharingPath = "/System/Library/PrivateFrameworks/Sharing.framework/Sharing"
 
     private let queue = DispatchQueue(label: "com.goldengate.island.airdrop.xpc")
+    // One owner on the XPC queue. An old snapshot may still be waiting for main when the iterator is replaced.
+    final class Subscription: Sendable {
+        func deliver(_ body: @escaping () -> Void) {
+            DispatchQueue.main.async { [weak self] in
+                guard self != nil else { return }
+                body()
+            }
+        }
+    }
+    private var subscription: Subscription?
     private var connection: NSXPCConnection?
     private var iteratorObject: AnyObject?
     private var stopped = false
@@ -504,8 +517,8 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
     }
 
     func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
+        // The monitor drops its last reference immediately after requesting stop.
+        queue.async {
             self.stopped = true
             self.reconnectWork?.cancel()
             self.reconnectWork = nil
@@ -583,18 +596,20 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
 
         let conn = NSXPCConnection(machServiceName: Self.serviceName, options: [])
         conn.remoteObjectInterface = invIface
-        conn.interruptionHandler = { [weak self] in
-            self?.queue.async { self?.scheduleReconnectLocked() }
+        let channel = Subscription()
+        subscription = channel
+        let reconnect: @Sendable () -> Void = { [weak self, weak channel] in
+            self?.queue.async { [weak self, weak channel] in
+                guard let self, let channel, self.subscription === channel else { return }
+                self.scheduleReconnectLocked()
+            }
         }
-        conn.invalidationHandler = { [weak self] in
-            self?.queue.async { self?.scheduleReconnectLocked() }
-        }
+        conn.interruptionHandler = reconnect
+        conn.invalidationHandler = reconnect
         conn.resume()
         connection = conn
 
-        guard let proxy = conn.remoteObjectProxyWithErrorHandler({ [weak self] _ in
-            self?.queue.async { self?.scheduleReconnectLocked() }
-        }) as? AirDropXPCInvocationProtocol else {
+        guard let proxy = conn.remoteObjectProxyWithErrorHandler({ _ in reconnect() }) as? AirDropXPCInvocationProtocol else {
             scheduleReconnectLocked()
             return
         }
@@ -615,8 +630,9 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
                 let seqProxy = unsafeBitCast(respSeq, to: AirDropXPCSeqContainerProxy.self)
                 seqProxy.xpcMakeAsyncIterator(for: uuid) { [weak self] iterObj, _, _ in
                     self?.queue.async {
-                        guard let self, !self.stopped, self.connection === conn, let iterObj else {
-                            self?.scheduleReconnectLocked()
+                        guard let self, !self.stopped, self.connection === conn else { return }
+                        guard let iterObj else {
+                            self.scheduleReconnectLocked()
                             return
                         }
                         self.reconnectAttempt = 0
@@ -637,7 +653,7 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
                     self.scheduleReconnectLocked()
                     return
                 }
-                DispatchQueue.main.async { [weak self] in
+                self.subscription?.deliver { [weak self] in
                     self?.onSnapshotData?(data)
                 }
                 self.pumpNextLocked(conn: conn, iterObj: iterObj)
@@ -646,6 +662,7 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
     }
 
     private func teardownLocked() {
+        subscription = nil
         if let iterObj = iteratorObject {
             unsafeBitCast(iterObj, to: AirDropXPCIteratorProxy.self).xpcCancel()
             iteratorObject = nil
@@ -678,8 +695,6 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
 /// Fallback/supplement: `Progress.addSubscriber(forFileURL: ~/Downloads)` (receiving files only).
 final class AirDropMonitor: @unchecked Sendable {   // state touched on the main queue only
     var onChange: ((AirDropProgress?) -> Void)?
-    /// Last received file seen (ReadyForOpen title and Open / Show in Finder buttons).
-    private(set) var lastFile: URL?
     /// Last incoming sender display name resolved from `SFAirDropReceive.AskRequest`.
     private(set) var lastSender: String?
     private var items: [ObjectIdentifier: (Progress, NSKeyValueObservation)] = [:]
@@ -687,14 +702,14 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     private var xpcClient: AirDropTransfersXPCClient?
     private var tracker = AirDropSnapshotTracker()
     private var xpcActiveIDs: [String] = []
-    private var xpcEmittedReceiveFinish = false
-    private var xpcSawReceiveFailure = false
+    private var xpcReceiveEnded = false
 
-    init?() {
+    init?(observeSystem: Bool = true) {
+        guard observeSystem else { return }
         guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return nil }
         subscriber = Progress.addSubscriber(forFileURL: downloads) { [weak self] p in
-            guard let file = Self.receivedFile(p.userInfo) else { return nil }
-            DispatchQueue.main.async { self?.add(p, file) }
+            guard Self.receivedFile(p.userInfo) != nil else { return nil }
+            DispatchQueue.main.async { self?.add(p) }
             return { DispatchQueue.main.async { self?.remove(p) } }
         }
         startTransfersMonitor()
@@ -714,10 +729,12 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     }
 
     func clearSession() {
+        // UI dismissal can be synchronous inside onChange. Only the proxy lifecycle
+        // may consume the XPC terminal markers, not dismissal of the visible card.
         lastSender = nil
-        xpcEmittedReceiveFinish = false
-        xpcSawReceiveFailure = false
     }
+
+    func nextReceive() -> AirDropProgress? { tracker.nextReceive() }
 
     /// The ring's cancel button (27.3 Button(action: cancel), RE s21.4): cancels both active XPC transfers
     /// (incoming or outgoing) and any subscribed NSProgress proxies.
@@ -734,47 +751,40 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
         guard failure == nil else { return }
         let client = AirDropTransfersXPCClient()
         client.onSnapshotData = { [weak self] data in
-            self?.handleTransfersData(data)
+            if let snapshot = parseAirDropTransfersSnapshot(data) { self?.receive(snapshot) }
         }
         if client.start() {
             xpcClient = client
         }
     }
 
-    private func handleTransfersData(_ data: Data) {
-        guard let snapshot = parseAirDropTransfersSnapshot(data) else { return }
+    func receive(_ snapshot: AirDropTransfersSnapshot) {
         let out = tracker.apply(snapshot)
         xpcActiveIDs = out.activeTransferIDs
-        if let sender = out.lastSender { lastSender = sender }
-        if let file = out.lastFile { lastFile = file }
-        if out.emittedReceiveFinish { xpcEmittedReceiveFinish = true }
-        if out.sawReceiveFailure { xpcSawReceiveFailure = true }
+        if out.shouldEmit { lastSender = out.lastSender }
+        if out.emittedReceiveFinish || out.sawReceiveFailure { xpcReceiveEnded = true }
         guard out.shouldEmit else { return }
         onChange?(out.progress)
     }
 
-    private func add(_ p: Progress, _ file: URL) {
-        let o = p.observe(\.completedUnitCount) { [weak self] _, _ in DispatchQueue.main.async { self?.reportNSProgress() } }
-        items[ObjectIdentifier(p)] = (p, o)
-        lastFile = file
-        xpcEmittedReceiveFinish = false
-        xpcSawReceiveFailure = false
+    func add(_ p: Progress) {
+        let id = ObjectIdentifier(p)
+        let o = p.observe(\.completedUnitCount) { [weak self] p, _ in
+            DispatchQueue.main.async { [weak self, weak p] in
+                guard let self, let p, self.items[id]?.0 === p else { return }
+                self.reportNSProgress()
+            }
+        }
+        items[id] = (p, o)
+        if items.count == 1 { xpcReceiveEnded = false }
         reportNSProgress()
     }
 
-    private func remove(_ p: Progress) {
-        items[ObjectIdentifier(p)] = nil
-        guard xpcActiveIDs.isEmpty else { return }
+    func remove(_ p: Progress) {
+        guard items.removeValue(forKey: ObjectIdentifier(p)) != nil, shouldReportProxy else { return }
         if items.isEmpty {   // the last item is in (or was cancelled)
-            if xpcSawReceiveFailure {
-                xpcSawReceiveFailure = false
-                return
-            }
-            if xpcEmittedReceiveFinish {
-                xpcEmittedReceiveFinish = false
-                return
-            }
             if var end = airDropEnd(cancelled: p.isCancelled) {
+                end.receivedFile = Self.receivedFile(p.userInfo)
                 end.peerName = lastSender
                 onChange?(end)
             } else {
@@ -785,12 +795,13 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
         }
     }
 
+    private var shouldReportProxy: Bool {
+        xpcActiveIDs.isEmpty && !xpcReceiveEnded
+    }
+
     private func reportNSProgress() {
-        guard xpcActiveIDs.isEmpty else { return }
-        guard var progress = airDropProgress(items.values.map { (completed: $0.0.completedUnitCount, total: $0.0.totalUnitCount) }) else {
-            onChange?(nil)
-            return
-        }
+        guard shouldReportProxy,
+              var progress = airDropProgress(items.values.map { (completed: $0.0.completedUnitCount, total: $0.0.totalUnitCount) }) else { return }
         progress.peerName = lastSender
         onChange?(progress)
     }

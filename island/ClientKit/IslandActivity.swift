@@ -187,7 +187,7 @@ public enum IslandActivityKit {
         let rects = collectInteractiveRects()
         guard payload != lastSentSurfaces || rects != lastSentRects || expandedLayout != lastSentExpandedLayout else { return }
         let req = UpdateRequest(token: token, activityID: id, surfaces: payload,
-                                interactiveRects: rects != lastSentRects ? rects : nil,
+                                interactiveRects: payload != lastSentSurfaces || rects != lastSentRects ? rects : nil,
                                 expandedLayout: expandedLayout)
         if let rep = ClientSession.shared.send(.update, req, reply: ActivityReply.self), rep.ok {
             lastSentSurfaces = payload
@@ -244,7 +244,7 @@ public enum IslandActivityKit {
         let rects = collectInteractiveRects()
         let req = UpdateRequest(token: token, activityID: id, surfaces: payload,
                                 preferredMode: next,
-                                interactiveRects: rects != lastSentRects ? rects : nil,
+                                interactiveRects: payload != lastSentSurfaces || rects != lastSentRects ? rects : nil,
                                 expandedLayout: expandedLayout)
         if let rep = ClientSession.shared.send(.update, req, reply: ActivityReply.self), rep.ok {
             lastSentSurfaces = payload
@@ -254,15 +254,22 @@ public enum IslandActivityKit {
     }
 
     public func end(dismissAfter: TimeInterval = 0) {
-        ClientSession.shared.unregister(id: id)
-        if isLive, let token = ClientSession.shared.currentToken {
-            _ = ClientSession.shared.send(.end, EndRequest(token: token, activityID: id, dismissAfter: dismissAfter),
-                                          reply: ActivityReply.self)
+        let session = ClientSession.shared
+        guard session.owns(self) else { handleEndedByHost(); return }
+        let delay = dismissAfter.isFinite ? max(0, dismissAfter) : 0
+        if isLive, let token = session.currentToken {
+            let reply = ClientSession.shared.send(.end, EndRequest(token: token, activityID: id, dismissAfter: delay),
+                                                  reply: ActivityReply.self)
+            if delay > 0, reply?.ok == true {
+                // Retain only the retiring contexts. A restart may already own a new set at expiry.
+                let retiring = Array(surfaces.values)
+                surfaces.removeAll()
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    for surface in retiring { surface.close() }
+                }
+            }
         }
-        isLive = false
-        lastSentSurfaces = [:]
-        lastSentRects = [:]
-        closeSurfaces()
+        session.unregister(self)
     }
 
     fileprivate func reRegister(token: UInt64, metrics: HostMetrics) {
@@ -391,7 +398,10 @@ public enum IslandActivityKit {
 @MainActor private final class ClientSession {
     static let shared = ClientSession()
 
-    private struct WeakActivity { weak var value: IslandActivity? }
+    private final class WeakActivity {
+        weak var value: IslandActivity?
+        init(value: IslandActivity) { self.value = value }
+    }
 
     private var transport: IslandClientTransport?
     private var token: UInt64 = 0
@@ -455,15 +465,26 @@ public enum IslandActivityKit {
         transport?.send(message, body, reply: reply)
     }
 
-    func register(_ activity: IslandActivity) {
-        liveActivities[activity.id] = WeakActivity(value: activity)
+    func owns(_ activity: IslandActivity) -> Bool {
+        liveActivities[activity.id]?.value === activity
     }
 
-    func unregister(id: String) {
-        if hoveredActivities.remove(id) != nil {
-            liveActivities[id]?.value?.onHover?(false)
-        }
-        liveActivities.removeValue(forKey: id)
+    func register(_ activity: IslandActivity) {
+        let previous = liveActivities.updateValue(WeakActivity(value: activity), forKey: activity.id)?.value
+        if let previous, previous !== activity { retire(previous) }
+    }
+
+    func unregister(_ activity: IslandActivity) {
+        guard owns(activity) else { return }
+        liveActivities.removeValue(forKey: activity.id)
+        retire(activity)
+    }
+
+    private func retire(_ activity: IslandActivity) {
+        let hovered = hoveredActivities.remove(activity.id) != nil
+        activity.handleEndedByHost()
+        // A hover callback may start a replacement. Never remove by ID after invoking it.
+        if hovered { activity.onHover?(false) }
     }
 
     private func registerClientNotify(token: UInt64) {
@@ -483,32 +504,33 @@ public enum IslandActivityKit {
     }
 
     private func poll() {
-        guard token != 0, let rep = transport?.send(.poll, PollRequest(token: token), reply: PollReply.self) else { return }
+        // Callbacks can synchronously restart even the same object. Bind this batch to its original registrations.
+        let registrations = liveActivities
+        guard token != 0, let transport, let rep = transport.send(.poll, PollRequest(token: token), reply: PollReply.self) else { return }
+        func owner(_ id: String) -> IslandActivity? {
+            guard transport === self.transport, let entry = registrations[id], entry === liveActivities[id] else { return nil }
+            return entry.value
+        }
         for event in rep.events {
             switch event {
             case let .mode(activityID, mode):
-                if mode == .hidden, hoveredActivities.remove(activityID) != nil {
-                    liveActivities[activityID]?.value?.onHover?(false)
-                }
-                liveActivities[activityID]?.value?.handleMode(mode)
+                guard let act = owner(activityID) else { continue }
+                if mode == .hidden, hoveredActivities.remove(activityID) != nil { act.onHover?(false) }
+                owner(activityID)?.handleMode(mode)
             case let .tap(activityID, variant, x, y):
-                liveActivities[activityID]?.value?.onTap?(variant, CGPoint(x: x, y: y))
+                owner(activityID)?.onTap?(variant, CGPoint(x: x, y: y))
             case let .pointer(activityID, variant, phase, x, y):
-                let act = liveActivities[activityID]?.value
+                guard let act = owner(activityID) else { continue }
                 if phase == .hoverMove, hoveredActivities.insert(activityID).inserted {
-                    act?.onHover?(true)
+                    act.onHover?(true)
                 } else if phase == .hoverExit, hoveredActivities.remove(activityID) != nil {
-                    act?.onHover?(false)
+                    act.onHover?(false)
                 }
-                act?.handlePointer(variant: variant, phase: phase, point: CGPoint(x: x, y: y))
+                owner(activityID)?.handlePointer(variant: variant, phase: phase, point: CGPoint(x: x, y: y))
             case let .scroll(activityID, variant, x, y, deltaX, deltaY):
-                liveActivities[activityID]?.value?.handleScroll(variant: variant, point: CGPoint(x: x, y: y),
-                                                                deltaX: deltaX, deltaY: deltaY)
+                owner(activityID)?.handleScroll(variant: variant, point: CGPoint(x: x, y: y), deltaX: deltaX, deltaY: deltaY)
             case let .ended(activityID):
-                if hoveredActivities.remove(activityID) != nil {
-                    liveActivities[activityID]?.value?.onHover?(false)
-                }
-                liveActivities.removeValue(forKey: activityID)?.value?.handleEndedByHost()
+                if let activity = owner(activityID) { unregister(activity) }
             }
         }
     }

@@ -298,7 +298,8 @@ AIRDROP_SWIFTUI_SYMBOLS = (
 def linked_swiftui_imports(dylib):
     if not dylib.is_file():
         return ()
-    out = subprocess.check_output(["nm", "-m", "-u", str(dylib)], text=True)
+    # nm -m may omit the provider for weak imports. Read the bind records instead.
+    out = subprocess.check_output(["xcrun", "dyld_info", "-arch", "x86_64", "-imports", str(dylib)], text=True)
     return tuple(sorted({
         next(part for part in line.split() if part.startswith("_"))
         for line in out.splitlines()
@@ -435,6 +436,8 @@ def main():
         print("SKIP: apple-bin/ not present")
         return 0
     dylib_swiftui_imports = linked_swiftui_imports(args.dylib)
+    if args.dylib.is_file():
+        assert dylib_swiftui_imports, "GGIsland has no detected SwiftUI imports; refusing a partial ABI check"
     required_swiftui = tuple(sorted(set(AIRDROP_SWIFTUI_SYMBOLS) | set(dylib_swiftui_imports)))
     with args.evidence.open() as source:
         rows = list(csv.DictReader(source, delimiter="\t"))
@@ -517,6 +520,21 @@ def main():
         except (AssertionError, ValueError, KeyError) as error:
             failures.append(f"{build} centerhud consumer: {error}")
         if seen != features: failures.append(f"{build}: missing feature checks {sorted(features - seen)}")
+        try:
+            media = images["MediaRemote"]
+            for symbol in ("_OBJC_CLASS_$_MRCommandInfo", "_MRMediaRemoteGetSupportedCommands",
+                           "_MRMediaRemoteCommandInfoGetCommand", "_MRMediaRemoteCommandInfoGetEnabled",
+                           "_MRMediaRemoteCommandInfoCopyOptions"):
+                assert isinstance(media.exports.get(symbol), int), f"missing {symbol}"
+                total += 1
+            for name in ("kMRMediaRemoteCommandInfoPreferredIntervalsKey", "kMRMediaRemoteCommandInfoSkipInterval",
+                         "kMRMediaRemoteOptionSkipInterval", "kMRMediaRemoteSupportedCommandsDidChangeNotification",
+                         "kMRMediaRemoteNowPlayingInfoContentItemIdentifier", "kMRMediaRemoteNowPlayingInfoUniqueIdentifier"):
+                assert media.constant(media.exports["_" + name]) == name, f"wrong skip constant {name}"
+                total += 1
+            print(f"OK   offline.{build}.media-skip-commands")
+        except (AssertionError, ValueError, KeyError, struct.error) as error:
+            failures.append(f"{build} media skip commands: {error}")
         try:
             swiftui = Image(actual_image(build_root, args.apple_bin, "SwiftUI"))
             total += verify_swiftui_exports(required_swiftui, swiftui, images["SwiftUICore"])

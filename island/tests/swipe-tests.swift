@@ -2,6 +2,7 @@
 // Own executable (@main) compiled against island/Sources/*.swift.
 import AppKit
 import Foundation
+import SwiftUI
 
 private var failures = 0
 private func ok(_ c: Bool, _ name: String) { print(c ? "OK   swipe.\(name)" : "FAIL swipe.\(name)"); if !c { failures += 1 } }
@@ -19,8 +20,58 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
             swipeStateTransitionsCompactSplitLockAndDisambiguation()
             panelPanTrackingSettleAndHiddenIdleHitTest()
             longPressClickReleaseSplitAndOutsideDismissal()
+            expandedWithCamera()
         }
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // ProLED 5kcIzTAPl1s, 250.500 s: small camera capsule aligned with the top of expanded playback.
+    @MainActor static func expandedWithCamera() {
+        guard let screen = NSScreen.main else { ok(false, "camera.screen"); return }
+        let panel = IslandPanel(screen: screen)
+        defer { panel.retireDisplay() }
+        let model = NowPlayingModel()
+        model.update(.init(info: NowPlayingInfo(title: "Slide", artist: "The Temper Trap", duration: 201,
+                                                elapsed: 65, rate: 1, timestamp: Date(), artwork: nil), isPlaying: true, bundleID: nil))
+        let playback = NowPlayingExpanded(model: model)
+        let camera = AVModuleMinimal(current: .camera)
+        let icon = NSHostingView(rootView: camera)
+        icon.frame.size = icon.fittingSize
+        let size = CGSize(width: NowPlayingMetrics.expandedWidth, height: NowPlayingMetrics.expandedHeight)
+        let player = NSHostingView(rootView: playback)
+        panel.show(.expanded(player, size: size, type: NowPlayingMetrics.expandedType, adjunct: icon))
+        for _ in 0..<60 { panel.advance(dt: 1.0 / 60) }
+        let body = panel.displayedShape
+        guard let dot = panel.displayedAdjunctShape else { ok(false, "camera.missingAdjunct"); return }
+        let gap = dot.frame.minX - body.frame.maxX
+        ok(near(gap, 8) && near(dot.frame.maxY, body.frame.maxY) && near(dot.frame.height, panel.geometry.sensor.height),
+           "camera.topAligned (body=\(body.frame.size) adjunct=\(dot.frame.size) gap=\(gap))")
+        guard let dir = ProcessInfo.processInfo.environment["GG_ISLAND_RENDER_DIR"] else { return }
+        // Off-screen content and paths only, not a screenshot of the compositor.
+        let rect = body.frame.union(dot.frame).insetBy(dx: -12, dy: -12)
+        guard let ctx = CGContext(data: nil, width: Int(ceil(rect.width)), height: Int(ceil(rect.height)), bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let layer = player.layer, let glyph = ImageRenderer(content: camera).cgImage else {
+            ok(false, "camera.render"); return
+        }
+        ctx.translateBy(x: -rect.minX, y: -rect.minY)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.addPath(islandPath(body)); ctx.addPath(islandPath(dot)); ctx.fillPath()
+        player.layoutSubtreeIfNeeded()
+        player.displayIfNeeded()
+        CATransaction.flush()
+        ctx.saveGState()
+        ctx.translateBy(x: body.frame.minX, y: body.frame.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        layer.render(in: ctx)
+        ctx.restoreGState()
+        ctx.draw(glyph, in: CGRect(x: dot.frame.midX - icon.frame.width / 2, y: dot.frame.midY - icon.frame.height / 2,
+                                   width: icon.frame.width, height: icon.frame.height))
+        guard let image = ctx.makeImage(), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            ok(false, "camera.png"); return
+        }
+        do { try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("playback-camera.png")) }
+        catch { ok(false, "camera.write: \(error)") }
     }
 
     @MainActor static func hooksPointerAndScroll() {
@@ -382,7 +433,14 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
 
         // Active pan stretches/compresses displayedShape via trackingSpring.
         panel.setPan(translation: CGPoint(x: -30, y: 0))
-        for _ in 0..<12 { panel.advance(dt: 1.0 / 60) }
+        panel.advance(dt: 1.0 / 60)
+        let omega = 2 * Double.pi / 0.85
+        var pan = FluidSpring(value: 0, velocity: 30 * omega * omega * 0.02)
+        pan.step(to: -30, response: 0.85, damping: 0.694, dt: 1.0 / 60)
+        let expected = PanLayout.primary(resting: panel.currentShape.frame, sensor: panel.geometry.panMinimumSensor,
+                                         containerWidth: panel.geometry.screen.width, translation: CGPoint(x: pan.value, y: 0), yFraction: 0.5)
+        ok(near(panel.displayedShape.frame.width, expected.frame.width, 0.001), "panel.panUsesTrackingImpulse")
+        for _ in 1..<12 { panel.advance(dt: 1.0 / 60) }
         let compressedWidth = panel.displayedShape.frame.width
         ok(compressedWidth < restWidth - 2 && compressedWidth >= panel.geometry.sensor.width - 0.1,
            "panel.panTrackingShrinks (\(compressedWidth) vs \(restWidth))")
@@ -533,6 +591,17 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
            "split.scrollOnAVAdjunctCannotHide")
         session.hidden = HiddenLiveActivityStack<PassiveElement>()
 
+        _ = session.handleDirect(phase: .began, pointX: 100, pointY: 12, timestamp: 3.2, context: splitPrimaryCtx)
+        let switched = session.handleDirect(phase: .ended, pointX: 101, pointY: 12, timestamp: 3.3, context: splitAdjunctCtx)
+        ok(switched == .none, "click.replacementTargetDoesNotReceivePreviousTap")
+        let firstDelta = session.handleScroll(isBegan: true, isChanged: false, isEnded: false, dx: -35, dy: 0,
+                                               timestamp: 3.4, context: splitPrimaryCtx)
+        if case .panning = firstDelta { ok(true, "scroll.firstDelta") } else { ok(false, "scroll.firstDelta") }
+        session.cancelScroll()
+        let afterCancel = session.handleScroll(isBegan: false, isChanged: false, isEnded: true, dx: 0, dy: 0,
+                                               timestamp: 3.5, context: splitPrimaryCtx)
+        ok(afterCancel == .none && session.hidden.isEmpty, "scroll.cancelDoesNotCommitHide")
+
         // 5. Releasing outside target after vertical move inside deadzone does not emit .tap.
         let outsideTapCtx = SwipeContext<PassiveElement>(
             zone: .compact, primary: .nowPlaying, isInteractiveControlHit: false,
@@ -614,10 +683,122 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         ok(fastPanel.currentShape.frame.width > slowPanel.currentShape.frame.width + 1,
            "panel.longPressResponseScaleFaster (\(fastPanel.currentShape.frame.width) vs \(slowPanel.currentShape.frame.width))")
 
+        // centerHUD.transitionPolicy: replace an expanded primary, but do not accelerate an in-place resize.
+        for replace in [true, false] {
+            let actual = IslandPanel(screen: screen), reference = IslandPanel(screen: screen)
+            let initial = NSView(), baseline = NSView()
+            actual.show(.expanded(initial, size: expSize, type: .standard))
+            reference.show(.expanded(baseline, size: expSize, type: .standard))
+            for _ in 0..<90 { actual.advance(dt: 1.0 / 60); reference.advance(dt: 1.0 / 60) }
+            let next = CGSize(width: 348, height: 200)
+            actual.show(.expanded(replace ? NSView() : initial, size: next, type: .standard))
+            reference.show(.expanded(replace ? NSView() : baseline, size: next, type: .standard), responseScale: replace ? 0.6 : 1)
+            var error = 0.0
+            for _ in 0..<30 {
+                actual.advance(dt: 1.0 / 60); reference.advance(dt: 1.0 / 60)
+                error = max(error, abs(actual.currentShape.frame.width - reference.currentShape.frame.width))
+            }
+            ok(error < 0.001, "panel.expandedReplace=\(replace).responseError=\(error)")
+        }
+
         // 9. Genuine 27.3 throughInert takeover (Music compact -> ToInert -> Campo) & 2-pill split return:
         // Opening Spotlight over an active compact Music pill must shrink smoothly on Springs.transition (~200 ms)
         // instead of snapping to inert in 1 frame, must survive follow-up .active (.frameChanged) calls mid-shrink,
         // and must reverse smoothly if aborted mid-collapse.
+        var stop = RecordingStopPress()
+        let began = Date(timeIntervalSinceReferenceDate: 1)
+        ok(!stop.handle(.began, start: began, inside: true) && stop.active
+           && !stop.handle(.ended, start: began, inside: false) && !stop.active, "recording.releaseOutsideCancelsStop")
+        _ = stop.handle(.began, start: began, inside: true)
+        ok(!stop.handle(.ended, start: began.addingTimeInterval(1), inside: true) && !stop.active,
+           "recording.cannotStopReplacementRecording")
+        _ = stop.handle(.began, start: began, inside: true)
+        ok(stop.handle(.ended, start: began, inside: true) && !stop.active
+           && !stop.handle(.ended, start: began, inside: true), "recording.stopReleasesImmediatelyAndCommitsOnce")
+        let crossing = IslandPanel(screen: screen)
+        let start = NSView(frame: CGRect(x: 0, y: 0, width: 60, height: 22))
+        let destination = NSView(frame: start.frame)
+        crossing.show(.compact(leading: start, trailing: nil))
+        for _ in 0..<60 { crossing.advance(dt: 1.0 / 60) }
+        crossing.show(.compact(leading: destination, trailing: nil), throughInert: true)
+        for _ in 0..<5 { crossing.advance(dt: 1.0 / 60) }
+        ok(crossing.hasCampoActivity, "panel.pendingTransitionRequestsTakeoverSignal")
+        let before = crossing.displayedShape.frame.width
+        var signals = 0, reveals = 0
+        crossing.onCampoReady = { signals += 1 }
+        crossing.onContentRevealed = { reveals += 1 }
+        crossing.setCampoState(.active(frame: .zero, cornerRadius: 45))
+        ok(!crossing.isCampoReady && near(crossing.displayedShape.frame.width, before), "panel.takeoverPreservesInertLeg")
+        for _ in 0..<8 { crossing.advance(dt: 1.0 / 60) }
+        ok(crossing.isCampoReady && signals == 1 && reveals == 0, "panel.takeoverUsesRemainingCollisionTime")
+        crossing.setCampoState(.idle)
+        for _ in 0..<60 { crossing.advance(dt: 1.0 / 60) }
+        ok(crossing.zone == .compact && destination.alphaValue > 0.99 && destination.superview != nil,
+           "panel.takeoverRestoresPendingDestination")
+        crossing.setCampoState(.active(frame: .zero, cornerRadius: 45))
+        crossing.show(.inert)
+        ok(!crossing.hasCampoActivity, "panel.endedDeferredActivityDoesNotDelayClose")
+        crossing.setCampoState(.idle)
+        ok(crossing.zone == .inert, "panel.endedDeferredActivityDoesNotReturn")
+        crossing.retireDisplay()
+        let interruptedPanel = IslandPanel(screen: screen)
+        let previous = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+        let current = NSView(frame: previous.frame)
+        interruptedPanel.show(.compact(leading: previous, trailing: nil))
+        for _ in 0..<60 { interruptedPanel.advance(dt: 1.0 / 60) }
+        interruptedPanel.show(.compact(leading: current, trailing: nil))
+        for _ in 0..<9 { interruptedPanel.advance(dt: 1.0 / 60) }
+        let beforeTakeover = previous.alphaValue
+        interruptedPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        var peak = previous.alphaValue
+        for _ in 0..<10 {
+            interruptedPanel.advance(dt: 1.0 / 60)
+            peak = max(peak, previous.alphaValue)
+        }
+        ok(peak <= beforeTakeover + 0.001, "panel.takeoverNeverRevivesOutgoingContent (start=\(beforeTakeover) peak=\(peak))")
+        interruptedPanel.retireDisplay()
+        let hud = IslandPanel(screen: screen)
+        var arrivalCount = 0
+        hud.onContentRevealed = { arrivalCount += 1 }
+        let level = NSView(frame: previous.frame)
+        hud.show(.compact(leading: level, trailing: nil), momentary: true)
+        hud.advance(dt: 1.0 / 60)
+        ok(hud.awaitingArrival && arrivalCount == 0, "panel.hudDoesNotStartClockOnFirstFrame")
+        for _ in 0..<60 { hud.advance(dt: 1.0 / 60) }
+        ok(!hud.awaitingArrival && arrivalCount == 1 && level.alphaValue > 0.99, "panel.hudArrivalNotifiedOnce")
+        hud.retireDisplay()
+        let reduced = IslandPanel(screen: screen)
+        reduced.reduceMotion = true
+        let one = NSView(frame: previous.frame), two = NSView(frame: previous.frame)
+        reduced.show(.compact(leading: one, trailing: nil))
+        reduced.advance(dt: 1.0 / 120)
+        reduced.show(.split(primary: one, adjunct: two), throughInert: true)
+        reduced.advance(dt: 1.0 / 120)
+        ok(!reduced.isContentCovered && one.alphaValue == 1 && two.alphaValue == 1 && reduced.displayedAdjunctShape != nil,
+           "panel.reduceMotionShowsBothWithoutNeutralDetour")
+        var ready = 0
+        reduced.onCampoReady = { ready += 1 }
+        reduced.setCampoState(.active(frame: .zero, cornerRadius: 45))
+        reduced.advance(dt: 1.0 / 120)
+        ok(ready == 1 && reduced.isCampoReady && reduced.displayedShape == reduced.geometry.inert && one.alphaValue == 0,
+           "panel.reduceMotionTakeoverStillSignalsReady")
+        reduced.setCampoState(.idle)
+        reduced.advance(dt: 1.0 / 120)
+        ok(one.alphaValue == 1 && two.alphaValue == 1 && ready == 1, "panel.reduceMotionRestoresBothOnRelease")
+        let body = NSView(frame: CGRect(x: 0, y: 0, width: 260, height: 84))
+        let tinyIcon = NSView(frame: CGRect(x: 0, y: 0, width: 8, height: 8))
+        reduced.show(.expanded(body, size: body.frame.size, type: nil, shape: .liveActivity, adjunct: tinyIcon))
+        reduced.advance(dt: 1.0 / 60)
+        if let pill = reduced.displayedAdjunctShape?.frame {
+            let screenPoint = CGPoint(x: pill.midX, y: pill.minY + 3)
+            let local = body.convert(reduced.convertPoint(fromScreen: screenPoint), from: nil)
+            let p = CGPoint(x: local.x, y: body.bounds.height - local.y)
+            ok(reduced.containsAdjunct(contentPoint: p) && !reduced.containsAdjunct(contentPoint: .zero),
+               "panel.expandedAdjunctHitIncludesCapsulePadding")
+            reduced.setCampoState(.dropPreview)
+            ok(!reduced.containsAdjunct(contentPoint: p), "panel.coveredAdjunctCannotBeClicked")
+        } else { ok(false, "panel.expandedAdjunctPresent") }
+        reduced.retireDisplay()
         let musicPanel = IslandPanel(screen: screen)
         let albumArt = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
         let waveform = NSView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
@@ -656,6 +837,25 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         ok(primaryDot.alphaValue > 0.98 && adjunctArt.alphaValue > 0.98
            && abs(restoredAdjunctW - settledAdjunctW) < 0.5,
            "panel.campoReturnSplitSettlesFullMitosis (pAlpha=\(primaryDot.alphaValue) aAlpha=\(adjunctArt.alphaValue) w=\(restoredAdjunctW))")
+
+        splitPanel.setCampoState(.dropPreview)
+        splitPanel.advance(dt: 1.0 / 60)
+        ok(primaryDot.alphaValue == 0 && adjunctArt.alphaValue == 0, "panel.dropPreviewHidesBothClients")
+        splitPanel.setCampoState(.idle)
+        let replacement = NSView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+        splitPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
+        for _ in 0..<4 { splitPanel.advance(dt: 1.0 / 60) }
+        splitPanel.show(.compact(leading: replacement, trailing: nil))
+        var flashed = false
+        for _ in 0..<4 {
+            splitPanel.advance(dt: 1.0 / 60)
+            if replacement.superview != nil && replacement.alphaValue > 0 { flashed = true }
+        }
+        ok(!flashed, "panel.replacementNeverFlashesDuringTakeover")
+        for _ in 0..<20 { splitPanel.advance(dt: 1.0 / 60) }
+        splitPanel.setCampoState(.idle)
+        for _ in 0..<60 { splitPanel.advance(dt: 1.0 / 60) }
+        ok(replacement.alphaValue > 0.98 && adjunctArt.superview == nil, "panel.takeoverReturnsLatestClientWithoutOldAdjunct")
 
         // 11. Redocking from .dropPreview -> .active must stay cleanly pinned to inert without flashing live content,
         // and dismissing afterward (.idle) must restore Music and allow smooth privacy-indicator animation.

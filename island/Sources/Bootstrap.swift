@@ -129,6 +129,8 @@ public func ggIslandStart() {
     sink.pointee = { e, a in
         previousSink?(e, a)
         let event = e as String, args = a as? [Any] ?? []
+        // A level already routed to the native HUD must not replay when Campo releases the screen.
+        if case .level? = parseOSD(event, args), IslandHost.shared?.shouldForwardOSD(event, args) == true { return }
         IslandHost.deliverOSD(event: event, args: args) { ev, ar in
             IslandHost.shared?.receive(ev, ar)
         }
@@ -138,6 +140,9 @@ public func ggIslandStart() {
         ObjCBool(IslandHost.shared?.shouldForwardOSD(e as String, a as? [Any] ?? []) ?? true)
     }
     suppress.pointee = { ObjCBool(IslandHost.shared?.suppressesBanner() ?? false) }
+    if let battery = global("gg_island_suppress_low_battery", SuppressFn?.self) {
+        battery.pointee = { ObjCBool(IslandHost.shared?.hasLowBatteryReplacement ?? false) }
+    }
     // Debug harness: `notifyutil -p com.goldengate.island.debug` runs the commands in /tmp/gg-island-debug/cmd
     // (see IslandHost.runDebugScript). Lets the island be driven and photographed from inside ControlCenter, which
     // holds kTCCServiceScreenCapture, without user input.
@@ -261,7 +266,7 @@ func shouldCollapseExpandedClient(at point: CGPoint, interactiveRects: [CGRect])
 /// Passive elements in rank order: AirDrop > screen recording > high-priority clients > AV > standard/low clients > Now Playing.
 func orderedPassiveElements(airDrop: Bool, media: [MediaActivity],
                             highClients: [String], standardClients: [String],
-                            hasNowPlaying: Bool) -> [PassiveElement] {
+                            hasNowPlaying: Bool, clientOrder: [String: Int] = [:], playbackOrder: Int? = nil) -> [PassiveElement] {
     let primaryMedia = media.filter {
         if case .av = $0 { return false }
         return true
@@ -270,12 +275,19 @@ func orderedPassiveElements(airDrop: Bool, media: [MediaActivity],
         if case .av = $0 { return true }
         return false
     }
+    var ordinary = standardClients.map(PassiveElement.client)
+    if hasNowPlaying {
+        // A playback arrival records the next registry order, without re-ranking on metadata ticks.
+        let position = playbackOrder.flatMap { order in
+            standardClients.firstIndex { (clientOrder[$0] ?? order) < order }
+        } ?? ordinary.count
+        ordinary.insert(.nowPlaying, at: position)
+    }
     return (airDrop ? [.airDrop] : [])
         + primaryMedia.map { .media($0) }
         + highClients.map { .client($0) }
         + avMedia.map { .media($0) }
-        + standardClients.map { .client($0) }
-        + (hasNowPlaying ? [.nowPlaying] : [])
+        + ordinary
 }
 
 /// The element the user expanded, while it is still present; it outranks the split (RE 22.20).
@@ -304,11 +316,20 @@ final class IslandHost {
     private(set) var panel: IslandPanel
     private(set) var panels: [CGDirectDisplayID: IslandPanel] = [:]
     private var primaryDisplayID: CGDirectDisplayID = 0
-    let activities: ActivityRegistry
+    private(set) lazy var activities: ActivityRegistry = {
+        let initialSensor = panel.geometry.sensor
+        return ActivityRegistry { [weak self] in
+            let sensor = self?.panel.geometry.sensor ?? initialSensor
+            let h = Double(sensor.height)
+            return HostMetrics(compactMaxWidth: 112, compactHeight: h, minimalMaxWidth: 45, minimalHeight: h,
+                               expandedMaxWidth: Double(IslandGeometry.maximumExpandedWidth), sensorWidth: Double(sensor.width))
+        }
+    }()
     private var activityServer: ActivityServer?
     private var spotlightCampoHost: SpotlightCampoHost?
     private var campoPullDown = SpotlightPullGestureTracker()
     private var campoPullUp = SpotlightPullGestureTracker()
+    private var pullUpRequest: SpotlightVisibilityRequest?
     private var activeCampoPillFrames: [CGDirectDisplayID: CGRect] = [:]
     private var campoPullUpGlobalMonitor: Any?
     private var timerClient: TimerActivityClient?
@@ -326,7 +347,6 @@ final class IslandHost {
     private var lockMode: LockScreenMode = .unlocked
     private var inExpose = false
     private var clientExpanded: String?
-    private var clientPointerTarget: (id: String, variant: ActivityVariant)?
     private var lastHoveredClient: (id: String, variant: ActivityVariant)?
     private var clientViews: [String: [ActivityVariant: LayerHostView]] = [:]
     private var clientCompactViews: (leading: NSView, trailing: NSView?)?
@@ -383,6 +403,7 @@ final class IslandHost {
     private var media: [MediaActivity] = []
     private var recordingStart: Date?   // screen recording first seen [I: screencaptureui's own start time is not read]
     private var recordingExpandedView: NSHostingView<ScreenRecordingExpanded>?
+    private var recordingPress = RecordingStopPress()
     private var avExpandedView: NSHostingView<AVModuleExpanded>?
     private let nativeAV = NativeAVSource()
     private let avPanel = AVPanelModel()
@@ -467,11 +488,9 @@ final class IslandHost {
             panels[m.displayID] = IslandPanel(displayMetrics: m)
         }
         lockedRoutingSnapshot = (displayController.activeDisplayIDs, displayController.mainDisplayID)
-        activities = ActivityRegistry {
-            let h = Double(p.geometry.sensor.height)
-            return HostMetrics(compactMaxWidth: 112, compactHeight: h, minimalMaxWidth: 45, minimalHeight: h,
-                               expandedMaxWidth: Double(IslandGeometry.maximumExpandedWidth),
-                               sensorWidth: Double(p.geometry.sensor.width))
+        if Bundle.main.bundleIdentifier == "com.apple.controlcenter" {
+            notify_register_check("com.goldengate.island.presented.v2", &replacementToken)
+            if replacementToken != NOTIFY_TOKEN_INVALID { notify_set_state(replacementToken, 0) }
         }
         for (id, win) in panels {
             win.orderFrontRegardless()
@@ -497,6 +516,8 @@ final class IslandHost {
             }
             self.render()
         }
+        // Built-in providers receive mode and input directly; they have no polling client.
+        activities.isLocalActivity = { [weak self] id in self?.isLocalClient(id) == true }
         activityServer = ActivityServer(registry: activities, names: ActivityServer.defaultNames)
         if activityServer == nil { log.error("ActivityServer unavailable: client activities disabled") }
         spotlightCampoHost = SpotlightCampoHost(
@@ -505,20 +526,15 @@ final class IslandHost {
                 let id = requested == 0 ? self.primaryDisplayID : CGDirectDisplayID(requested)
                 guard let win = self.panels[id] else { return nil }
                 let m = self.displayController.metricsByDisplay[id]
-                let displayFrame = m?.displayFrame ?? win.frame
-                let sensorRect = m?.dynamicSensorFrame ?? CGRect(
-                    x: win.frame.minX + win.geometry.sensor.minX,
-                    y: win.frame.minY + win.geometry.sensor.minY,
-                    width: win.geometry.sensor.width,
-                    height: win.geometry.sensor.height
-                )
+                let displayFrame = m?.displayFrame ?? win.geometry.screen
+                let sensorRect = m?.dynamicSensorFrame ?? win.geometry.sensor
                 return SpotlightCampoHostGeometry(
                     displayID: UInt32(id),
                     sensorRect: sensorRect,
                     displayFrame: displayFrame,
                     showWhenIdle: showsIdlePill(),
                     inertRect: win.geometry.inert.frame,
-                    hasActiveLiveActivity: win.zone != .inert
+                    hasActiveLiveActivity: win.hasCampoActivity
                 )
             },
             onStateChange: { [weak self] displayID, state in
@@ -534,12 +550,22 @@ final class IslandHost {
                 }
                 self.syncCampoPullUpMonitor()
                 guard let win = self.panels[cgID] else { return }
+                let covered = win.isContentCovered
                 win.setCampoState(state)
+                if win.isCampoReady, case .active = state { win.onCampoReady?() }
+                if covered != win.isContentCovered {
+                    if win.isContentCovered && cgID == self.primaryDisplayID { self.cancelInteractions() }
+                    self.syncPresentation()
+                    self.syncOutsideClickMonitors()
+                    self.syncScreenRecordingTip()
+                }
             }
         )
         let tc = TimerActivityClient(registry: activities, sensorHeight: p.geometry.sensor.height)
         tc.onAutoExpand = { [weak self] id in
             guard let self else { return }
+            // A firing timer is a new alert, not a passive update of the hidden countdown.
+            _ = self.swipe.hidden.revealLast { $0 == .client(id) }
             self.clientExpanded = id
             self.render()
         }
@@ -577,7 +603,8 @@ final class IslandHost {
             self.render()
         }
         musicRecognitionClient = shazam
-        let lo = LockScreenObserver(observeSystem: LockScreenSpace.compatibilityFailure() == nil)
+        // Session and sleep signals still govern input and fallback when lock-space hosting is unavailable.
+        let lo = LockScreenObserver()
         lockMode = lo.mode
         lo.onChange = { [weak self] mode, isDebug in self?.lockModeChanged(mode, isDebug: isDebug) }
         lockObserver = lo
@@ -591,8 +618,10 @@ final class IslandHost {
         if source == nil { log.error("MediaRemote unavailable: Now Playing disabled") }
         source?.onChange = { [weak self] state in
             guard let self else { return }
+            let newSource = self.presence.mode == nil || self.nowPlaying.bundleID != state.bundleID
             self.nowPlaying.update(state)
             self.presence.update(hasTrack: state.info != nil, isPlaying: state.isPlaying, now: self.now)
+            if newSource { self.playbackOrder = self.activities.nextOrder }
             self.render()
         }
         source?.refresh()
@@ -608,6 +637,7 @@ final class IslandHost {
         if mediaMonitor == nil { log.error("SystemStatus media domain unavailable: recording indicators disabled") }
         mediaMonitor?.onChange = { [weak self] activities, dots in
             guard let self else { return }
+            self.latestPrivacyIndicators = dots
             for win in self.panels.values { win.setPrivacyIndicators(dots) }
             self.mediaChanged(activities)
             self.refreshNativeAV()
@@ -632,6 +662,12 @@ final class IslandHost {
     }
 
     private func wirePanelCallbacks(_ win: IslandPanel, displayID: CGDirectDisplayID) {
+        win.onContentRevealed = { [weak self] in
+            self?.syncPresentation()
+            self?.syncOutsideClickMonitors()
+            self?.syncScreenRecordingTip()
+        }
+        win.onCampoReady = { [weak self] in self?.spotlightCampoHost?.router.signalReady(displayID: displayID) }
         win.onObstructionChange = { [weak self] in
             guard let self else { return }
             self.clearFocusPresentation(displayID: displayID)
@@ -659,22 +695,30 @@ final class IslandHost {
     }
 
     deinit {
+        if replacementToken != NOTIFY_TOKEN_INVALID {
+            notify_set_state(replacementToken, 0)
+            notify_cancel(replacementToken)
+        }
         pressHoldWork?.cancel()
         removeOutsideClickMonitors()
         removeCampoPullUpMonitor()
     }
 
+    private var latestPrivacyIndicators: Set<PrivacyIndicatorKind> = []
+
     private func reconcileScreens() {
+        let previousPanel = panel
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
         let descs = Self.descriptors(from: screens)
         let delta = displayController.updateDisplays(descs)
         for id in delta.removed {
+            spotlightCampoHost?.router.removeDisplay(id)
             clearFocusPresentation(displayID: id)
             if let old = panels.removeValue(forKey: id) {
                 lockScreenSpace.undelegate(windowNumber: old.windowNumber)
                 centerHUDSpace.undelegate(windowNumber: old.windowNumber)
-                old.orderOut(nil)
+                old.retireDisplay()
             }
             secondaryShown.removeValue(forKey: id)
             secondarySliders.removeValue(forKey: id)
@@ -687,6 +731,7 @@ final class IslandHost {
             let win = IslandPanel(displayMetrics: m)
             panels[m.displayID] = win
             if m.displayID == primaryDisplayID { panel = win }
+            win.setPrivacyIndicators(latestPrivacyIndicators)
             wirePanelCallbacks(win, displayID: m.displayID)
             updateWindowHosting(win)
         }
@@ -697,6 +742,19 @@ final class IslandHost {
         if let p = panels[primaryDisplayID], panel !== p {
             panel = p
             wirePanelCallbacks(p, displayID: primaryDisplayID)
+        }
+        if panel !== previousPanel {
+            cancelInteractions()
+            slider = nil
+            shown = .none
+            lastPrimary = nil
+            pendingThrough = false
+            splitViews = nil
+            shownExpandedAdjunct = nil
+            shownExpandedAdjunctView = nil
+            clientViews.removeAll()
+            clientCompactViews = nil
+            clientExpandedView = nil
         }
         routingLock.withLock {
             lockedRoutingSnapshot = (displayController.activeDisplayIDs, displayController.mainDisplayID)
@@ -727,14 +785,7 @@ final class IslandHost {
         }
         if let p, p.isFinished {
             let delay = airDropShouldShowReadyForOpen(p) ? AirDropMetrics.readyForOpenDuration : AirDropMetrics.sendCompletedDuration
-            let c = DispatchWorkItem { [weak self] in
-                self?.airDrop = nil
-                self?.airDropExpanded = false
-                self?.airDropExpandedSubtitle = nil
-                self?.airDropReadyKey = nil
-                self?.airDropMonitor?.clearSession()
-                self?.render()
-            }
+            let c = DispatchWorkItem { [weak self] in self?.finishAirDropCard() }
             airDropClear = c
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: c)
         }
@@ -747,7 +798,7 @@ final class IslandHost {
     private func renderAirDrop(_ a: AirDropProgress) {
         slider = nil
         if airDropShouldShowReadyForOpen(a) && !inExpose {
-            let text = airDropReadyText(fileName: airDropMonitor?.lastFile?.lastPathComponent,
+            let text = airDropReadyText(fileName: a.receivedFile?.lastPathComponent,
                                         sender: a.peerName ?? airDropMonitor?.lastSender,
                                         language: BannerMetrics.language)
             let key = (text.title, text.subtitle)
@@ -755,7 +806,7 @@ final class IslandHost {
             guard shown != .airDropReady || expandedAdjunctChanged(beside: .airDrop) || keyChanged else { return }
             let view = AirDropExpandedReadyForOpen(
                 title: text.title, subtitle: text.subtitle,
-                onShowInFinder: { [weak self] in self?.showAirDropFileInFinder() },
+                onShowInFinder: { [weak self] in self?.openAirDropFile(inFinder: true) },
                 onOpen: { [weak self] in self?.openAirDropFile() }
             )
             let size = MainActor.assumeIsolated {
@@ -830,18 +881,18 @@ final class IslandHost {
         }
     }
 
-    private func openAirDropFile() {
-        guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode) else { return }
-        guard let url = airDropMonitor?.lastFile else { return }
-        NSWorkspace.shared.open(url)
-        airDropChanged(nil)
+    private func finishAirDropCard() {
+        guard airDrop?.isFinished == true else { return }
+        airDropChanged(airDropMonitor?.nextReceive())
     }
 
-    private func showAirDropFileInFinder() {
-        guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode) else { return }
-        guard let url = airDropMonitor?.lastFile else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
-        airDropChanged(nil)
+    private func openAirDropFile(inFinder: Bool = false) {
+        guard LockScreenPolicy.allowsAction(.openFile, mode: lockMode), shown == .airDropReady,
+              let current = airDrop, airDropShouldShowReadyForOpen(current),
+              let url = current.receivedFile, url.isFileURL else { return }
+        if inFinder { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        else { NSWorkspace.shared.open(url) }
+        if airDrop == current { finishAirDropCard() }
     }
 
     private func openApplication(bundleID: String?) {
@@ -860,18 +911,36 @@ final class IslandHost {
         clientActivity(for: element)?.bundleID
     }
 
-    private func lockModeChanged(_ newMode: LockScreenMode, isDebug: Bool) {
+    private func cancelInteractions() {
         cancelPressHold()
+        swipe.cancelDirect()
+        swipe.cancelScroll()
+        scrollPanStartY = nil
+        panel.cancelPan()
+        campoPullDown.reset()
+        campoPullUp.reset()
+        activities.cancelPointer()
         focusPointers.removeAll()
+        nowPlaying.cancelScrub()
+        nowPlaying.cancelPress()
+        nowPlayingPointerStartedOnControl = false
+        cancelRecordingPress()
+        avPanel.cancelPointer()
+        timerClient?.cancelPointer()
+        faceTimeClient?.cancelPointer()
+        alarmClient?.cancelPointer()
+        stopwatchClient?.cancelPointer()
+        musicRecognitionClient?.cancelPointer()
+        let time = now
+        displayController.updateAllControllers { $0.cancelInteraction(now: time) }
+        schedule()
+    }
+
+    private func lockModeChanged(_ newMode: LockScreenMode, isDebug: Bool) {
+        cancelInteractions()
         shownFocusExpansion.removeAll()
         focusExpandedSizes.removeAll()
-        if newMode != .unlocked {
-            stopAVPreviews()
-            faceTimeClient?.cancelPointer()
-            alarmClient?.cancelPointer()
-            stopwatchClient?.cancelPointer()
-            musicRecognitionClient?.cancelPointer()
-        }
+        if newMode != .unlocked { stopAVPreviews() }
         lockMode = newMode
         if !isDebug {
             for win in panels.values { updateWindowHosting(win) }
@@ -896,7 +965,7 @@ final class IslandHost {
     private func updateMissionControl(_ active: Bool) {
         guard inExpose != active else { return }
         inExpose = active
-        if active { cancelPressHold() }
+        if active { cancelInteractions() }
         render()
     }
 
@@ -948,12 +1017,61 @@ final class IslandHost {
 
     private var now: Double { CACurrentMediaTime() }
 
+    private var coveredDisplays: Set<CGDirectDisplayID> = []
+    private var replacementMask: UInt64 = 0
+    private var replacementToken: Int32 = NOTIFY_TOKEN_INVALID
+    var hasLowBatteryReplacement: Bool { routingLock.withLock { replacementMask & 4 != 0 } }
+
     func shouldForwardOSD(_ event: String, _ args: [Any]) -> Bool {
-        let (ids, mainID) = routingLock.withLock { lockedRoutingSnapshot }
-        return DisplayRouter.shouldForwardToClassicOSD(event, args, activeDisplayIDs: ids, mainDisplayID: mainID)
+        let (ids, mainID, covered) = routingLock.withLock { (lockedRoutingSnapshot.activeIDs, lockedRoutingSnapshot.mainID, coveredDisplays) }
+        guard let parsed = parseTargetedOSD(event, args), case .level = parsed.event,
+              let target = DisplayRouter.targetDisplay(requested: parsed.targetDisplayID, activeDisplayIDs: ids, mainDisplayID: mainID) else { return true }
+        return covered.contains(target)
     }
 
-    func suppressesBanner() -> Bool { displayController.suppressesBanner(now: now) }
+    func suppressesBanner() -> Bool {
+        guard !lockMode.shouldHideIsland, panels.count == 1, panel.isVisible, !panel.isContentCovered,
+              case .momentary(let banner) = shown, let controller = displayController.controller(for: primaryDisplayID),
+              controller.presentation == banner else { return false }
+        return controller.suppressesBanner(now: now)
+    }
+
+    // NotificationCenter must have affirmative evidence of a replacement before suppressing native UI.
+    // The low bits match NotificationSuppression.m; no filenames, titles or IDs cross the process boundary.
+    private func syncPresentation() {
+        if recordingPress.active && shown != .mediaExpanded(.screenRecording) { cancelRecordingPress() }
+        let time = now
+        for (id, win) in panels {
+            let ready = !win.isContentCovered && !win.awaitingArrival && LockScreenPolicy.allowsBannerDisplay(mode: lockMode)
+            displayController.updateController(for: id) { $0.setPresented(ready, now: time) }
+        }
+        schedule()
+        let visible = presentedElements
+        var mask: UInt64 = 0
+        if lockMode == .unlocked, !panel.isContentCovered, panel.isVisible {
+            if let timer = timerClient, timer.isFiring, let id = timer.activityID, visible.contains(.client(id)) { mask |= 1 }
+            if let alarm = alarmClient, let id = alarm.activityID, visible.contains(.client(id)), let phase = alarm.activePhase {
+                mask |= phase == .firing ? 2 : 16
+            }
+            if case .momentary(.battery(let battery)) = shown, battery.isWarning { mask |= 4 }
+            if visible.contains(.airDrop), let transfer = airDrop,
+               !airDropShouldShowReadyForOpen(transfer) || transfer.receivedFile != nil {
+                mask |= transfer.direction == .sending ? 8 : 32
+            }
+        }
+        let covered = Set(panels.compactMap { id, win in win.isContentCovered || lockMode.shouldHideIsland ? id : nil })
+        routingLock.withLock {
+            coveredDisplays = covered
+            replacementMask = mask
+        }
+        if replacementToken != NOTIFY_TOKEN_INVALID {
+            notify_set_state(replacementToken, (UInt64(getpid()) << 32) | mask)
+        }
+        syncMenuBar()
+        reportClientModes()
+        if panel.isContentCovered { pauseAVPreviews() }
+        else if lockMode == .unlocked, case .mediaExpanded(.av) = shown { resumeAVPreviews() }
+    }
 
     func receive(_ event: String, _ args: [Any]) {
         if lockMode.isLocked { lockObserver?.reconcileIfNeeded() }
@@ -967,15 +1085,25 @@ final class IslandHost {
         render()
     }
 
+    private var presentedElements: Set<Passive> {
+        guard !lockMode.shouldHideIsland, !panel.isContentCovered else { return [] }
+        if case let .split(primary, adjunct) = shown { return [primary, adjunct] }
+        let (zone, primary) = currentSwipeZoneAndPrimary
+        guard let primary else { return [] }
+        if zone == .expanded, let adjunct = shownExpandedAdjunct, shownExpandedAdjunctView != nil { return [primary, adjunct] }
+        return [primary]
+    }
+
     private func syncMenuBar() {
-        let visibleClients = activities.activities.filter { !swipe.hidden.contains(.client($0.id)) }
+        let presented = presentedElements
+        let visibleClients = activities.activities.filter { presented.contains(.client($0.id)) }
         let hasTimer = visibleClients.contains {
             $0.id == timerClient?.activityID || ($0.bundleID == "com.apple.ClockAngel" && $0.kind == "timer")
         }
         let hasFaceTime = visibleClients.contains { $0.id == faceTimeClient?.activityID }
-        let hasMedia = !effectiveMedia.filter { !swipe.hidden.contains(.media($0)) }.isEmpty
+        let hasMedia = presented.contains { if case .media = $0 { return true }; return false }
             || visibleClients.contains { $0.replacesMicrophoneActivity || $0.bundleID == "com.apple.screencaptureui" }
-        let hasNowPlaying = !swipe.hidden.contains(.nowPlaying) && presence.mode != nil
+        let hasNowPlaying = presented.contains(.nowPlaying)
         let hasMusicRecognition = visibleClients.contains {
             $0.id == musicRecognitionClient?.activityID || $0.bundleID == MusicRecognitionActivityClient.bundleID
         }
@@ -986,7 +1114,8 @@ final class IslandHost {
     }
 
     private func render() {
-        syncMenuBar()
+        defer { syncPresentation() }
+        timerClient?.updateExpandedGeometry(panel.geometry)
         alarmClient?.updateExpandedGeometry(panel.geometry)
         stopwatchClient?.updateExpandedGeometry(panel.geometry)
         musicRecognitionClient?.updateExpandedGeometry(panel.geometry)
@@ -996,7 +1125,7 @@ final class IslandHost {
         }
         defer {
             switch (lockMode, shown) {
-            case (.unlocked, .mediaExpanded(.av)): resumeAVPreviews()
+            case (.unlocked, .mediaExpanded(.av)): break // syncPresentation accounts for takeover visibility.
             case (.unlocked, .momentary):
                 if case .av? = mediaExpanded { pauseAVPreviews() } else { stopAVPreviews() }
             default: stopAVPreviews()
@@ -1065,8 +1194,6 @@ final class IslandHost {
                 }
             }
             syncScreenRecordingTip()
-            reportClientModes()
-            schedule()
             return
         }
         if case let .level(kind, value) = p {
@@ -1084,8 +1211,6 @@ final class IslandHost {
         }
         shown = .momentary(p)
         syncScreenRecordingTip()
-        reportClientModes()
-        schedule()
     }
 
     private func isCompactScreenRecordingShown() -> Bool {
@@ -1097,7 +1222,7 @@ final class IslandHost {
     }
 
     private func syncScreenRecordingTip() {
-        let active = isCompactScreenRecordingShown() && !lockMode.isLocked && panel.isVisible
+        let active = isCompactScreenRecordingShown() && !lockMode.isLocked && panel.isVisible && !panel.isContentCovered
         screenRecordingTip.sync(isCompactScreenRecording: active, anchorFrame: panel.frame)
     }
 
@@ -1205,7 +1330,9 @@ final class IslandHost {
     }
 
     private var effectiveMedia: [MediaActivity] {
-        let replacing = Set(activities.activities.filter(\.replacesMicrophoneActivity).map(\.bundleID))
+        let replacing = Set(activities.activities.filter {
+            $0.replacesMicrophoneActivity && !swipe.hidden.contains(.client($0.id))
+        }.map(\.bundleID))
         let camera = mediaMonitor?.cameraBundles ?? []
         let mic = mediaMonitor?.microphoneBundles ?? []
         let screen = mediaMonitor?.screenBundles ?? []
@@ -1223,12 +1350,16 @@ final class IslandHost {
                                         hideAttachedAVModule: hideAV)
     }
 
+    private var playbackOrder: Int?
     private var rawPassiveElements: [Passive] {
         let high = activities.activities.filter { $0.priority == .high }.map(\.id)
-        let standard = activities.activities.filter { $0.priority != .high }.map(\.id)
+        let standard = activities.activities.filter { $0.priority == .standard }.sorted { $0.order > $1.order }
+        let low = activities.activities.filter { $0.priority == .low }.map { Passive.client($0.id) }
         return orderedPassiveElements(airDrop: airDrop != nil, media: effectiveMedia,
-                                      highClients: high, standardClients: standard,
-                                      hasNowPlaying: presence.mode != nil)
+                                      highClients: high, standardClients: standard.map(\.id),
+                                      hasNowPlaying: presence.mode != nil,
+                                      clientOrder: Dictionary(uniqueKeysWithValues: standard.map { ($0.id, $0.order) }),
+                                      playbackOrder: playbackOrder) + low
     }
 
     private var lockEligiblePassiveElements: [Passive] {
@@ -1250,7 +1381,10 @@ final class IslandHost {
         }
     }
 
+    private let remoteHostingAvailable = LayerHostView.compatibilityFailure() == nil
+
     private func effectiveClientMode(_ activity: ClientActivity) -> ActivityMode {
+        guard remoteHostingAvailable || isLocalClient(activity.id) else { return .hidden }
         let allowed = LockScreenPolicy.allowsUserExpansion(.client(activity.id), bundleID: activity.bundleID, mode: lockMode, activityKind: activity.kind,
             showsOnLockScreen: activity.showsOnLockScreen, allowsLockScreenExpansion: activity.allowsLockScreenExpansion)
         let requested: ActivityMode = clientExpanded == activity.id && allowed ? .expanded : .compact
@@ -1426,12 +1560,16 @@ final class IslandHost {
     private func reportClientModes() {
         for a in activities.activities {
             let mode: ActivityMode
-            switch shown {
+            let visible: Shown = panel.isContentCovered || lockMode.shouldHideIsland ? .none : shown
+            switch visible {
+            case .none: mode = .hidden
             case .client(a.id): mode = .compact
             case .clientMinimal(a.id): mode = .minimal
             case .clientExpanded(a.id): mode = .expanded
             case let .split(p, adj) where p == .client(a.id) || adj == .client(a.id): mode = .minimal
-            default: mode = .hidden
+            default:
+                mode = currentSwipeZoneAndPrimary.0 == .expanded && shownExpandedAdjunct == .client(a.id)
+                    && shownExpandedAdjunctView != nil ? .minimal : .hidden
             }
             if a.id == timerClient?.activityID { timerClient?.setMode(mode) }
             if a.id == alarmClient?.activityID { alarmClient?.setMode(mode) }
@@ -1447,7 +1585,8 @@ final class IslandHost {
         let element = adjunctBesideExpanded(expanded: e, elements: passiveElements,
             consequentialClientIDs: consequentialClientIDs(activities: activities.activities, faceTimeID: faceTimeClient?.activityID))
         let view: NSView?
-        if let element, case .split(_, element) = shown { view = splitViews?.adjunct }
+        if let element, case .client = element { view = minimalView(element) }
+        else if let element, case .split(_, element) = shown { view = splitViews?.adjunct }
         else if element != nil, element == shownExpandedAdjunct { view = shownExpandedAdjunctView }
         else { view = element.flatMap(minimalView) }
         shownExpandedAdjunct = element
@@ -1457,8 +1596,11 @@ final class IslandHost {
 
     /// An element arrived or left beside the expanded body: show it again so the adjunct splits off or recombines.
     private func expandedAdjunctChanged(beside e: Passive) -> Bool {
-        adjunctBesideExpanded(expanded: e, elements: passiveElements,
-            consequentialClientIDs: consequentialClientIDs(activities: activities.activities, faceTimeID: faceTimeClient?.activityID)) != shownExpandedAdjunct
+        let next = adjunctBesideExpanded(expanded: e, elements: passiveElements,
+            consequentialClientIDs: consequentialClientIDs(activities: activities.activities, faceTimeID: faceTimeClient?.activityID))
+        if next != shownExpandedAdjunct { return true }
+        if let next, case .client = next { return minimalView(next) !== shownExpandedAdjunctView }
+        return false
     }
 
     private func minimalView(_ m: MediaActivity) -> NSView {
@@ -1475,8 +1617,15 @@ final class IslandHost {
 
     private func renderSplit(_ p: Passive, _ a: Passive) {
         slider = nil
-        guard shown != .split(p, a), let pv = minimalView(p),
-              let av = (shownExpandedAdjunct == a ? shownExpandedAdjunctView : nil) ?? minimalView(a) else { return }
+        let steady = shown == .split(p, a)
+        func resolve(_ element: Passive, cached: NSView?) -> NSView? {
+            if case .client = element { return minimalView(element) }
+            return cached ?? minimalView(element)
+        }
+        let cachedAdjunct = steady ? splitViews?.adjunct : (shownExpandedAdjunct == a ? shownExpandedAdjunctView : nil)
+        guard let pv = resolve(p, cached: steady ? splitViews?.primary : nil),
+              let av = resolve(a, cached: cachedAdjunct) else { return }
+        if steady, splitViews?.primary === pv, splitViews?.adjunct === av { return }
         if !inExpose {
             airDropExpanded = false
             mediaExpanded = nil
@@ -1591,10 +1740,17 @@ final class IslandHost {
         case (.nowPlaying(.expanded), .ended):
             let startedOnControl = nowPlayingPointerStartedOnControl
             nowPlayingPointerStartedOnControl = false
-            if let t = nowPlaying.endScrub() {
-                if LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode), source?.seek(to: t) != true {
-                    log.error("MRMediaRemoteSetElapsedTime failed")
+            if let pressed = nowPlaying.pressed,
+               NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != pressed { nowPlaying.cancelPress() }
+            if nowPlaying.scrub != nil {
+                nowPlaying.moveScrub(x: p.x)
+                guard LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode),
+                      let duration = nowPlaying.info?.duration, let fraction = nowPlaying.scrubValue,
+                      source?.seek(to: duration * fraction) == true else {
+                    nowPlaying.cancelScrub()
+                    return
                 }
+                _ = nowPlaying.endScrub()
             } else if let cmd = nowPlaying.release() {
                 if LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode), source?.send(cmd) != true {
                     log.error("MRMediaRemoteSendCommand failed")
@@ -1804,7 +1960,12 @@ final class IslandHost {
     private func splitHit(at p: CGPoint) -> (onAdjunct: Bool, point: CGPoint)? {
         guard case .split = shown, let sv = splitViews else { return nil }
         let adjunctPoint = convertTopLeft(p, from: sv.primary, to: sv.adjunct)
-        return sv.adjunct.bounds.contains(adjunctPoint) ? (true, adjunctPoint) : (false, p)
+        return panel.containsAdjunct(contentPoint: p) ? (true, adjunctPoint) : (false, p)
+    }
+
+    private func expandedAdjunct(at p: CGPoint?) -> Passive? {
+        guard currentSwipeZoneAndPrimary.0 == .expanded, let p, panel.containsAdjunct(contentPoint: p) else { return nil }
+        return shownExpandedAdjunct
     }
 
     private func clientTarget(at p: CGPoint) -> (id: String, variant: ActivityVariant, point: CGPoint)? {
@@ -1893,6 +2054,9 @@ final class IslandHost {
         if slider != nil { return true }
         guard let p else { return false }
         switch shown {
+        case .mediaExpanded(.screenRecording):
+            guard let view = recordingExpandedView else { return false }
+            return ScreenRecordingMetrics.stopButtonFrame(in: view.frame.size).contains(p)
         case .mediaExpanded(.av): return avPanel.hit(p) != nil
         case .nowPlaying(.expanded):
             return NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration)
@@ -1933,6 +2097,9 @@ final class IslandHost {
         if case let .split(p, a) = shown {
             onAdjunct = contentPoint.flatMap { splitHit(at: $0)?.onAdjunct } ?? false
             target = splitExpansionTarget(onAdjunct: onAdjunct, primary: p, adjunct: a)
+        } else if let adjunct = expandedAdjunct(at: contentPoint) {
+            onAdjunct = true
+            target = adjunct
         } else {
             onAdjunct = false
             target = primary
@@ -1945,6 +2112,9 @@ final class IslandHost {
     }
 
     private func pressHoldTarget(at p: CGPoint?) -> PressHoldTarget? {
+        if let target = expandedAdjunct(at: p) {
+            return isPassiveExpandable(target) ? .passive(target, throughInert: true) : nil
+        }
         if isInteractiveControlHit(at: p) { return nil }
         switch shown {
         case .airDrop where airDrop?.isFinished == false:
@@ -2010,7 +2180,8 @@ final class IslandHost {
             case (.nowPlaying(.compact), .nowPlaying): stillMatches = true
             case let (.client(id), .client(id2)), let (.clientMinimal(id), .client(id2)): stillMatches = id == id2
             case let (.split(p, a), e): stillMatches = e == (throughInert ? a : p)
-            default: stillMatches = false
+            default: stillMatches = throughInert && currentSwipeZoneAndPrimary.0 == .expanded
+                && shownExpandedAdjunct == element && shownExpandedAdjunctView != nil && !panel.isContentCovered
             }
             guard stillMatches else { pressHold.cancel(); return }
             swipe.cancelDirect()
@@ -2020,6 +2191,12 @@ final class IslandHost {
     }
 
     private func expandPassive(_ element: Passive, throughInert: Bool) {
+        if throughInert {
+            airDropExpanded = false
+            mediaExpanded = nil
+            clientExpanded = nil
+            if presence.mode == .expanded && element != .nowPlaying { presence.toggleExpanded() }
+        }
         switch element {
         case .airDrop: airDropExpanded = true
         case let .media(m): mediaExpanded = m
@@ -2050,16 +2227,20 @@ final class IslandHost {
             switch event.type {
             case .leftMouseDown:
                 if self.lockMode == .unlocked,
-                   self.activeCampoPillFrames.values.contains(where: { $0.contains(screenPt) }) {
-                    self.campoPullUp.begin(at: screenPt, mode: .hide)
+                   let display = self.activeCampoPillFrames.first(where: { $0.value.contains(screenPt) })?.key,
+                   let request = self.spotlightCampoHost?.router.hideRequest(displayID: display) {
+                    self.pullUpRequest = request
+                    self.campoPullUp.begin(at: screenPt, mode: .hide, timestamp: event.timestamp)
                 } else {
                     self.campoPullUp.reset()
                 }
             case .leftMouseDragged:
                 guard self.lockMode == .unlocked else { self.campoPullUp.reset(); return }
-                if self.campoPullUp.update(to: screenPt) == .hide {
+                if self.campoPullUp.update(to: screenPt, timestamp: event.timestamp) == .hide {
+                    if let request = self.pullUpRequest {
+                        self.spotlightCampoHost?.requestVisibility(request, pullSpeed: self.campoPullUp.pullSpeed)
+                    }
                     self.campoPullUp.reset()
-                    DispatchQueue.main.async { SpotlightCampoHost.postSpotlightToggle() }
                 }
             case .leftMouseUp:
                 self.campoPullUp.reset()
@@ -2075,7 +2256,7 @@ final class IslandHost {
     }
 
     private func syncOutsideClickMonitors() {
-        let shouldArm = !lockMode.shouldHideIsland
+        let shouldArm = !lockMode.shouldHideIsland && !panel.isContentCovered && !inExpose
             && OutsideClickDismissal.shouldArm(isPassiveOrLiveExpanded: isPassiveExpandedShown,
                                                isFocusExpanded: anyFocusExpanded)
         guard shouldArm else { removeOutsideClickMonitors(); return }
@@ -2093,14 +2274,15 @@ final class IslandHost {
             guard let self else { return }
             let screenPt = NSEvent.mouseLocation
             if self.panels.values.contains(where: { $0.containsHit(screenPoint: screenPt) }) { return }
-            DispatchQueue.main.async { [weak self] in self?.collapseExpandedOnOutsideClick() }
+            // AppKit delivers global monitors on main. Do not dismiss a replacement on a later turn.
+            self.collapseExpandedOnOutsideClick()
         }
     }
 
     private func collapseExpandedOnOutsideClick() {
         cancelPressHold()
         swipe.cancelDirect()
-        clientPointerTarget = nil
+        activities.cancelPointer()
         nowPlayingPointerStartedOnControl = false
         nowPlaying.cancelScrub()
         nowPlaying.cancelPress()
@@ -2182,17 +2364,19 @@ final class IslandHost {
         switch phase {
         case .began:
             if lockMode == .unlocked, campoIdleOnPrimary, !isInteractiveControlHit(at: contentPoint) {
-                campoPullDown.begin(at: windowPoint, mode: .show)
+                campoPullDown.begin(at: windowPoint, mode: .show, timestamp: timestamp)
             } else {
                 campoPullDown.reset()
             }
         case .changed:
             if campoPullDown.triggered { return }
-            if lockMode == .unlocked, !pressHold.hasFired, campoPullDown.update(to: windowPoint) == .show {
+            if lockMode == .unlocked, !pressHold.hasFired, campoPullDown.update(to: windowPoint, timestamp: timestamp) == .show {
                 cancelPressHold()
                 swipe.cancelDirect()
                 panel.cancelPan()
-                SpotlightCampoHost.postSpotlightToggle()
+                if campoIdleOnPrimary, let request = SpotlightVisibilityRequest(displayID: primaryDisplayID) {
+                    spotlightCampoHost?.requestVisibility(request, pullSpeed: campoPullDown.pullSpeed)
+                }
                 return
             }
         case .ended:
@@ -2221,7 +2405,7 @@ final class IslandHost {
         }
         let p: SwipeInteractionState<Passive>.Phase = phase == .began ? .began : (phase == .changed ? .changed : .ended)
         let outcome = swipe.handleDirect(phase: p, pointX: Double(windowPoint.x), pointY: Double(windowPoint.y),
-                                         timestamp: timestamp, context: swipeContext(at: contentPoint))
+                                         timestamp: timestamp, context: swipeContext(at: panel.containsHit(windowPoint: windowPoint) ? contentPoint : nil))
         switch outcome {
         case .interactive:
             campoPullDown.reset()
@@ -2247,7 +2431,13 @@ final class IslandHost {
                                timestamp: TimeInterval) {
         if momentumPhase == [] {
             let isBegan = phase == .began || phase == .mayBegin
-            let isEnded = phase == .ended || phase == .cancelled
+            if phase == .cancelled {
+                swipe.cancelScroll()
+                scrollPanStartY = nil
+                panel.cancelPan()
+                return
+            }
+            let isEnded = phase == .ended
             let isChanged = phase == .changed
             if isBegan { scrollPanStartY = windowPoint.y }
             defer { if isEnded { scrollPanStartY = nil } }
@@ -2267,7 +2457,31 @@ final class IslandHost {
         if let cp = contentPoint { scroll(cp, dx: dx, dy: dy) }
     }
 
+    private func cancelRecordingPress() {
+        recordingPress.cancel()
+        if recordingExpandedView?.rootView.stopPressed == true { recordingExpandedView?.rootView.stopPressed = false }
+    }
+
     private func drag(_ p: CGPoint, _ phase: IslandPanel.DragPhase) {
+        if phase == .began, let target = expandedAdjunct(at: p) {
+            if isPassiveExpandable(target) { expandPassive(target, throughInert: true) }
+            return
+        }
+        if case .mediaExpanded(.screenRecording) = shown, let view = recordingExpandedView {
+            let inside = ScreenRecordingMetrics.stopButtonFrame(in: view.frame.size).contains(p)
+            if recordingPress.active || (phase == .began && inside) {
+                guard LockScreenPolicy.allowsAction(.stopScreenRecording, mode: lockMode), !panel.isContentCovered else {
+                    cancelRecordingPress()
+                    return
+                }
+                let commit = recordingPress.handle(phase, start: recordingStart, inside: inside)
+                view.rootView.stopPressed = recordingPress.active && inside
+                if commit { stopScreenRecording() }
+                return
+            }
+        }
+        if case let .clientExpanded(id) = shown, id == timerClient?.activityID,
+           timerClient?.handlePointer(at: p, phase: phase) == true { return }
         if case let .clientExpanded(id) = shown, id == faceTimeClient?.activityID,
            faceTimeClient?.handlePointer(at: p, phase: phase) == true { return }
         if case let .clientExpanded(id) = shown, id == alarmClient?.activityID,
@@ -2277,52 +2491,13 @@ final class IslandHost {
         if case let .clientExpanded(id) = shown, id == musicRecognitionClient?.activityID,
            musicRecognitionClient?.handlePointer(at: p, phase: phase) == true { return }
         if phase != .began, avPanel.dragPointer(to: p, ended: phase == .ended) { return }
-        if phase != .began, let target = clientPointerTarget {
+        if phase != .began, let target = activities.pointerTarget {
             activities.reportPointer(activityID: target.id, variant: target.variant,
                                      phase: phase == .changed ? .drag : .up, point: p)
-            if phase == .ended { clientPointerTarget = nil }
             return
         }
         // Hosted SwiftUI does not take the mouse: AirDrop and the low battery button are hit-tested here.
         if phase == .began {
-            // The AV icon stays clickable beside an expanded activity, with points relative to that activity's view.
-            let expandedPrimary: NSView?
-            switch shown {
-            case .airDropExpanded: expandedPrimary = airDropExpandedView
-            case .airDropReady: expandedPrimary = airDropReadyView
-            case .nowPlaying(.expanded): expandedPrimary = nowPlayingExpandedView
-            case .clientExpanded: expandedPrimary = clientExpandedView
-            case .mediaExpanded(.screenRecording): expandedPrimary = recordingExpandedView
-            case .mediaExpanded(.av): expandedPrimary = avExpandedView
-            default: expandedPrimary = nil
-            }
-            if let primary = expandedPrimary, let adjunct = shownExpandedAdjunctView,
-               case let .media(m) = shownExpandedAdjunct, case .av = m,
-               adjunct.bounds.contains(convertTopLeft(p, from: primary, to: adjunct)) {
-                guard LockScreenPolicy.allowsUserExpansion(.media(m), bundleID: nil, mode: lockMode) else { return }
-                airDropExpanded = false
-                clientExpanded = nil
-                if presence.mode == .expanded { presence.toggleExpanded() }
-                mediaExpanded = m
-                pendingThrough = true
-                render()
-                return
-            }
-            if let primary = expandedPrimary, let adjunct = shownExpandedAdjunctView,
-               case let .client(id) = shownExpandedAdjunct,
-               adjunct.bounds.contains(convertTopLeft(p, from: primary, to: adjunct)) {
-                let act = clientActivity(for: .client(id))
-                guard LockScreenPolicy.allowsUserExpansion(.client(id), bundleID: act?.bundleID, mode: lockMode,
-                    activityKind: act?.kind, showsOnLockScreen: act?.showsOnLockScreen ?? false,
-                    allowsLockScreenExpansion: act?.allowsLockScreenExpansion ?? false) else { return }
-                airDropExpanded = false
-                mediaExpanded = nil
-                if presence.mode == .expanded { presence.toggleExpanded() }
-                clientExpanded = id
-                pendingThrough = true
-                render()
-                return
-            }
             switch shown {
             case .airDrop, .airDropExpanded:   // compact expands (0x1000a0164 has no Button); only expanded ring cancels (0x10009fe2c)
                 let onExpandedRing = shown == .airDropExpanded && (airDropExpandedView.map {
@@ -2348,7 +2523,7 @@ final class IslandHost {
                 return
             case .airDropReady:
                 let frames = AirDropMetrics.readyButtonFrames(in: airDropReadySize, hasShowInFinder: true)
-                if frames.showInFinder?.contains(p) == true { showAirDropFileInFinder() }
+                if frames.showInFinder?.contains(p) == true { openAirDropFile(inFinder: true) }
                 else if frames.open.contains(p) { openAirDropFile() }
                 return
             case let .media(m):   // click opens expanded (RE 22.10)
@@ -2386,16 +2561,12 @@ final class IslandHost {
                 }
                 return
             case let .clientExpanded(id):
-                if id == timerClient?.activityID, timerClient?.handleExpandedTap(at: p) == true {
-                    return
-                }
                 let act = clientActivity(for: .client(id))
                 let hitInteractive = act?.interactiveRects[.expanded].map {
                     !shouldCollapseExpandedClient(at: p, interactiveRects: $0)
                 } ?? false
                 activities.reportTap(activityID: id, variant: .expanded, point: p)
                 if hitInteractive {
-                    clientPointerTarget = (id, .expanded)
                     activities.reportPointer(activityID: id, variant: .expanded, phase: .down, point: p)
                     return
                 }
@@ -2430,15 +2601,8 @@ final class IslandHost {
                 render()
                 return
             case .mediaExpanded(.screenRecording):
-                if let v = recordingExpandedView, ScreenRecordingMetrics.stopButtonFrame(in: v.frame.size).contains(p) {
-                    guard LockScreenPolicy.allowsAction(.stopScreenRecording, mode: lockMode) else { return }
-                    v.rootView = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: panel.geometry.sensor.height,
-                                                         stopPressed: true)
-                    stopScreenRecording()
-                } else {
-                    mediaExpanded = nil
-                    render()
-                }
+                mediaExpanded = nil
+                render()
                 return
             default: break
             }
@@ -2462,13 +2626,15 @@ final class IslandHost {
     }
 
     private func applySliderDrag(_ p: CGPoint, _ phase: IslandPanel.DragPhase, model s: SliderModel, displayID: CGDirectDisplayID) {
-        switch phase {
-        case .began: displayController.updateController(for: displayID) { $0.setDragging(true, now: now) }
-        case .ended: displayController.updateController(for: displayID) { $0.setDragging(false, now: now) }
-        case .changed: break
-        }
         let v = SliderMetrics.value(atX: p.x, inflated: s.inflated)
-        displayController.updateController(for: displayID) { $0.dragged(to: v) }
+        var accepted = false
+        displayController.updateController(for: displayID) { controller in
+            guard case .level(s.kind, _)? = controller.presentation else { return }
+            if phase == .began { controller.setDragging(true, now: now) }
+            accepted = controller.dragged(to: v)
+            if accepted && phase == .ended { controller.setDragging(false, now: now) }
+        }
+        guard accepted else { return }
         s.value = v
         switch s.kind {
         case .volume: SystemControls.setVolume(v)

@@ -150,6 +150,78 @@ private func runSpotlightCampoHostTests() {
     check(r7?.ok == true && router.state(for: 1) == .idle, "dismissed restores Island to idle")
 
     check(observed.count >= 6, "onStateChange emitted transitions", "count=\(observed.count)")
+    _ = send(.frameChanged, dockedFrame, 0, 0)
+    check(router.state(for: 1) == .idle, "late frame cannot resurrect a dismissed panel")
+    func update(_ pid: Int32, _ display: UInt32, _ phase: SpotlightCampoPhase) -> Bool {
+        let event = SpotlightStateEvent(pid: pid, displayID: display, phase: phase, panelFrame: dockedFrame,
+                                        cornerRadius: 45, dragDeltaX: 0, dragDeltaY: 0)
+        guard let data = router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(event)) else { return false }
+        return decodeSpotlightWire(SpotlightAckReply.self, from: data)?.ok == true
+    }
+    check(!update(7777, 99, .willShow) && router.state(for: 99) == .idle, "reject missing display")
+    _ = update(8888, 1, .willShow)
+    router.clientDied(pid: 7777)
+    check(router.state(for: 1) != .idle, "old PID exit cannot clear new owner")
+    _ = update(7777, 1, .dismissed)
+    check(router.state(for: 1) != .idle, "late dismissal cannot clear new owner")
+    router.clientDied(pid: 8888)
+    router.watchPID = { pid in router.clientDied(pid: pid) }
+    check(!update(9999, 1, .willShow) && router.state(for: 1) == .idle, "exit during watch cannot leave a dead owner")
+    router.watchPID = nil
+    func versioned(_ session: UInt64, _ sequence: UInt64, _ phase: SpotlightCampoPhase) -> Bool {
+        let event = SpotlightStateEvent(pid: 4321, displayID: 1, phase: phase, panelFrame: dockedFrame,
+                                        cornerRadius: 45, session: session, sequence: sequence)
+        guard let reply = router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(event)) else { return false }
+        return decodeSpotlightWire(SpotlightAckReply.self, from: reply)?.ok == true
+    }
+    let beforeReplacement = observed.count
+    check(versioned(1, 1, .willShow) && versioned(2, 3, .willShow), "new invocation replaces old session")
+    check(observed.count == beforeReplacement + 2, "same-frame new owner still receives readiness callback")
+    check(!versioned(1, 4, .dismissed) && !versioned(1, 2, .willShow) && router.state(for: 1) != .idle,
+          "same PID stale dismissal and delayed open cannot take over")
+    check(versioned(2, 5, .dismissed) && versioned(2, 5, .dismissed) && router.state(for: 1) == .idle,
+          "terminal ACK replay is idempotent")
+    let lifted = SpotlightStateEvent(pid: 4321, displayID: 1, phase: .draggingIn,
+                                     panelFrame: SpotlightWireRect(x: 496, y: 834, width: 520, height: 86),
+                                     cornerRadius: 43, session: 3, sequence: 6)
+    _ = router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(lifted))
+    check(router.state(for: 1) == .preCollapse, "takeover 21 pt gap is outside docking despite legacy anchor hit")
+    _ = versioned(3, 7, .willShow)
+    router.removeDisplay(1)
+    check(!versioned(3, 8, .frameChanged) && router.state(for: 1) == .idle, "removed display cannot be reclaimed by a frame")
+    check(versioned(4, 11, .dismissed) && !versioned(4, 10, .willShow) && router.state(for: 1) == .idle,
+          "terminal arriving first prevents delayed acquisition")
+    check(versioned(5, 12, .willShow), "session claims before stale traffic")
+    check(!versioned(5, 12, .dismissed), "same sequence as open is not a terminal replay")
+    check(!versioned(4, 13, .willShow) && router.hideRequest(displayID: 1)?.hideSession == 5,
+          "older invocation cannot reclaim with a newer sequence")
+    check(versioned(5, 14, .dismissed), "current invocation can still close")
+    check(!versioned(6, 14, .dismissed), "terminal replay must match the session")
+    check(!versioned(5, 15, .draggingIn) && router.state(for: 1) == .idle, "dismissed session cannot revive a preview")
+    check(versioned(6, 16, .willShow) && versioned(6, 17, .detached) && versioned(6, 18, .redocked),
+          "detaching does not retire a live invocation")
+    router.clientDied(pid: 4321)
+    let firstClaim = UUID(), secondClaim = UUID()
+    func claim(_ id: UUID, _ seq: UInt64, _ phase: SpotlightCampoPhase, frame: SpotlightWireRect = dockedFrame,
+               delta: Double = 0, radius: Double = 45) -> Bool {
+        let event = SpotlightStateEvent(pid: 4321, displayID: 1, phase: phase, panelFrame: frame,
+                                        cornerRadius: radius, dragDeltaX: delta, session: 1, sequence: seq, releaseID: id)
+        guard let reply = router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(event)) else { return false }
+        return decodeSpotlightWire(SpotlightAckReply.self, from: reply)?.ok == true
+    }
+    check(!claim(firstClaim, 1, .willShow, frame: SpotlightWireRect(x: .nan, y: 0, width: 10, height: 10)), "invalid geometry cannot own island")
+    check(!claim(firstClaim, 2, .willShow, radius: -1), "negative radius cannot own island")
+    check(claim(firstClaim, 3, .willShow) && !claim(firstClaim, 4, .draggingOut, delta: .infinity), "nonfinite drag is refused")
+    check(claim(firstClaim, 5, .detached) && claim(secondClaim, 6, .redocked), "same invocation can claim again after detach")
+    check(!claim(firstClaim, 7, .dismissed) && router.state(for: 1) != .idle, "old release ID cannot dismiss a new claim in the same session")
+    check(claim(secondClaim, 8, .dismissed, frame: SpotlightWireRect(.zero)) && router.state(for: 1) == .idle,
+          "closing an empty panel releases current claim")
+    router.clientDied(pid: 4321)
+    let target = CGRect(x: 0, y: 0, width: 60, height: 32)
+    check(GGSpotlightWire.proximity(content: target, target: target) == 1, "touching or overlapping is fully connected")
+    check(GGSpotlightWire.proximity(content: target.offsetBy(dx: 72, dy: 48), target: target) == 0.5,
+          "12 by 16 pt diagonal gap is exactly at the 20 pt dock boundary")
+    check(GGSpotlightWire.proximity(content: target.offsetBy(dx: 0, dy: 62), target: target) == 0, "bridge ends at 30 pt")
 
     // 5. Option 2 Mitosis Neck Geometry (MacIslandCutoutNeckShape)
     let localSensor = CGRect(x: 230.5, y: 439, width: 59, height: 34)
@@ -197,6 +269,13 @@ private func runSpotlightCampoHostTests() {
     check(pull.update(to: CGPoint(x: 261, y: 448)) == .none && !pull.end(),
           "pullDown click/small move stays no-op")
 
+    pull.begin(at: CGPoint(x: 260, y: 450), mode: .show, timestamp: 1)
+    _ = pull.update(to: CGPoint(x: 260, y: 430), timestamp: 1.25)
+    let fired = pull.update(to: CGPoint(x: 260, y: 410), timestamp: 1.3125)
+    check(fired == .show && pull.pullSpeed == 320, "pull uses the last vertical sample in points per second")
+    pull.reset()
+    check(pull.pullSpeed == 0, "cancelled pulls cannot seed another invocation")
+
     // Horizontal swipe on Live Activity must not trigger Spotlight pull-down.
     pull.begin(at: CGPoint(x: 260, y: 450), mode: .show)
     check(pull.update(to: CGPoint(x: 220, y: 440)) == .none, "pullDown ignores horizontal Live Activity swipe")
@@ -209,6 +288,11 @@ private func runSpotlightCampoHostTests() {
     check(pull.update(to: CGPoint(x: 266, y: 422)) == .show, "pullDown >= 28 pt triggers .show")
     check(pull.update(to: CGPoint(x: 266, y: 390)) == .none, "pullDown triggers only once per gesture")
     check(pull.end(), "pullDown end() reports triggered=true so underlying Live Activity tap/swipe is suppressed")
+
+    pull.begin(at: CGPoint(x: 756, y: 900), mode: .hide, timestamp: 1)
+    let up = pull.update(to: CGPoint(x: 756, y: 940), timestamp: 1.125)
+    check(up == .hide && pull.pullSpeed == 320, "pullUp preserves upward speed for closing")
+    pull.reset()
 
     // Pull-up >= 28 pt when docked triggers .hide; downward detach drag does not trigger .hide.
     pull.begin(at: CGPoint(x: 756, y: 900), mode: .hide)

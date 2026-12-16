@@ -162,8 +162,9 @@ enum NowPlayingMetrics {
         }
     }
     /// Controls row = tallest TransportControl hidden sizing Image in the HStack (31 for side controls).
-    static let controlsRow: CGFloat = max(glyphSize(sizingSymbol("stop.fill"), centerControlFont).height,
-                                          glyphSize(sizingSymbol("backward.fill"), controlFont).height)
+    static let sideControlBox = glyphSize(sizingSymbol("backward.fill"), controlFont)
+    static let centerControlBox = glyphSize(sizingSymbol("stop.fill"), centerControlFont)
+    static let controlsRow: CGFloat = max(centerControlBox.height, sideControlBox.height)
     // TransportControlDefaultStyle (0x2a163f3f4, background 0x2a163f6f8): glyph scale 0.8 while pressed; a Circle of
     // white @ 0.1 (dark scheme) behind it at scale 1.5 and opacity 1 while pressed, 1.75 and 0 otherwise; pressing animates
     // linear(0.2), releasing interpolatingSpring(mass 1, stiffness 845.74, damping 58.163); hit area inset -10.
@@ -225,8 +226,7 @@ enum NowPlayingMetrics {
 
     /// x centers of previous, play/pause, next in the expanded content (width 286): constant sizing symbols, spacing 45.
     static func controlCenters(isPlaying: Bool = true) -> [CGFloat] {
-        let side = glyphWidth(sizingSymbol("backward.fill"), controlFont)
-        let mid = glyphWidth(sizingSymbol(playPauseSymbol(isPlaying)), centerControlFont)
+        let side = sideControlBox.width, mid = centerControlBox.width
         let x0 = (expandedWidth - (side + controlSpacing + mid + controlSpacing + side)) / 2
         return [x0 + side / 2, x0 + side + controlSpacing + mid / 2, x0 + side + controlSpacing + mid + controlSpacing + side / 2]
     }
@@ -235,10 +235,11 @@ enum NowPlayingMetrics {
     /// do not take the mouse (the island view does), so the host maps clicks with this.
     static func control(at p: CGPoint, isPlaying: Bool = true) -> NowPlayingCommand? {
         let top = margin + artwork + timelineTop + timelineRow + controlsTop
-        guard p.y >= top, p.y <= top + controlsRow else { return nil }
-        let c = controlCenters(isPlaying: isPlaying), reach = (c[1] - c[0]) / 2
-        for (x, cmd) in zip(c, [NowPlayingCommand.previousTrack, .togglePlayPause, .nextTrack]) where abs(p.x - x) <= reach {
-            return cmd
+        let centers = controlCenters(isPlaying: isPlaying)
+        let dy = abs(p.y - (top + controlsRow / 2))
+        for (x, cmd) in zip(centers, [NowPlayingCommand.previousTrack, .togglePlayPause, .nextTrack]) {
+            let box = cmd == .togglePlayPause ? centerControlBox : sideControlBox
+            if abs(p.x - x) <= box.width / 2 + 10 && dy <= box.height / 2 + 10 { return cmd }
         }
         return nil
     }
@@ -283,6 +284,7 @@ enum NowPlayingMetrics {
         let top = margin + artwork + timelineTop
         return p.x >= margin && p.x <= expandedWidth - margin
             && p.y >= top - timelineHitSlop && p.y <= top + timelineRow + timelineHitSlop
+            && control(at: p) == nil
     }
 
     /// MediaCoreUI WaveformLayer bar layout (0x22677a3e0), six bars in a side x side square, origin top-left.
@@ -365,18 +367,24 @@ struct ArtworkTreatment: Equatable {
 /// the image itself (NowPlayingModel makes a new one only when the artwork bytes change).
 struct FlipModel {
     enum Reaction: Equatable { case placeholder, firstDraw, unchanged, flip, buffered }
-    private(set) var seed: ObjectIdentifier?
+    private(set) var seed: NSImage?
     private(set) var pending: NSImage?
     private(set) var targetFace = 0, shownFace = 0
 
     var isFlipping: Bool { shownFace != targetFace }
 
     mutating func react(to image: NSImage?, backward: Bool) -> Reaction {
-        guard let image else { seed = nil; pending = nil; return .placeholder }   // fade to placeholder, reset
-        let s = ObjectIdentifier(image)
-        guard let old = seed else { seed = s; return .firstDraw }              // update in place, no flip
-        guard s != old else { return .unchanged }
-        seed = s
+        guard let image else {
+            // MediaRemote can publish the title before the artwork. Keep a settled seed
+            // across that gap, but never reuse an interrupted flip's unshown target.
+            if isFlipping { seed = nil }
+            pending = nil
+            shownFace = targetFace
+            return .placeholder
+        }
+        guard let old = seed else { seed = image; return .firstDraw }
+        guard image !== old else { return .unchanged }
+        seed = image
         pending = image
         if isFlipping { return .buffered }                                     // coalesce onto the current flip
         targetFace += NowPlayingMetrics.flipStep(backward: backward)
@@ -385,7 +393,7 @@ struct FlipModel {
 
     /// The flip reached `face`'s swap point: returns the buffered image to reveal (nil for a duplicate boundary).
     mutating func edge(_ face: Int) -> NSImage? {
-        guard face != shownFace else { return nil }
+        guard face == targetFace, face != shownFace else { return nil }
         shownFace = face
         defer { pending = nil }
         return pending
@@ -398,6 +406,7 @@ final class NowPlayingModel: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var bundleID: String?
     private(set) var image: NSImage?
+    private var lastCover: (data: Data, image: NSImage)?
     private(set) var appIcon: NSImage?
     private(set) var treatment = ArtworkTreatment.neutral
     private(set) var playChange = Date.distantPast
@@ -413,9 +422,31 @@ final class NowPlayingModel: ObservableObject {
         return playStartAmplitude + (target - playStartAmplitude) * t
     }
 
+    private(set) var skipIntervals: [NowPlayingCommand: Double] = [:]
+
+    private(set) var playerPID: Int32 = 0
+
     func update(_ s: NowPlayingSource.State) {
-        if s.info?.artwork != info?.artwork {
-            image = s.info?.artwork.flatMap(NSImage.init(data:))
+        let playerChanged = s.playerPID != playerPID || s.bundleID != bundleID
+        let itemChanged = playerChanged || (info.map { s.info?.matchesItem($0) != true } ?? (s.info != nil))
+        if let button = pressed {
+            if itemChanged || (button.skipAction.map { skipIntervals[$0] != s.skipIntervals[$0] } ?? false) {
+                cancelPress()
+            }
+        }
+        skipIntervals = s.skipIntervals
+        playerPID = s.playerPID
+        if s.info == nil || playerChanged {
+            lastCover = nil
+            backwardUntil = .distantPast
+        }
+        if s.info?.artwork != info?.artwork || playerChanged {
+            image = s.info?.artwork.flatMap { data in
+                if let lastCover, lastCover.data == data { return lastCover.image }
+                guard let decoded = NSImage(data: data) else { return nil }
+                lastCover = (data, decoded)
+                return decoded
+            }
             treatment = image.map(ArtworkTreatment.init(image:)) ?? .neutral
         }
         if s.bundleID != bundleID {
@@ -424,9 +455,7 @@ final class NowPlayingModel: ObservableObject {
         }
         if scrubStart != nil {
             let validDuration = s.info?.duration.map { $0.isFinite && $0 > 0 } ?? false
-            if s.info?.title != info?.title || s.info?.artist != info?.artist || !validDuration {
-                cancelScrub()
-            }
+            if itemChanged || !validDuration { cancelScrub() }
         }
         if s.isPlaying != isPlaying {
             let now = Date()
@@ -496,9 +525,16 @@ final class NowPlayingModel: ObservableObject {
     func release(now: Date = Date()) -> NowPlayingCommand? {
         guard let c = pressed else { return nil }
         pressed = nil
-        skipCount[c, default: 0] += 1
-        if c == .previousTrack { backwardUntil = now.addingTimeInterval(NowPlayingMetrics.flipBackwardTimeout) }
-        return c
+        let action = transportAction(c)
+        skipCount[action, default: 0] += 1
+        if action == .previousTrack { backwardUntil = now.addingTimeInterval(NowPlayingMetrics.flipBackwardTimeout) }
+        if action == .nextTrack { backwardUntil = .distantPast }
+        return action
+    }
+
+    func transportAction(_ button: NowPlayingCommand) -> NowPlayingCommand {
+        guard let skip = button.skipAction, skipIntervals[skip] != nil else { return button }
+        return skip
     }
 
     // FlipDirectionTracker: the next artwork flips backward for a while after "previous", forward otherwise.
@@ -518,6 +554,7 @@ struct NowPlayingArtwork: View {
 
     @State private var flip = FlipModel()
     @State private var shown: NSImage?
+    @State private var fadingCover: NSImage?
     @State private var angle = 0.0
     @State private var blur = 0.0
     @State private var glow = false
@@ -566,10 +603,23 @@ struct NowPlayingArtwork: View {
     private func react(_ image: NSImage?) {
         var f = flip
         switch f.react(to: image, backward: model.flipsBackward()) {
-        case .placeholder: withAnimation(M.placeholderFade) { flip = f; shown = nil }
+        case .placeholder:
+            fadingCover = shown
+            withAnimation(M.placeholderFade, completionCriteria: .logicallyComplete) {
+                flip = f
+                shown = nil
+            } completion: {
+                fadingCover = nil
+            }
         case .firstDraw: flip = f; shown = image
-        case .flip: flip = f; withAnimation(M.flipAnimation) { angle = Double(f.targetFace) * 180 }
-        case .buffered, .unchanged: flip = f
+        case .flip:
+            // If metadata raced the cover, turn the outgoing face before its fade finishes.
+            if shown == nil { shown = fadingCover }
+            flip = f
+            withAnimation(M.flipAnimation) { angle = Double(f.targetFace) * 180 }
+        case .unchanged:
+            if !f.isFlipping && shown == nil { shown = image }
+        case .buffered: flip = f
         }
     }
 
@@ -705,6 +755,7 @@ struct NowPlayingCompactLeading: View {
     var body: some View {
         let a = NowPlayingMetrics.leadingArtwork(obstructed: obstructed)
         NowPlayingArtwork(model: model, side: a.side, radius: a.radius, placeholderFont: a.placeholder)
+            .id(model.bundleID).id(model.playerPID)
             .padding(.horizontal, a.padding)
             .frame(height: sensorHeight)
             .environment(\.colorScheme, .dark)   // the island is black: .primary / .secondary must be the dark-mode ones
@@ -725,7 +776,53 @@ struct NowPlayingCompactTrailing: View {
     }
 }
 
+// Skip.caar rotates only the outer ring. Intel supplies the static symbols, not the package.
+struct SkipGlyph: View {
+    let reduceMotion: Bool
+    let backward: Bool
+    let seconds: Double
+    let taps: Int
+    let box: CGSize
+
+    // State 1 and State 2 trade the fast and delayed spring between nested layers.
+    private func pulse<V: View>(_ view: V, peak: CGFloat, stiffness: Double, damping: Double) -> some View {
+        let fast = Animation.interpolatingSpring(mass: 1, stiffness: stiffness, damping: damping)
+        let slow = Animation.interpolatingSpring(mass: 1, stiffness: 209.146, damping: 13.7851).delay(0.198244)
+        let odd = !taps.isMultiple(of: 2)
+        return view
+            .scaleEffect(odd ? peak : 1 / peak)
+            .animation(reduceMotion ? nil : (odd ? fast : slow), value: taps)
+            .scaleEffect(odd ? 1 / peak : peak)
+            .animation(reduceMotion ? nil : (odd ? slow : fast), value: taps)
+    }
+
+    var body: some View {
+        let direction = backward ? "gobackward" : "goforward"
+        let secondState = !taps.isMultiple(of: 2)
+        let spin = secondState ? Animation.interpolatingSpring(mass: 2, stiffness: 270, damping: 36)
+                               : Animation.interpolatingSpring(mass: 1, stiffness: 114.887, damping: 16.6051)
+        // The ring is centered below the arrowhead in the 24 pt system glyph.
+        let center = UnitPoint(x: 0.5, y: 0.5 + 2 / box.height)
+        let label = seconds.formatted(.number.grouping(.never))
+        let ring = Image(systemName: direction)
+            .font(.system(size: NowPlayingMetrics.controlFont))
+            .frame(width: box.width, height: box.height)
+            .rotationEffect(.degrees(reduceMotion ? 0 : Double(taps) * (backward ? -360 : 360)), anchor: center)
+            .animation(reduceMotion ? nil : spin, value: taps)
+        let number = Text(label).font(.system(size: 11, weight: .semibold, design: .rounded))
+            .lineLimit(1).minimumScaleFactor(0.5).frame(width: 17)
+        ZStack {
+            pulse(ring, peak: 1.05, stiffness: 1574.62, damping: 79.363)
+            pulse(number, peak: 1.1, stiffness: 617.051, damping: 49.681).offset(y: 2)
+        }
+        .frame(width: box.width, height: box.height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(backward ? "−" : "+")\(label) s"))
+    }
+}
+
 struct NowPlayingExpanded: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: NowPlayingModel
     typealias M = NowPlayingMetrics
     @State private var titleCycle = 0.0
@@ -737,6 +834,7 @@ struct NowPlayingExpanded: View {
                 // ArtworkProminence (0x2a166c2ac scale, 0x2a166c3e0 opacity, values 0x2a160d334): not playing -> scale 0.8
                 // around the center and opacity 0.5; the app icon overlay comes after it and keeps its place.
                 NowPlayingArtwork(model: model, side: M.artwork, radius: M.artworkRadius)
+                    .id(model.bundleID).id(model.playerPID)
                     .scaleEffect(model.isPlaying ? 1 : M.pausedArtworkScale)
                     .animation(M.prominenceScaleAnimation, value: model.isPlaying)
                     .opacity(model.isPlaying ? 1 : M.pausedArtworkOpacity)
@@ -814,23 +912,30 @@ struct NowPlayingExpanded: View {
     }
 
     private var controls: some View {
-        let sideBox = M.glyphSize(M.sizingSymbol("backward.fill"), M.controlFont)
-        let centerBox = M.glyphSize(M.sizingSymbol(M.playPauseSymbol(model.isPlaying)), M.centerControlFont)
+        let sideBox = M.sideControlBox, centerBox = M.centerControlBox
         return HStack(spacing: M.controlSpacing) {
-            control(.previousTrack, box: sideBox) {
-                glyph(.nextPrevious, M.nextPreviousState(taps: model.skipCount[.previousTrack, default: 0]),
-                      symbol: "backward.fill", size: M.controlFont, box: sideBox, flipped: true)
-            }
+            sideControl(.previousTrack, box: sideBox)
             control(.togglePlayPause, box: centerBox) {
                 glyph(.playPause, model.isPlaying ? "pause" : "play", symbol: M.playPauseSymbol(model.isPlaying),
                       size: M.centerControlFont, box: centerBox, flipped: false)
             }
-            control(.nextTrack, box: sideBox) {
-                glyph(.nextPrevious, M.nextPreviousState(taps: model.skipCount[.nextTrack, default: 0]),
-                      symbol: "forward.fill", size: M.controlFont, box: sideBox, flipped: false)
-            }
+            sideControl(.nextTrack, box: sideBox)
         }
         .foregroundStyle(.primary)
+    }
+
+    private func sideControl(_ button: NowPlayingCommand, box: CGSize) -> some View {
+        let backward = button == .previousTrack
+        let action = model.transportAction(button)
+        return control(button, box: box) {
+            if let seconds = model.skipIntervals[action] {
+                SkipGlyph(reduceMotion: reduceMotion, backward: backward, seconds: seconds,
+                          taps: model.skipCount[action, default: 0], box: box)
+            } else {
+                glyph(.nextPrevious, M.nextPreviousState(taps: model.skipCount[button, default: 0]),
+                      symbol: backward ? "backward.fill" : "forward.fill", size: M.controlFont, box: box, flipped: backward)
+            }
+        }
     }
 
     /// The system package when it loads (PackageView), the plain SF Symbol otherwise; sized to the constant 27.3 box.

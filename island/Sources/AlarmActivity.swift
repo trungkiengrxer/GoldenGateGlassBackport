@@ -333,6 +333,7 @@ final class AlarmActivityClient {
     var onAutoExpand: ((String) -> Void)?
     var isLocked: () -> Bool = { true }
     var activityID: String? { active ? "\(token)/\(Self.rawID)" : nil }
+    var activePhase: AlarmPhase? { active ? model.snapshot.phase : nil }
 
     init(registry: ActivityRegistry, sensorHeight: CGFloat, connectBridge: Bool = true) {
         self.registry = registry

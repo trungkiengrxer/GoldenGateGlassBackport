@@ -269,6 +269,12 @@ private final class RawSharedStream: NSObject {
             _ = model.beginPointer(at: CGPoint(x: 114, y: 90))
             model.cancelPointer()
             check(!model.dragPointer(to: CGPoint(x: 164, y: 90), ended: false), "collapseCancelsSliderGesture")
+            model.controlFrames = [intensity: CGRect(x: 14, y: 80, width: 200, height: 26)]
+            _ = model.beginPointer(at: CGPoint(x: 114, y: 90))
+            var another = decoded[0]
+            another.id = "test.another.camera.client"
+            model.update([another])
+            check(!model.dragPointer(to: CGPoint(x: 164, y: 90), ended: true), "switchingAppCancelsSharedCameraDrag")
             var wideApp = decoded[0]
             wideApp.name = "An application with a very long camera capture name"
             model.update([wideApp])
