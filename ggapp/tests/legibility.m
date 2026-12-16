@@ -9,6 +9,15 @@
 #import "Legibility.h"
 #import "Recipe27.h"
 
+// Exercise the production key-window notification without displaying a window.
+@interface RecipeWindow : NSObject
+@property(nonatomic, strong) id layer;
+@end
+@implementation RecipeWindow
+- (id)contentView { return self; }
+- (id)superview { return nil; }
+@end
+
 static int gFail;
 static void expect(BOOL ok, NSString *name, NSString *got) {
     printf("%s %s%s\n", ok ? "OK " : "FAIL", name.UTF8String, ok ? "" : [NSString stringWithFormat:@" (got: %@)", got].UTF8String);
@@ -89,6 +98,19 @@ int main(void) {
             BOOL coded = gg_recipe_decode([[f valueForKey:@"inputClampPreserveHue"] intValue], &r, &ri, &rd, &rf, &ra) && r == GG_R_CC;
             [f setValue:@0.0859 forKey:@"inputFaceColorMatrixBlack"]; [f setValue:@0.8626 forKey:@"inputFaceColorMatrixWhite"];
             [f setValue:@1.206 forKey:@"inputFaceColorMatrixSaturation"]; [f setValue:@2.75 forKey:@"inputBlurRadius"];
+            RecipeWindow *window = [RecipeWindow new];
+            window.layer = [NSClassFromString(@"CALayer") new];
+            ((void (*)(id, SEL, id))objc_msgSend)(window.layer, @selector(addSublayer:), layer);
+            NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+            double beforeKey = [[layer valueForKeyPath:@"filters.glassBackground.inputFaceColorMatrixBlack"] doubleValue];
+            expect(fabs(beforeKey - 0.0859) < 1e-4, @"Control Center frame is interpolated before key change", @(beforeKey).stringValue);
+            [center postNotificationName:@"NSWindowDidBecomeKeyNotification" object:window];
+            double frameBlack = [[layer valueForKeyPath:@"filters.glassBackground.inputFaceColorMatrixBlack"] doubleValue];
+            expect(fabs(frameBlack - 0.0859) < 1e-4, @"Key change preserves an in-flight Control Center glass frame", @(frameBlack).stringValue);
+            // Attachment can run after the key notification. The tint fallback must not run.
+            expect(gg_recipe_recode(layer, gg_legibility_current()), @"Preserved glass reports its code as handled", @"fallback");
+            double attachedBlack = [[layer valueForKeyPath:@"filters.glassBackground.inputFaceColorMatrixBlack"] doubleValue];
+            expect(fabs(attachedBlack - 0.0859) < 1e-4, @"Delayed recode preserves an in-flight Control Center glass frame", @(attachedBlack).stringValue);
             ((void (*)(id, SEL, id))objc_msgSend)(layer, set, @[f]);   // one 26.6 animation frame on the same filter
             double b = [[f valueForKey:@"inputFaceColorMatrixBlack"] doubleValue], s = [[f valueForKey:@"inputFaceColorMatrixSaturation"] doubleValue];
             expect(coded && fabs(b - 0.0859) < 1e-4 && fabs(s - 1.206) < 1e-4, @"filter with a recipe code whose face 26.6 changed: interpolated face kept",

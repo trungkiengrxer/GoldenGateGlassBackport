@@ -461,28 +461,40 @@ bool gg_recipe_recode(CALayer *l, float a) {
         if (gg_recipe_campo_kind(l) == 0) return false;
         face = (GGFace){GG_R_REGULAR, true, false, 0, false, false, false};
     }
-    BOOL any = NO;
+    BOOL any = NO, preserved = NO;
     for (id f in l.filters) {
         if (!ggIsGlassFilter(f)) continue;
         NSDictionary *v = ggPlan(f, l, face, a);
         if (!v) continue;
+        // A delayed attachment or resize may precede the next setFilters:.
+        // Preserve the interpolated face and its code, including on the tint fallback path.
+        if (face.recipe == GG_R_CC && !ggFaceUnchanged(f, v)) {
+            int recipe;
+            if (gg_recipe_decode([[f valueForKey:@"inputClampPreserveHue"] intValue],
+                                 &recipe, NULL, NULL, NULL, NULL) && recipe == GG_R_CC) {
+                preserved = YES;
+                continue;
+            }
+        }
         NSString *name = [f valueForKey:@"name"] ?: @"glassBackground";
         ggApplyPlan(v, f, l, [NSString stringWithFormat:@"filters.%@.", name]);
         any = YES;
     }
     if (any) { face.x = ggShortSide(l); ggSetFace(l, face); }
-    return any;
+    return any || preserved;
 }
 
 // MARK: - Rewrite when bounds or window change (recommit like 27)
 
 static void ggRecodeTree(CALayer *l, int depth) {
     if (!l || depth > 64) return;
-    // Campo platters (GGSpotlightTopPlatter / GGSpotlightResultsPlatter) are always dark, active, and
-    // slider-independent; once applied, skip synchronous window key/main recoding (e.g. click-outside deactivate).
-    GGFace face;
-    if (!(ggGetFace(l, &face) && gg_recipe_campo_kind(l) > 0)) {
-        gg_recipe_recode(l, gg_legibility_current());
+    // Only filtered layers can change. Still descend through unfiltered containers.
+    // Control Center and Campo have no key/main-dependent recipe. Reapplying the
+    // target here stomps the intermediate face of a cell animating into view.
+    if (l.filters.count) {
+        GGFace face;
+        if (!ggGetFace(l, &face) || (face.recipe != GG_R_CC && !gg_recipe_campo_kind(l)))
+            gg_recipe_recode(l, gg_legibility_current());
     }
     for (CALayer *s in l.sublayers) ggRecodeTree(s, depth + 1);
 }
