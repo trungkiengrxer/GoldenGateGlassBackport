@@ -28,6 +28,7 @@
 #import <mach/mach_vm.h>
 #include "SkyLightTable.h"
 #include "ShaderABI.h"
+#include "EncoderHooks.h"
 
 // gRoot: settings and kill-switch (read-only for WindowServer). gState: log and boots.plist. The WindowServer sandbox
 // (/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) only allows writes to /Library/Logs/WindowServer, /private/tmp
@@ -476,7 +477,7 @@ static id<MTLFunction> ggReplacement(id<MTLLibrary> from, NSString *name, MTLFun
 
 static IMP ggOriginal(id self, SEL sel) {
     IMP imp = NULL;
-    [gOrigLock lock];   // diagnostic hooks may be installed while another thread is looking up the table
+    [gOrigLock lock];   // MTLLibrary hooks can run while other classes are still being registered.
     for (Class c = object_getClass(self); c && !imp; c = class_getSuperclass(c)) {
         NSValue *v = gOriginals[[NSString stringWithFormat:@"%s/%s", class_getName(c), sel_getName(sel)]];
         if (v) imp = (IMP)v.pointerValue;
@@ -620,7 +621,7 @@ typedef id (*NewPSO)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) GG_RETA
 static id ggNewPSO(id self, SEL sel, MTLRenderPipelineDescriptor *d, NSError **err) GG_RETAINED;
 static id ggNewPSO(id self, SEL sel, MTLRenderPipelineDescriptor *d, NSError **err) {
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-    id pso = ((NewPSO)ggOriginal(self, sel))(self, sel, d, err);
+    id pso = ((NewPSO)ggEncoderOriginal(self, sel))(self, sel, d, err);
     if (pso && d.fragmentFunction && ggInList(gGenericFns, &gGenericFnCount, (__bridge void *)d.fragmentFunction))
         ggAddToList(gGenericPSOs, &gGenericPSOCount, 64, pso);
     if (gTraceDraws && pso) ggTag(pso, ggTagOf(d.fragmentFunction) ?: d.fragmentFunction.name);
@@ -736,7 +737,7 @@ static void ggTryCapture(void) {
 }
 
 static void ggSetFragTex(id self, SEL sel, id tex, NSUInteger index) {
-    ((void (*)(id, SEL, id, NSUInteger))ggOriginal(self, sel))(self, sel, tex, index);
+    ((void (*)(id, SEL, id, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, tex, index);
     if (index == 4 && tOurPSOBound && gCaptureOn) { tCapTex = (__bridge void *)tex; ggTryCapture(); }
 }
 
@@ -745,7 +746,7 @@ static void ggSetPSO(id self, SEL sel, id pso) {
         [gLock lock]; NSString *name = gGlassPipelines[[NSValue valueWithPointer:(__bridge void *)pso]]; [gLock unlock];
         tGlassName = (__bridge void *)name;
     }
-    ((void (*)(id, SEL, id))ggOriginal(self, sel))(self, sel, pso);
+    ((void (*)(id, SEL, id))ggEncoderOriginal(self, sel))(self, sel, pso);
     tOurPSOBound = ggIsOurPSO(pso);
     tGenericBound = ggInList(gGenericPSOs, &gGenericPSOCount, (__bridge void *)pso);
     if (gTraceDraws) tCurTag = (__bridge void *)ggTagOf(pso);
@@ -805,7 +806,7 @@ static void ggSetFragBuffer(id self, SEL sel, id buf, NSUInteger offset, NSUInte
             if (gCaptureOn) { tCapBuf = (__bridge void *)buf; tCapOff = offset; ggTryCapture(); }
         }
     }
-    ((void (*)(id, SEL, id, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, buf, offset, index);
+    ((void (*)(id, SEL, id, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, buf, offset, index);
 }
 
 static void ggSetFragBufferOffset(id self, SEL sel, NSUInteger offset, NSUInteger index) {
@@ -817,59 +818,45 @@ static void ggSetFragBufferOffset(id self, SEL sel, NSUInteger offset, NSUIntege
             if (gCaptureOn) { tCapBuf = tBuffer1; tCapOff = offset; ggTryCapture(); }
         }
     }
-    ((void (*)(id, SEL, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, offset, index);
+    ((void (*)(id, SEL, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, offset, index);
 }
 
 static void ggSetFragBytes(id self, SEL sel, const void *bytes, NSUInteger length, NSUInteger index) {
     if (index == 0) { tCfgBuf = NULL; tCfgFn = bytes && length > 33 ? ((const uint8_t *)bytes)[33] : -1; }
-    ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, bytes, length, index);
+    ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, bytes, length, index);
 }
 
 // Draw calls: skip the 26.6 highlight draw via the generic uber shader (ggSkipDraw), otherwise call the original.
 static void ggDraw3(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, t, s, c);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c);
 }
 static void ggDraw4(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger i) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, t, s, c, i);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c, i);
 }
 static void ggDraw5(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger i, NSUInteger b) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, t, s, c, i, b);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c, i, b);
 }
 static void ggDrawIdx5(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))ggOriginal(self, sel))(self, sel, t, c, it, ib, o);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, c, it, ib, o);
 }
 static void ggDrawIdx6(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o, NSUInteger i) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))ggOriginal(self, sel))(self, sel, t, c, it, ib, o, i);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, c, it, ib, o, i);
 }
 static void ggDrawIdx8(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o, NSUInteger i,
                        NSInteger bv, NSUInteger bi) {
     if (ggSkipDraw()) return;
-    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))ggOriginal(self, sel))
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))ggEncoderOriginal(self, sel))
         (self, sel, t, c, it, ib, o, i, bv, bi);
 }
 
 static void ggEndEncoding(id self, SEL sel) {
     ggFlushSeq();   // a traceDraws sequence ends at the end of the encoder
-    ((void (*)(id, SEL))ggOriginal(self, sel))(self, sel);
-}
-
-/// Hooks exactly one concrete class (the object's real class). Inherited methods are added to this class (class_addMethod)
-/// without touching the superclass. Saves the original IMP before swapping.
-static BOOL ggHookClass(Class c, SEL sel, IMP imp) {
-    Method m = class_getInstanceMethod(c, sel);
-    if (!m) return NO;
-    NSString *key = [NSString stringWithFormat:@"%s/%s", class_getName(c), sel_getName(sel)];
-    [gOrigLock lock];
-    BOOL todo = !gOriginals[key];
-    if (todo) gOriginals[key] = [NSValue valueWithPointer:(void *)method_getImplementation(m)];
-    [gOrigLock unlock];
-    if (todo && !class_addMethod(c, sel, imp, method_getTypeEncoding(m))) method_setImplementation(m, imp);
-    return todo;
+    ((void (*)(id, SEL))ggEncoderOriginal(self, sel))(self, sel);
 }
 
 /// The driver's real render encoder class (probe encoder, never committed).

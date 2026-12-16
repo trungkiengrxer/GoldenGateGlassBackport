@@ -7,6 +7,12 @@ here=${0:A:h}; top=${here:h}
 # All child activation/failure cases must leave the real app handshake namespace untouched.
 export GG_ABI_NAME=com.goldengate.glass.tests.$$
 build=$top/build; mkdir -p $build
+# The encoder must never fall back to the Foundation-based library lookup.
+if sed -n '/^static id ggNewPSO(/,/^static Class ggEncoderClass(/p' $top/Sources/GGGlass/GGGlass.m | grep -q 'ggOriginal('; then
+    print 'FAIL encoder uses the locked library lookup'; exit 1
+fi
+clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -o $build/encoder-tests $here/encoder.m || exit 1
+$build/encoder-tests || exit 1
 # SkyLight is linked into the host as in WindowServer (to test the coordinated notification type limit patch).
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework Metal -F/System/Library/PrivateFrameworks -framework SkyLight \
     -o $build/host $here/host.m || exit 1
