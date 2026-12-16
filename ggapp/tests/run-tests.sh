@@ -7,6 +7,12 @@ here=${0:A:h}; bdir=${GG_BUILD:-${here:h}/build}; dylib=$bdir/GGApp.dylib   # GG
 t=$(mktemp -d /tmp/gg-loader.XXXXXX); fail=0
 clang -arch x86_64 -fobjc-arc -O2 -Wall -framework Foundation $here/missioncontrol.m -o $t/missioncontrol-tests || exit 1
 $t/missioncontrol-tests || exit 1
+clang -arch x86_64 -O2 -Wall $here/bento.m -o $t/bento-tests || exit 1
+$t/bento-tests || exit 1
+clang -arch x86_64 -fobjc-arc -O2 -Wall -c ${here:h}/Legibility/BentoWindow.m -o $t/bento-window.o || exit 1
+clang -arch x86_64 -O2 -Wall -c $here/bento-window.m -o $t/bento-policy.o || exit 1
+swiftc -target x86_64-apple-macos26.0 -parse-as-library -O $here/bento-window.swift $t/bento-window.o $t/bento-policy.o -o $t/bento-window || exit 1
+$t/bento-window || exit 1
 clang -arch x86_64 -fobjc-arc -O2 -Wall -c $here/centerhud.m -o $t/centerhud.o || exit 1
 clang -arch x86_64 -O2 -dynamiclib $here/centerhud-got-target.c -o $t/CenterHUDGOTTarget.dylib || exit 1
 swiftc -target x86_64-apple-macos26.0 -O -o $t/centerhud-tests -framework Foundation -framework CoreGraphics \
@@ -158,6 +164,14 @@ clang -arch x86_64 -dynamiclib -o $t/islib/GGIsland.dylib $t/fakeisland.c
 mkapp $t/sys/ControlCenter.app com.apple.controlcenter
 isl() { env GG_PREFS=$prefs GG_HOME=$t/home-isl GG_FAKE_BUILD=25G72 DYLD_INSERT_LIBRARIES=$t/islib/GGAppLoader.dylib $1 2>/dev/null | tr '\n' ' '; }
 s=$(isl $t/sys/ControlCenter.app/Contents/MacOS/host); [[ "$s" == *"ISLAND:loaded"*"GGAPP:nodylib"* ]] && ok "ControlCenter -> loads GGIsland, no GGApp" || bad "island in ControlCenter" "$s"
+grep -q 'feature fastControlCenter=off (ControlCenter UUID mismatch: ' $t/home-isl/Library/Logs/GoldenGate/ggapp.log \
+    && ok "BentoBox rejects a different executable UUID" || bad "BentoBox UUID guard" "$s"
+defaults write $prefs GGApp.fastControlCenter -bool NO
+env GG_PREFS=$prefs GG_HOME=$t/home-bento-off GG_FAKE_BUILD=25G72 DYLD_INSERT_LIBRARIES=$t/islib/GGAppLoader.dylib \
+    $t/sys/ControlCenter.app/Contents/MacOS/host >/dev/null 2>&1
+grep -q 'feature fastControlCenter=off (disabled in settings)' $t/home-bento-off/Library/Logs/GoldenGate/ggapp.log \
+    && ok "BentoBox independent kill switch" || bad "BentoBox preference" "$s"
+defaults delete $prefs GGApp.fastControlCenter
 s=$(isl $t/sys/Dock.app/Contents/MacOS/host); [[ "$s" != *"ISLAND"* ]] && ok "Dock -> no GGIsland" || bad "island in Dock" "$s"
 s=$(isl $H); [[ "$s" != *"ISLAND"* ]] && ok "regular app -> no GGIsland" || bad "island in regular app" "$s"
 defaults write $prefs GGApp.systemUI -bool NO

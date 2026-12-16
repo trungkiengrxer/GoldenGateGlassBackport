@@ -577,6 +577,12 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
                                                                     : "/Dock.app/Contents/MacOS/Dock");
         else if (windowManager || dock) gg_legibility_feature("island-obstruction", NO, "disabled in settings");
         if (obstruction && dock) gg_mission_control_install("/Dock.app/Contents/MacOS/Dock");
+        if (on && strstr(exe, "/ControlCenter.app/Contents/MacOS/")) {
+            id fastMenu = s[@"GGApp.fastControlCenter"];
+            BOOL enabled = !fastMenu || [fastMenu boolValue];
+            const char *failure = enabled ? gg_bento_install() : "disabled in settings";
+            gg_legibility_feature("fastControlCenter", failure == NULL, failure);
+        }
         if (suppressNotifications) gg_notification_suppression_install();
         else if (notificationCenter && !disabled) gg_legibility_feature("notification-suppression", NO, "disabled in settings");
         Dl_info me;
