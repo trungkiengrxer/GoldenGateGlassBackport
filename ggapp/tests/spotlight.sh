@@ -11,7 +11,8 @@ bad() { print "FAIL $1 (got: ${2:-})"; fail=1; }
 # 1. Pure Swift unit tests (two-platter metrics, padded alignment, dragOffset continuity, dock machine, wire codec, contracts)
 cp "$here/spotlight.swift" "$t/main.swift"
 if swiftc -target x86_64-apple-macos26.0 -O -framework AppKit -framework QuartzCore -framework Foundation \
-    "$ggapp/Sources/Spring.swift" "${ggapp:h}/island/Sources/SpotlightWire.swift" "$ggapp/Spotlight/SpotlightCampo.swift" "$t/main.swift" -o "$t/spotlight-units" 2>"$t/unit.err"; then
+    "$ggapp/Sources/Spring.swift" "${ggapp:h}/island/Sources/SpotlightWire.swift" "${ggapp:h}/island/Sources/SpotlightCampoHost.swift" \
+    "$ggapp/Spotlight/SpotlightCampo.swift" "$t/main.swift" -o "$t/spotlight-units" 2>"$t/unit.err"; then
     "$t/spotlight-units" || fail=1
 else
     bad "compile spotlight unit tests" "$(cat "$t/unit.err")"
@@ -48,7 +49,11 @@ out=$(env GG_PREFS=$prefs GG_HOME=$t/h1 GG_SPOTLIGHT_TEST_HOST=1 SPOTLIGHT_SOLAR
     && ok "runtime host: expanded mode splits into two native glass platters with exact 8 pt gap inside unpadded container" || bad "runtime host two-platter split" "$out"
 [[ "$out" == *"SOLARIUM_BACKDROP_HIDDEN:1"* && "$out" == *"SOLARIUM_COLLAPSED_TOP:1"* && "$out" == *"SOLARIUM_SPLIT:1"* && "$out" == *"SOLARIUM_FLIPPED_GAP:8.0"* && "$out" == *"SOLARIUM_GRADIENT_ACTIVE:1"* && "$out" == *"SOLARIUM_GRADIENT_EXACT_BOUNDS:1"* && "$out" == *"SOLARIUM_FLOATING_GRAD_CALIBRATED:1"* && "$out" == *"SOLARIUM_SPECULAR_ABOVE_GRAD:1"* && "$out" == *"SOLARIUM_SHADOWS_OK:1"* && "$out" == *"SOLARIUM_SHADOW_DETACHED:1"* && "$out" == *"SOLARIUM_SENSOR_BLEND_PRESENT:1"* && "$out" == *"SOLARIUM_SEP_HIDDEN:1"* && "$out" == *"MAXSIZE_CLAMP_PROTECTED:1"* && "$out" == *"SUI_EXP_DISABLED:1"* && "$out" == *"PANEL_SHADOW_OFF:1"* ]] \
     && ok "runtime host: Solarium path keeps panel shadow off, attaches unclipped child GGSpotlightShadowWindow (+/-64 pt, radius 18, cleaned on orderOut), fills exact Relab-calibrated floating glassGradient, places specular rim above glassGradient/navBar, hides sensorCap/sensorBlend when floating, disables debounced collapse jump, protects maxSize>=86, and splits by 8 pt" || bad "runtime host Solarium path" "$out"
+[[ "$out" == *"BROWSE_ROW_INSIDE_GLASS:1"* ]] && ok "runtime host: Browse content stays inside glass after native relayout" || bad "Browse row layout" "$out"
 if [[ "$out" == *"DOCK_CLOSE_NO_RESIGN_KEY_T0:"* ]]; then
+    [[ "$out" == *"PINCH_WAIT:1"* && "$out" == *"PINCH_COMMIT:1"* && "$out" == *"PINCH_CANCEL:1"* ]] && ok "runtime host: Apps pinch respects takeover, isolates shadows and cancels without a second close" || bad "Apps pinch" "$out"
+    [[ "$out" == *"BROWSE_WAIT_ALPHA:1"* ]] && ok "runtime host: native Apps alpha changes respect pending takeover only on the owning panel" || bad "Apps takeover alpha" "$out"
+    [[ "$out" == *"NESTED_INVOKE_OWNER:1"* ]] && ok "runtime host: nested native invoke retains ownership" || bad "nested native invoke ownership" "$out"
     [[ "$out" == *"DOCK_CLOSE_NO_RESIGN_KEY_T0:1"* && "$out" == *"DOCK_CLOSE_RESULTS_ANIM_T0:1"* && "$out" == *"DOCK_CLOSE_DEFERRED_T0:1"* && "$out" == *"DOCK_CLOSE_HANDOFF_ORDER:1"* && "$out" == *"DOCK_CLOSE_SIBLING_NO_STEAL:1"* && "$out" == *"DOCK_CLOSE_REINVOKE_CANCELLED:1"* && "$out" == *"FLOAT_OPEN_NO_WHITE_FLASH:1"* && "$out" == *"FLOAT_CLOSE_NO_WHITE_GHOST:1"* ]] \
         && ok "runtime host: docked close resists hidden sibling transferOriginFrom hijack, skips frame-0 resignKey, animates results card/shadow out in parallel, sends .dismissed before next-frame deferred invoke, cancels on mid-close re-invoke; floating open/close suppress native WindowAnimationCoordinator and hide NSGlassEffectView on dismiss frame 0" || bad "runtime host docked/floating close" "$out"
 fi
@@ -61,6 +66,14 @@ out=$(env GG_PREFS=$prefs GG_HOME=$t/h2 GG_SPOTLIGHT_TEST_HOST=1 SPOTLIGHT_BREAK
     && ok "runtime host: mismatched selector encoding fails closed cleanly" || bad "fail-closed contract" "$out"
 grep -q 'feature spotlightCampo=off (' "$t/h2/Library/Logs/GoldenGate/ggapp.log" 2>/dev/null \
     && ok "runtime host: logs feature spotlightCampo=off on contract mismatch" || bad "fail-closed log" "$(cat "$t/h2/Library/Logs/GoldenGate/ggapp.log" 2>/dev/null)"
+
+# Exercise the real executable-path gate with a synthetic host missing the Swift coordinator.
+fixture=$t/Spotlight.app/Contents/MacOS/Spotlight
+mkdir -p ${fixture:h}
+cp "$t/spotlight-host" "$fixture"
+out=$(env GG_PREFS=$prefs GG_HOME=$t/no-coordinator SPOTLIGHT_MISSING_COORDINATOR=1 "$fixture" "$dylib" 2>/dev/null)
+[[ "$out" == *"STATE:inactive:swift-contracts"* && "$out" == *"CONST_WIDTH:640.0"* ]] \
+    && ok "runtime host: missing coordinator keeps native Spotlight constants" || bad "missing coordinator" "$out"
 
 # 2c. Disabled via GGApp.spotlightCampo = NO
 defaults write "$prefs" GGApp.spotlightCampo -bool NO

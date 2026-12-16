@@ -20,8 +20,11 @@
 
 extern int32_t gg_spotlight_validate_runtime(char *errBuf, size_t errCap);
 extern int32_t gg_spotlight_can_toggle_delegate(void);
+extern void gg_spotlight_observe_visibility(void);
 extern void gg_spotlight_set_dock_enabled(int32_t enabled);
 extern int32_t gg_spotlight_is_docked(void);
+extern int32_t gg_spotlight_owns_panel(void *panel);
+extern int32_t gg_spotlight_waiting_for_island(void *panel);
 extern double gg_spotlight_const_width(void);
 extern double gg_spotlight_const_height_collapsed(void);
 extern double gg_spotlight_const_separator_height(void);
@@ -38,8 +41,8 @@ extern void gg_spotlight_dump_trace(void);
 extern void gg_spotlight_run_selftest(void);
 extern int32_t gg_spotlight_docked_origin(double width, double height, void *screen, double *outX, double *outY);
 extern int32_t gg_spotlight_constrain_frame(void *panel, double x, double y, double width, double height, void *screen, NSRect *outRect);
-extern void gg_spotlight_will_invoke(void *panel, int32_t resetPosition);
-extern void gg_spotlight_did_invoke(void *panel);
+extern uint64_t gg_spotlight_will_invoke(void *panel, int32_t resetPosition);
+extern void gg_spotlight_did_invoke(void *panel, uint64_t session, int32_t prepared);
 typedef void (*GGSpotlightOrigOrderOutFn)(void *panel, void *sender);
 typedef void (*GGSpotlightDeferredDismissFn)(void *ctx);
 extern void gg_spotlight_on_dismiss(void *panel);
@@ -51,6 +54,7 @@ extern void gg_spotlight_on_order_out(void *panel);
 extern int32_t gg_spotlight_intercept_order_out(void *panel, void *sender, GGSpotlightOrigOrderOutFn origFn);
 extern void gg_spotlight_on_mouse_down(void *panel);
 extern int32_t gg_spotlight_on_mouse_dragged(void *panel);
+extern void gg_spotlight_after_mouse_dragged(void *panel);
 extern void gg_spotlight_on_mouse_up(void *panel);
 
 static const char *gSpotlightState = "loaded";
@@ -105,6 +109,7 @@ static IMP gOrigPanelSetFrameOrigin;
 static IMP gOrigPanelSetMinSize;
 static IMP gOrigPanelSetMaxSize;
 static IMP gOrigPanelSetLevel;
+static IMP gOrigPanelSetAlpha;
 static IMP gOrigPanelOrderOut;
 static IMP gOrigPanelClose;
 static IMP gOrigDefaultOrigin;
@@ -138,7 +143,10 @@ static void *gSwiftEmptyArrayStorage = NULL;
 static void *(*gSwiftBridgeObjectRetain)(void *) = NULL;
 static void (*gSwiftBridgeObjectRelease)(void *) = NULL;
 
+// A partially installed width getter must still return the native value, even if rollback fails.
+static _Atomic(BOOL) gSwiftWidthsReady = NO;
 __attribute__((visibility("hidden"))) double gg_spotlight_override_width(double orig) {
+    if (!gSwiftWidthsReady) return orig;
     // Keep wide browse/grid modes (>650 pt) intact while clamping standard 640 pt Spotlight to 480/520 pt.
     return (orig > 0.0 && orig <= 650.0) ? gg_spotlight_const_width() : orig;
 }
@@ -267,7 +275,7 @@ static BOOL ggSpotlightTextBounds(uintptr_t *outStart, uintptr_t *outEnd) {
         if (!name || !hasSuffix(name, suffix)) continue;
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
         unsigned long sz = 0;
-        uint8_t *text = getsegmentdata(hdr, "__TEXT", &sz);
+        uint8_t *text = getsectiondata(hdr, "__TEXT", "__text", &sz);
         if (text && sz > 0) {
             *outStart = (uintptr_t)text;
             *outEnd = (uintptr_t)text + sz;
@@ -282,20 +290,12 @@ static BOOL ggCheckIvarOffset(Class cls, const char *name, ptrdiff_t expected) {
     return iv != NULL && ivar_getOffset(iv) == expected;
 }
 
-static void ggInstallSwiftHooks(void) {
-    // 1. Patch Spotlight.app GOT stubs for SpotlightUIShared.ResultPlatterBehavior width getters.
+static BOOL ggInstallSwiftHooks(void) {
+    // Validate the coordinator and both dependencies before changing Spotlight behavior.
     int patchedStd = 0, patchedWidth = 0;
     void *symStd = dlsym(RTLD_DEFAULT, "$s17SpotlightUIShared21ResultPlatterBehaviorV19standardWindowWidth12CoreGraphics7CGFloatVvgZ");
     void *symWidth = dlsym(RTLD_DEFAULT, "$s17SpotlightUIShared21ResultPlatterBehaviorV5width12CoreGraphics7CGFloatVvg");
-    if (symStd) {
-        patchedStd = gg_patch_got("/Spotlight.app/Contents/MacOS/Spotlight", symStd, (void *)ggStubPlatterStandardWidth);
-    }
-    if (symWidth) {
-        gOrigPlatterWidth = symWidth;
-        patchedWidth = gg_patch_got("/Spotlight.app/Contents/MacOS/Spotlight", symWidth, (void *)gg_tramp_platter_width);
-    }
-
-    // 2. Patch WindowAnimationCoordinator Swift vtable getters (fail-closed on ivar/classSize/TEXT validation).
+    const char *image = "/Spotlight.app/Contents/MacOS/Spotlight";
     BOOL vtablePatched = NO;
     const char *vtableReason = "ok";
     Class wacCls = NSClassFromString(@"_TtC17SpotlightAppMacOS26WindowAnimationCoordinator");
@@ -343,13 +343,27 @@ static void ggInstallSwiftHooks(void) {
                 }
             }
             if (!allInText) {
-                vtableReason = "vtable slot outside Spotlight __TEXT";
+                vtableReason = "vtable slot outside Spotlight __text";
+            } else if (!symStd || !symWidth || symStd == symWidth) {
+                vtableReason = "missing or ambiguous platter getters";
             } else {
+                gOrigPlatterWidth = symWidth;
+                patchedWidth = gg_patch_got(image, symWidth, (void *)gg_tramp_platter_width);
+                if (patchedWidth > 0) {
+                    patchedStd = gg_patch_got(image, symStd, (void *)ggStubPlatterStandardWidth);
+                    if (patchedStd <= 0) {
+                        gg_patch_got(image, (void *)gg_tramp_platter_width, symWidth);
+                    }
+                }
+                if (patchedStd <= 0) vtableReason = "platter getters unavailable";
+            }
+            if (patchedStd > 0 && patchedWidth > 0) {
                 for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
                     void **slot = (void **)(base + slots[i].off);
                     *(slots[i].origOut) = *slot;
                     *slot = slots[i].tramp;
                 }
+                gSwiftWidthsReady = YES;
                 vtablePatched = YES;
             }
         }
@@ -358,7 +372,8 @@ static void ggInstallSwiftHooks(void) {
     char detail[160];
     snprintf(detail, sizeof detail, "gotStd=%d gotWidth=%d wac=%s(%s)",
              patchedStd, patchedWidth, vtablePatched ? "on" : "off", vtableReason);
-    ggSpotlightLogFeature("spotlight-swift-hooks", (patchedStd > 0 && patchedWidth > 0 && vtablePatched), detail);
+    ggSpotlightLogFeature("spotlight-swift-hooks", vtablePatched, detail);
+    return vtablePatched;
 }
 #endif
 
@@ -455,8 +470,22 @@ static void ggPanelSetMaxSize(id self, SEL sel, NSSize size) {
     ((void (*)(id, SEL, NSSize))gOrigPanelSetMaxSize)(self, sel, size);
 }
 
+extern void gg_spotlight_apps_gesture(void *panel, int32_t active);
+static IMP gOrigPanelGesture;
+static void ggPanelGesture(id self, SEL sel, BOOL active) {
+    ((void (*)(id, SEL, BOOL))gOrigPanelGesture)(self, sel, active);
+    if ([NSThread isMainThread]) gg_spotlight_apps_gesture((__bridge void *)self, active);
+}
+
+static void ggPanelSetAlpha(id self, SEL sel, CGFloat alpha) {
+    if (alpha > 0 && [NSThread isMainThread] && gg_spotlight_waiting_for_island((__bridge void *)self)) {
+        alpha = 0;
+    }
+    ((void (*)(id, SEL, CGFloat))gOrigPanelSetAlpha)(self, sel, alpha);
+}
+
 static void ggPanelSetLevel(id self, SEL sel, NSWindowLevel level) {
-    if ([NSThread isMainThread] && gg_spotlight_is_docked() && level < (NSStatusWindowLevel + 1)) {
+    if ([NSThread isMainThread] && gg_spotlight_owns_panel((__bridge void *)self) && level < (NSStatusWindowLevel + 1)) {
         level = NSStatusWindowLevel + 1;
     }
     ((void (*)(id, SEL, NSWindowLevel))gOrigPanelSetLevel)(self, sel, level);
@@ -485,7 +514,7 @@ static void ggPanelClose(id self, SEL sel) {
 }
 
 static void ggPanelSetShouldCenter(id self, SEL sel, BOOL shouldCenter) {
-    if ([NSThread isMainThread] && gg_spotlight_is_docked()) shouldCenter = NO;
+    if ([NSThread isMainThread] && gg_spotlight_owns_panel((__bridge void *)self)) shouldCenter = NO;
     ((void (*)(id, SEL, BOOL))gOrigSetShouldCenter)(self, sel, shouldCenter);
 }
 
@@ -519,6 +548,7 @@ static void ggPanelMouseDown(id self, SEL sel, NSEvent *event) {
 static void ggPanelMouseDragged(id self, SEL sel, NSEvent *event) {
     if ([NSThread isMainThread] && gg_spotlight_on_mouse_dragged((__bridge void *)self)) return;
     ((void (*)(id, SEL, NSEvent *))gOrigMouseDragged)(self, sel, event);
+    if ([NSThread isMainThread]) gg_spotlight_after_mouse_dragged((__bridge void *)self);
 }
 
 static void ggPanelMouseUp(id self, SEL sel, NSEvent *event) {
@@ -535,7 +565,7 @@ static id ggFetchSpotlightPanel(id controller) {
 static void ggInvokeSpotlight(id self, SEL sel, BOOL reset, unsigned long long reason, BOOL animated, void (^completion)(void)) {
     id panel = [NSThread isMainThread] ? ggFetchSpotlightPanel(self) : nil;
     // Arm Dark Aqua, dock state, padded origin, and Island morph BEFORE [panel makeKeyAndOrderFront:nil] runs!
-    if (panel) gg_spotlight_will_invoke((__bridge void *)panel, reset ? 1 : 0);
+    uint64_t session = [NSThread isMainThread] ? gg_spotlight_will_invoke((__bridge void *)panel, reset ? 1 : 0) : 0;
     BOOL origAnimated = animated;
     if ([NSThread isMainThread]) {
         // Suppress Spotlight.app's native alphaValue 0->1 + contentBlurRadius fade in BOTH docked and floating
@@ -546,7 +576,7 @@ static void ggInvokeSpotlight(id self, SEL sel, BOOL reset, unsigned long long r
     ((void (*)(id, SEL, BOOL, unsigned long long, BOOL, void (^)(void)))gOrigInvokeSpotlight)(self, sel, reset, reason, origAnimated, completion);
     if ([NSThread isMainThread]) {
         id activePanel = panel ?: ggFetchSpotlightPanel(self);
-        if (activePanel) gg_spotlight_did_invoke((__bridge void *)activePanel);
+        if (activePanel) gg_spotlight_did_invoke((__bridge void *)activePanel, session, panel != nil);
     }
 }
 
@@ -608,6 +638,8 @@ static BOOL ggSUIAnimDisabled(id self, SEL sel) {
 static void ggRegisterNotifications(void) {
     static int toggleToken = 0;
     if (gg_spotlight_can_toggle_delegate()) {
+        gg_spotlight_observe_visibility();
+        // Compatibility with a ControlCenter process still using the previous protocol.
         notify_register_dispatch("com.goldengate.spotlight.toggle", &toggleToken, dispatch_get_main_queue(), ^(int token) {
             id delegate = [NSApp delegate];
             SEL sel = sel_registerName("toggleSpotlightForScreen:");
@@ -648,6 +680,16 @@ static void ggSpotlightInstall(BOOL dockEnabled, BOOL isRealSpotlight) {
             ggSpotlightLogFeature("spotlightCampo", NO, err[0] ? err : "contract validation failed");
             return;
         }
+#if defined(__x86_64__)
+        if (isRealSpotlight && !ggInstallSwiftHooks()) {
+            gSpotlightState = "inactive:swift-contracts";
+            ggSpotlightLogFeature("spotlightCampo", NO, "Swift contract unavailable");
+            ggSpotlightLogFeature("spotlight-dock", NO, "Swift contract unavailable");
+            return;
+        }
+#else
+        (void)isRealSpotlight;
+#endif
         gg_spotlight_set_dock_enabled(dockEnabled ? 1 : 0);
 
         Class panelCls = NSClassFromString(@"SPSpotlightPanel");
@@ -661,6 +703,14 @@ static void ggSpotlightInstall(BOOL dockEnabled, BOOL isRealSpotlight) {
         gOrigPanelSetMinSize = ggInstallOverride(panelCls, sel_registerName("setMinSize:"), (IMP)ggPanelSetMinSize);
         gOrigPanelSetMaxSize = ggInstallOverride(panelCls, sel_registerName("setMaxSize:"), (IMP)ggPanelSetMaxSize);
         gOrigPanelSetLevel = ggInstallOverride(panelCls, sel_registerName("setLevel:"), (IMP)ggPanelSetLevel);
+        gOrigPanelSetAlpha = ggInstallOverride(panelCls, @selector(setAlphaValue:), (IMP)ggPanelSetAlpha);
+        SEL gesture = sel_registerName("setIsInvokingWithGesture:");
+        Method setter = class_getInstanceMethod(panelCls, gesture);
+        Method getter = class_getInstanceMethod(panelCls, sel_registerName("isInvokingWithGesture"));
+        if (setter && getter && method_getTypeEncoding(setter) && method_getTypeEncoding(getter) &&
+            strcmp(method_getTypeEncoding(setter), "v20@0:8c16") == 0 && strcmp(method_getTypeEncoding(getter), "c16@0:8") == 0) {
+            gOrigPanelGesture = ggInstallOverride(panelCls, gesture, (IMP)ggPanelGesture);
+        }
         gOrigPanelOrderOut = ggInstallOverride(panelCls, sel_registerName("orderOut:"), (IMP)ggPanelOrderOut);
         gOrigPanelClose = ggInstallOverride(panelCls, sel_registerName("close"), (IMP)ggPanelClose);
         gOrigSetShouldCenter = ggInstallOverride(panelCls, sel_registerName("setShouldCenter:"), (IMP)ggPanelSetShouldCenter);
@@ -701,14 +751,6 @@ static void ggSpotlightInstall(BOOL dockEnabled, BOOL isRealSpotlight) {
         gOrigConstSeparatorHeight = ggInstallClassOverride(constCls, sel_registerName("separatorHeight"), (IMP)ggConstSeparatorHeight);
         gOrigConstCornerRadius = ggInstallClassOverride(constCls, sel_registerName("windowCornerRadius"), (IMP)ggConstWindowCornerRadius);
         (void)gOrigConstWidth; (void)gOrigConstCollapsedHeight; (void)gOrigConstSeparatorHeight; (void)gOrigConstCornerRadius;
-
-#if defined(__x86_64__)
-        if (isRealSpotlight) {
-            ggInstallSwiftHooks();
-        }
-#else
-        (void)isRealSpotlight;
-#endif
 
         ggRegisterNotifications();
 

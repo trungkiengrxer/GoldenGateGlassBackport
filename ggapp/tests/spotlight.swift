@@ -3,6 +3,20 @@
 // Compiled directly against ggapp/Spotlight/SpotlightCampo.swift + ggapp/Sources/Spring.swift + island/Sources/SpotlightWire.swift.
 import AppKit
 import Foundation
+import notify
+
+// Exercise the real synchronous transport, never the live ControlCenter endpoint.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--campo-test-client",
+   CommandLine.arguments[2].hasPrefix("test.gg.campo.") {
+    let client = GGSpotlightIslandClient(portName: CommandLine.arguments[2])
+    guard let geometry = client.queryGeometry(displayID: 1), geometry.supportsTakeoverSignal == true else { exit(2) }
+    for phase in [SpotlightCampoPhase.willShow, .dismissed, .willShow] {
+        if phase == .willShow { client.beginSession() }
+        guard client.sendState(displayID: 1, phase: phase, panelFrame: geometry.sensorRect.cgRect,
+                               cornerRadius: 16)?.ok == true else { exit(3) }
+    }
+    exit(0) // Leave the second invocation active for the PID-exit watchdog.
+}
 
 private var failures = 0
 
@@ -259,6 +273,14 @@ let validSpecs: [String: [String: String]] = [
     "SPSpotlightPanel": [
         "-configureAppearanceAndBehavior": "v16@0:8",
         "-setFrame:display:": "v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48",
+        "-setFrame:display:animate:": "v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48c52",
+        "-setFrameOrigin:": "v32@0:8{CGPoint=dd}16",
+        "-setMinSize:": "v32@0:8{CGSize=dd}16",
+        "-setMaxSize:": "v32@0:8{CGSize=dd}16",
+        "-setLevel:": "v24@0:8q16",
+        "-setAlphaValue:": "v24@0:8d16",
+        "-orderOut:": "v24@0:8@16",
+        "-close": "v16@0:8",
         "-defaultPositionOriginForWindowSize:screen:": "{CGPoint=dd}40@0:8{CGSize=dd}16@32",
         "-constrainFrameRect:toScreen:": "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
         "-unpaddedFrameWithFrame:": "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
@@ -294,6 +316,10 @@ func lookup(_ specs: [String: [String: String]]) -> GGSpotlightContractLookup {
 check(GGSpotlightContracts.validate(lookup: lookup(validSpecs)) == nil,
       "contracts pass when all required 26.6 Option 2 Spotlight classes and encodings match")
 
+var wrongLevel = validSpecs
+wrongLevel["SPSpotlightPanel"]?["-setLevel:"] = "v20@0:8i16"
+check(GGSpotlightContracts.validate(lookup: lookup(wrongLevel)) != nil, "panel level ABI mismatch fails closed")
+
 var missingPaddingSel = validSpecs
 missingPaddingSel["SPSpotlightPanel"]?.removeValue(forKey: "-unpaddedFrameWithFrame:")
 if let err = GGSpotlightContracts.validate(lookup: lookup(missingPaddingSel)) {
@@ -318,6 +344,22 @@ check(approx(Double(dropZone.width), Double(sensorRect.width + 40.0))
       && approx(Double(preCollapseZone.height), Double(dropZone.height + 320.0)),
       "27.3 dropRegion (sensor+40 x sensor+120) and preCollapseRegion (-160 pt inset) match verified geometry")
 
+var dragSample = GGSpotlightDragSample()
+dragSample.observe(.zero, at: 1)
+dragSample.observe(CGPoint(x: 10, y: -20), at: 1.1)
+dragSample.observe(CGPoint(x: 400, y: 200), at: 1.1)
+check(approx(dragSample.velocity.x, 35) && approx(dragSample.velocity.y, -70), "velocity filters both axes and ignores repeated timestamps")
+dragSample.observe(CGPoint(x: 10, y: -20), at: 1.2)
+check(approx(dragSample.velocity.x, 22.75), "resting samples decay velocity")
+check(GGSpotlightDragSample.relativeVelocity(500, delta: -20) == -8 && GGSpotlightDragSample.relativeVelocity(20, delta: 1) == 0,
+      "dock velocity uses signed distance, clamps and avoids small divisors")
+
+var interrupted = GGSpotlightDockStateMachine()
+_ = interrupted.prepareInvoke(dockEnabled: true, islandAvailable: true, displayID: 1, resetPosition: false)
+interrupted.beginDrag(at: .zero, windowOrigin: .zero)
+_ = interrupted.prepareInvoke(dockEnabled: false, islandAvailable: false, displayID: 0, resetPosition: false)
+check(!interrupted.isDragging && !interrupted.isDocked, "disabling dock cancels drag without mouseUp")
+
 var sm = GGSpotlightDockStateMachine()
 let invokeDocked = sm.prepareInvoke(dockEnabled: true, islandAvailable: true, displayID: 1, resetPosition: false)
 check(invokeDocked == .docked(displayID: 1), "invoke with dock enabled + island available starts docked")
@@ -330,6 +372,11 @@ check(drag1.action == .rubberband(delta: GGSpotlightMetrics.rubberbandOffset(dx:
 let drag2 = sm.updateDrag(to: CGPoint(x: 756, y: 890), windowSize: CGSize(width: 480, height: 90), dropRegion: dropZone)
 check(drag2.action == .detached && sm.state == .floating,
       "dragging past 48 pt threshold detaches cleanly")
+
+var returning = sm
+_ = returning.updateDrag(to: CGPoint(x: 756, y: 950), windowSize: CGSize(width: 520, height: 86), dropRegion: dropZone)
+let returned = returning.endDrag(windowFrame: CGRect(x: 496, y: 889, width: 520, height: 86), dropRegion: dropZone, displayID: 1)
+check(returned.action == .redocked(displayID: 1), "drag out and back can redock before mouseUp")
 
 let endAfterDetach = sm.endDrag(windowFrame: CGRect(x: 516, y: 600, width: 480, height: 90), dropRegion: dropZone, displayID: 1)
 check(endAfterDetach.action == .none && sm.state == .floating, "releasing detached window away from Island stays floating")
@@ -398,6 +445,65 @@ let morphSensorNonFlipped = GGSpotlightMetrics.morphSensorPillRect(
 )
 check(approx(Double(morphSensorNonFlipped.maxY), 90.0) && approx(Double(morphSensorNonFlipped.midX), 240.0),
       "morphSensorPillRect pins 59x32 sensor pill to top-center in non-flipped coordinates")
+
+// A zero-length display-link sample must not consume an artificial 1/240 s of motion.
+var stationary = GGSpotlightMorphState()
+stationary.usesTakeover = true
+stationary.beginOpen(reduceMotion: false)
+_ = stationary.step(dt: 0)
+check(stationary.layoutSpring.value == 0 && stationary.heightSpring.value == 0, "zero-time open does not jump ahead")
+
+for hz in [30.0, 60.0, 120.0] {
+    func afterPull(_ speed: Double) -> GGSpotlightMorphState {
+        var state = GGSpotlightMorphState()
+        state.usesTakeover = true
+        state.beginOpen(reduceMotion: false, pullSpeed: speed)
+        for _ in 0..<Int(hz / 10) { _ = state.step(dt: 1 / hz) }
+        return state
+    }
+    let keyboard = afterPull(0), slow = afterPull(90), fast = afterPull(720), extreme = afterPull(1e6)
+    check(fast.layoutSpring.value > slow.layoutSpring.value && slow.layoutSpring.value > keyboard.layoutSpring.value
+          && fast.heightSpring.value > slow.heightSpring.value && slow.heightSpring.value > keyboard.heightSpring.value,
+          "faster pull advances both axes at \(hz) Hz")
+    check(fast.layoutSpring.value == extreme.layoutSpring.value && fast.heightSpring.value == extreme.heightSpring.value
+          && afterPull(.nan).layoutSpring.value == keyboard.layoutSpring.value, "pull velocity is bounded at \(hz) Hz")
+}
+
+var pullClose = GGSpotlightMorphState()
+pullClose.usesTakeover = true
+pullClose.snapOpen()
+pullClose.beginClose(reduceMotion: false, pullSpeed: 720)
+check(pullClose.layoutSpring.velocity == -8 && pullClose.heightSpring.velocity == -8,
+      "upward pull hands negative velocity to both close axes")
+var reversedPull = GGSpotlightMorphState()
+reversedPull.usesTakeover = true
+reversedPull.beginOpen(reduceMotion: false)
+_ = reversedPull.step(dt: 0.05)
+let oldWidth = reversedPull.layoutSpring.value, oldHeight = reversedPull.heightSpring.value
+reversedPull.beginClose(reduceMotion: false, pullSpeed: 900)
+check(reversedPull.layoutSpring.value == oldWidth && reversedPull.heightSpring.value == oldHeight
+      && approx(reversedPull.layoutSpring.velocity, -8 * oldWidth) && approx(reversedPull.heightSpring.velocity, -8 * oldHeight),
+      "pull reversal limits velocity by remaining progress without a position jump")
+
+var takeover = GGSpotlightMorphState()
+takeover.usesTakeover = true
+takeover.beginOpen(reduceMotion: false)
+for _ in 0..<12 { _ = takeover.step(dt: 1.0 / 120) }
+let openingShell = takeover.frame(sensorRect: CGRect(x: 210, y: 0, width: 60, height: 32),
+                                  fullRect: CGRect(x: 0, y: 0, width: 480, height: 90), fullRadius: 45, isFlipped: true)
+let widthProgress = (openingShell.pillRect.width - 60) / 420
+let heightProgress = (openingShell.pillRect.height - 32) / 58
+check(widthProgress > heightProgress + 0.05, "takeover width leads height during expansion")
+let beforeReversal = takeover.heightSpring
+_ = takeover.beginClose(reduceMotion: false)
+check(takeover.heightSpring.value == beforeReversal.value && takeover.heightSpring.velocity == beforeReversal.velocity,
+      "takeover reversal preserves independent height and velocity")
+takeover.snapOpen()
+_ = takeover.beginClose(reduceMotion: false)
+for _ in 0..<12 { _ = takeover.step(dt: 1.0 / 120) }
+check(takeover.heightSpring.value < takeover.layoutSpring.value, "takeover height closes ahead of width")
+takeover.beginOpen(reduceMotion: true)
+check(takeover.heightSpring.value == 1 && takeover.layoutSpring.value == 1, "reduced motion settles both axes")
 
 var morph = GGSpotlightMorphState()
 let openGen1 = morph.beginOpen(reduceMotion: false)
@@ -560,6 +666,18 @@ check(pm.isWaitingForTakeoverCollapse && approx(Double(testPanel.alphaValue), 0.
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
 check(!pm.isWaitingForTakeoverCollapse && approx(Double(testPanel.alphaValue), 1.0),
       "Leg-2 Spotlight open reveals panel alpha=1.0 automatically after ~195 ms throughInert Leg-1 collapse")
+pm.cancelMorphToIdle(panel: testPanel)
+pm.beginDockedMorphOpen(panel: testPanel, sensorSize: CGSize(width: 59, height: 34),
+                        unpaddedSize: CGSize(width: 480, height: 90), startTimer: false,
+                        delayForLiveActivityCollapse: true, usesTakeover: true)
+pm.awaitHostCollapse(panel: testPanel, session: 97)
+pm.startArmedMorphOpenIfNeeded(panel: testPanel)
+notify_post(spotlightReadyNotification(pid: getpid(), session: 96))
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.23))
+check(pm.isWaitingForTakeoverCollapse && testPanel.alphaValue == 0, "stale signal and legacy deadline cannot reveal takeover")
+notify_post(spotlightReadyNotification(pid: getpid(), session: 97))
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+check(!pm.isWaitingForTakeoverCollapse && testPanel.alphaValue == 1, "current takeover signal starts expansion without watchdog")
 // Reset back to closed before re-arming standard 59x32 for the remaining frame-0 checks below.
 pm.cancelMorphToIdle(panel: testPanel)
 pm.beginDockedMorphOpen(panel: testPanel, sensorSize: CGSize(width: 59, height: 32), unpaddedSize: CGSize(width: 480, height: 90), startTimer: false)
@@ -671,11 +789,13 @@ if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             showWhenIdle: true
         )
     }
-    ctrl.islandClient.sendStateObserver = { phase in
-        timeline.append("island:\(phase.rawValue)")
-        if phase == .dismissed {
-            onDismissedCallback?()
-        }
+    var events: [SpotlightStateEvent] = []
+    var rejectRedock = false
+    ctrl.islandClient.sendStateOverride = { event in
+        events.append(event)
+        timeline.append("island:\(event.phase.rawValue)")
+        if event.phase == .dismissed { onDismissedCallback?() }
+        return SpotlightAckReply(ok: !(rejectRedock && event.phase == .redocked), inDropZone: false, dropRegion: nil)
     }
 
     let keyPanel = GGUnitKeyTrackingPanel(contentRect: NSRect(x: 516, y: 883, width: 480, height: 90), styleMask: .borderless, backing: .buffered, defer: false)
@@ -693,8 +813,82 @@ if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
     keyRes.isHidden = true
     keyHost.addSubview(keyRes)
 
+    // Rapid invocations and a lazy Apps controller while a live activity is yielding.
+    let standardGeometry = ctrl.islandClient.queryGeometryOverride
+    ctrl.islandClient.queryGeometryOverride = { id in
+        var reply = standardGeometry?(id)
+        reply?.hasActiveLiveActivity = true
+        reply?.supportsTakeoverSignal = true
+        return reply
+    }
+    ctrl.willInvoke(panel: nil, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel, prepared: false)
+    check(ctrl.ownsDockedPanel(keyPanel) && ctrl.platterManager.isWaitingForTakeoverCollapse,
+          "lazy Apps panel joins the same takeover instead of opening floating")
+    ctrl.handleDismiss(for: keyPanel)
+    var hiddenCancels = 0
+    for _ in 0..<6 {
+        ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+        ctrl.didInvoke(panel: keyPanel)
+        let intercepted = ctrl.interceptDismiss(panel: keyPanel, invoke: {}, cancel: {})
+        if !intercepted && keyPanel.alphaValue == 0 && ctrl.islandClient.claim == nil { hiddenCancels += 1 }
+        ctrl.handleOrderOut(for: keyPanel)
+    }
+    check(hiddenCancels == 6, "rapid cancel before readiness never reveals the search row", "hidden=\(hiddenCancels)")
     ctrl.willInvoke(panel: keyPanel, resetPosition: true)
     ctrl.didInvoke(panel: keyPanel)
+    keyHost.frame.size = CGSize(width: 844, height: 398)
+    keyNav.frame.size.width = 844
+    keyRes.frame.size.width = 844
+    keyRes.isHidden = false
+    keyPanel.alphaValue = 1
+    ctrl.syncFrame(for: keyPanel)
+    let waitingGrid = findUnitView(keyHost, id: "GGSpotlightResultsPlatter")
+    let waitingShadow = ctrl.platterManager.attachedShadowWindow as? GGSpotlightShadowWindow
+    check(keyPanel.alphaValue == 0 && waitingGrid?.isHidden == true && waitingShadow?.resultsShadowView.isHidden == true
+          && keyRes.layer?.animation(forKey: "ggAccessoryOpacity") == nil,
+          "Apps relayout cannot start results or child shadow before takeover")
+    notify_post(spotlightReadyNotification(pid: getpid(), session: ctrl.islandClient.session))
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+    check(keyPanel.alphaValue == 1 && waitingGrid?.isHidden == false && waitingShadow?.resultsShadowView.isHidden == false
+          && keyRes.layer?.animation(forKey: "ggAccessoryOpacity") != nil, "Apps results start with the released search row")
+    ctrl.handleDismiss(for: keyPanel)
+    for earlyCommit in [true, false] {
+        ctrl.willInvoke(panel: keyPanel, resetPosition: false)
+        ctrl.didInvoke(panel: keyPanel)
+        ctrl.updateAppsGesture(panel: keyPanel, active: true)
+        if earlyCommit { ctrl.updateAppsGesture(panel: keyPanel, active: false) }
+        check(keyPanel.alphaValue == 0, "pinch waits for island even on quick release (early=\(earlyCommit))")
+        notify_post(spotlightReadyNotification(pid: getpid(), session: ctrl.islandClient.session))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        ctrl.syncFrame(for: keyPanel)
+        let shadow = ctrl.platterManager.attachedShadowWindow as? GGSpotlightShadowWindow
+        check(!ctrl.platterManager.isMorphingOpen && keyPanel.alphaValue == 1
+              && keyRes.layer?.animation(forKey: "ggAccessoryOpacity") == nil
+              && shadow?.resultsShadowView.isHidden == !earlyCommit && shadow?.topShadowView.isHidden == !earlyCommit,
+              "Dock drives the whole Apps grid at handoff (early=\(earlyCommit))")
+        if !earlyCommit { ctrl.updateAppsGesture(panel: keyPanel, active: false) }
+        check(shadow?.resultsShadowView.isHidden == false && shadow?.topShadowView.isHidden == false,
+              "pinch commit restores both shadows (early=\(earlyCommit))")
+        ctrl.handleDismiss(for: keyPanel)
+    }
+    keyRes.isHidden = true
+    keyHost.frame.size = CGSize(width: 480, height: 90)
+    keyNav.frame.size.width = 480
+    ctrl.islandClient.queryGeometryOverride = standardGeometry
+    events.removeAll()
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    // Trace: a wide Apps grid requests 844 pt, but the island tracks only the search capsule.
+    keyPanel.setFrame(NSRect(x: 334, y: 575, width: 844, height: 398), display: false)
+    keyHost.frame = keyPanel.contentView!.bounds
+    keyNav.frame = NSRect(x: 0, y: 0, width: 844, height: 90)
+    keyRes.frame = NSRect(x: 0, y: 98, width: 844, height: 300)
+    keyRes.isHidden = false
+    ctrl.syncFrame(for: keyPanel)
+    let reported = events.last?.panelFrame.cgRect
+    check(reported == CGRect(x: keyPanel.frame.midX - 240, y: keyPanel.frame.maxY - 90, width: 480, height: 90)
+          && keyPanel.frame.width == 844, "wide Apps grid never widens the island attachment", "\(String(describing: reported))")
     // Expand with results visible
     keyPanel.setFrame(NSRect(x: 516, y: 575, width: 480, height: 398), display: false)
     keyContent.frame = NSRect(x: 0, y: 0, width: 480, height: 398)
@@ -755,6 +949,115 @@ if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
     check(triggeredReinvokeInHandoff && handoffInvokeCount == 0 && handoffCancelCount == 1,
           "re-invoking during the 16 ms post-.dismissed handoff window cancels deferred.invoke() cleanly via generation token",
           "triggered=\(triggeredReinvokeInHandoff) invoke=\(handoffInvokeCount) cancel=\(handoffCancelCount)")
+    ctrl.handleDismiss(for: keyPanel)
+
+    // A synchronous native completion can invoke another session on the same panel.
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    var completionReopened = false
+    _ = ctrl.interceptDismiss(panel: keyPanel, invoke: {
+        ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+        ctrl.didInvoke(panel: keyPanel)
+        completionReopened = true
+    }, cancel: {})
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.60))
+    check(completionReopened && ctrl.ownsDockedPanel(keyPanel), "native completion reopening survives previous teardown")
+    let sibling = NSPanel(contentRect: keyPanel.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    ctrl.handleOrderOut(for: sibling)
+    check(ctrl.ownsDockedPanel(keyPanel), "sibling close does not end active panel")
+    let claimedDisplay = ctrl.islandClient.claim?.displayID ?? 1
+    let activeSession = ctrl.islandClient.session
+    let hide = SpotlightVisibilityRequest(displayID: claimedDisplay, hideSession: activeSession)!
+    check(SpotlightVisibilityRequest(state: hide.state) == hide && ctrl.shouldToggle(for: hide), "hide targets the active display and session")
+    check(!ctrl.shouldToggle(for: SpotlightVisibilityRequest(displayID: claimedDisplay, hideSession: activeSession - 1)!)
+          && !ctrl.shouldToggle(for: SpotlightVisibilityRequest(displayID: claimedDisplay + 1, hideSession: activeSession)!),
+          "hide ignores a previous session and another screen")
+    check(SpotlightVisibilityRequest(state: 0) == nil && SpotlightVisibilityRequest(displayID: 1, hideSession: UInt64.max) == nil,
+          "invalid visibility requests fail closed")
+    let outgoing = GGUnitKeyTrackingPanel(contentRect: keyPanel.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    outgoing.fakeVisible = true
+    ctrl.contentInvalidated(for: outgoing)
+    check(ctrl.ownsDockedPanel(keyPanel) && !ctrl.ownsDockedPanel(outgoing),
+          "late invalidation from a still-visible outgoing panel cannot take ownership")
+    timeline.removeAll()
+    ctrl.setDockEnabled(false)
+    ctrl.handleDismiss(for: keyPanel)
+    check(timeline.filter { $0 == "island:dismissed" }.count == 1, "disable then dismiss releases the island once")
+    ctrl.setDockEnabled(true)
+
+    // A synchronous geometry request can pump an invocation before the close is armed.
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    let geometry = ctrl.islandClient.queryGeometryOverride
+    var nestedOpen = false
+    ctrl.islandClient.queryGeometryOverride = { id in
+        ctrl.islandClient.queryGeometryOverride = geometry
+        ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+        ctrl.didInvoke(panel: keyPanel)
+        nestedOpen = true
+        return nil
+    }
+    var staleDismiss = false
+    _ = ctrl.interceptDismiss(panel: keyPanel, invoke: { staleDismiss = true }, cancel: {})
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.60))
+    check(nestedOpen && !staleDismiss && ctrl.ownsDockedPanel(keyPanel) && !keyPanel.ignoresMouseEvents,
+          "reopening during close geometry lookup preserves the new session")
+    ctrl.handleDismiss(for: keyPanel)
+
+    events.removeAll()
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    let claimed = events.first { $0.phase == .willShow }
+    ctrl.islandClient.queryGeometryOverride = { _ in nil }
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    check(!ctrl.shouldToggle(for: SpotlightVisibilityRequest(displayID: claimedDisplay)!) && !ctrl.shouldToggle(for: hide),
+          "show never toggles an open floating panel off and stale hide is ignored")
+    let releases = events.filter { $0.phase == .dismissed }
+    check(!ctrl.isDocked && claimed != nil && releases.count == 1 && releases[0].session == claimed?.session
+          && releases[0].displayID == claimed?.displayID, "floating reinvoke releases the original display and session")
+    ctrl.handleDismiss(for: keyPanel)
+    ctrl.islandClient.queryGeometryOverride = geometry
+
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    rejectRedock = true
+    ctrl.handleMouseDown(on: keyPanel)
+    ctrl.handleMouseUp(on: keyPanel)
+    check(events.contains { $0.phase == .redocked } && !ctrl.isDocked
+          && keyPanel.level == GGSpotlightMetrics.nativeSpotlightLevel && keyPanel.frame.width == GGSpotlightMetrics.campoWidth,
+          "refused redock restores the floating panel instead of covering the island")
+    rejectRedock = false
+    ctrl.handleDismiss(for: keyPanel)
+
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    let accept = ctrl.islandClient.sendStateOverride
+    ctrl.islandClient.sendStateOverride = { event in event.phase == .frameChanged ? nil : accept?(event) }
+    ctrl.syncFrame(for: keyPanel)
+    check(ctrl.ownsDockedPanel(keyPanel), "a single missing frame ACK does not force detachment")
+    ctrl.islandClient.sendStateOverride = accept
+    ctrl.islandClient.queryGeometryOverride = { id in
+        ctrl.islandClient.queryGeometryOverride = geometry
+        ctrl.handleDismiss(for: keyPanel)
+        ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+        ctrl.didInvoke(panel: keyPanel)
+        return geometry?(id)
+    }
+    ctrl.handleMouseDown(on: keyPanel)
+    events.removeAll()
+    ctrl.handleMouseUp(on: keyPanel)
+    check(events.isEmpty && ctrl.ownsDockedPanel(keyPanel), "reopen during mouseDown geometry does not start a stale drag")
+    ctrl.willInvoke(panel: keyPanel, resetPosition: true)
+    ctrl.didInvoke(panel: keyPanel)
+    ctrl.islandClient.sendStateOverride = { event in
+        if event.phase == .frameChanged { return SpotlightAckReply(ok: false, inDropZone: false, dropRegion: nil) }
+        return accept?(event)
+    }
+    ctrl.syncFrame(for: keyPanel)
+    check(!ctrl.isDocked && keyPanel.level == GGSpotlightMetrics.nativeSpotlightLevel,
+          "a restarted host rejecting the next frame returns Spotlight to floating")
+    ctrl.islandClient.sendStateOverride = accept
     ctrl.handleDismiss(for: keyPanel)
 
     // Detach -> Drag-in -> Redock -> Dismiss regression:
@@ -842,6 +1145,29 @@ if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
     ctrl.setDockEnabled(true)
 }
 
+// Browse shortcuts are handled by Spotlight. Replay the resulting layout changes, not synthetic key events.
+for docked in [true, false] {
+    let width: CGFloat = docked ? 480 : 520, height: CGFloat = docked ? 90 : 86
+    for (index, resultWidth) in [CGFloat(844), width, 844, width].enumerated() {
+        let size = CGSize(width: resultWidth, height: 430)
+        let expected = CGRect(x: (resultWidth - width) / 2, y: 0, width: width, height: height)
+        testPanel.setFrame(CGRect(origin: .zero, size: size), display: false)
+        testContent.frame = CGRect(origin: .zero, size: size)
+        testHost.frame = testContent.bounds
+        testNav.frame = CGRect(x: 0, y: 0, width: resultWidth, height: height)
+        testRes.frame = CGRect(x: 0, y: height + 8, width: resultWidth, height: 422 - height)
+        testRes.isHidden = false
+        pm.sync(panel: testPanel, docked: docked, unpaddedSize: size)
+        let top = findUnitView(testHost, id: "GGSpotlightTopPlatter")
+        let bottom = findUnitView(testHost, id: "GGSpotlightResultsPlatter")
+        check(top?.frame == expected && testNav.frame == expected && bottom?.frame == testRes.frame,
+              "browse layout step \(index) keeps search centered (docked: \(docked))", "nav=\(testNav.frame) top=\(String(describing: top?.frame)) bottom=\(String(describing: bottom?.frame))")
+        let normal = GGSpotlightMetrics.platterLayout(unpaddedSize: size, docked: docked)
+        check(normal.topPill == CGRect(x: expected.minX, y: 430 - height, width: width, height: height)
+              && normal.resultsCard?.width == resultWidth, "unflipped browse layout step \(index) (docked: \(docked))")
+    }
+}
+
 // Defense-in-depth: transiently stretched navBar (~400 pt) must NEVER collapse 2-platter split into a single giant slab
 pm.cancelMorphToIdle(panel: testPanel)
 testPanel.setFrame(NSRect(x: 100, y: 200, width: 520, height: 430), display: false)
@@ -877,6 +1203,105 @@ check(testPanel.childWindows?.isEmpty ?? true, "detaching shadow window removes 
 let wireEv = SpotlightStateEvent(pid: 42, displayID: 1, phase: .draggingOut, panelFrame: SpotlightWireRect(CGRect(x: 516, y: 885, width: 480, height: 90)), cornerRadius: 45, dragDeltaX: 5, dragDeltaY: -18)
 check(decodeSpotlightWire(SpotlightStateEvent.self, from: encodeSpotlightWire(wireEv)) == wireEv,
       "SpotlightWire binary plist round-trips cleanly")
+
+do {
+    let name = "test.gg.campo.\(UUID().uuidString)"
+    let sensor = CGRect(x: 490, y: 768, width: 60, height: 32)
+    var changes: [SpotlightCampoHostState] = []
+    let visibility = name + ".visibility"
+    let receiver = GGSpotlightController()
+    var screens: [NSScreen] = []
+    receiver.observeVisibility(name: visibility) { screens.append($0) }
+    let host = SpotlightCampoHost(portName: name, visibilityName: visibility, geometryProvider: { id in
+        SpotlightCampoHostGeometry(displayID: id, sensorRect: sensor, displayFrame: CGRect(x: 0, y: 0, width: 1040, height: 800), showWhenIdle: true)
+    }, onStateChange: { _, state in changes.append(state) })
+    defer { host?.stop() }
+    let screen = NSScreen.screens.last!
+    let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
+    host?.requestVisibility(SpotlightVisibilityRequest(displayID: screenID)!, pullSpeed: 320)
+    func speed(_ id: UInt32, fromPull: Bool) -> Double? {
+        let req = SpotlightQueryRequest(displayID: id, fromPull: fromPull)
+        guard let raw = host?.router.handle(SpotlightCampoMessage.queryGeometry.rawValue, encodeSpotlightWire(req)) else { return nil }
+        return decodeSpotlightWire(SpotlightGeometryReply.self, from: raw)?.pullSpeed
+    }
+    check(speed(screenID, fromPull: false) == nil && speed(screenID &+ 1, fromPull: true) == nil
+          && speed(screenID, fromPull: true) == 320 && speed(screenID, fromPull: true) == nil,
+          "only one matching pull invocation consumes velocity; keyboard and other displays do not")
+    let receivedBy = Date().addingTimeInterval(1)
+    while screens.isEmpty && Date() < receivedBy { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    check(screens == [screen], "pull notification resolves the requested screen without a global toggle")
+    withExtendedLifetime(receiver) {}
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    child.arguments = ["--campo-test-client", name]
+    try child.run()
+    let deadline = Date().addingTimeInterval(5)
+    while (child.isRunning || changes.count < 4) && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    let active = SpotlightCampoHostState.active(frame: sensor, cornerRadius: 16)
+    check(!child.isRunning && child.terminationStatus == 0 && changes == [active, .idle, active, .idle],
+          "two-process Campo releases on dismissal and on client exit", "states=\(changes)")
+} catch {
+    check(false, "launch isolated Campo client", error.localizedDescription)
+}
+
+// Drop the first terminal request before delivery, or just its reply after the router applied it.
+for delivered in [false, true] {
+    let client = GGSpotlightIslandClient(portName: "test.gg.campo.\(UUID().uuidString)")
+    let sensor = CGRect(x: 490, y: 768, width: 60, height: 32)
+    var releases = 0
+    let router = SpotlightCampoRouter(geometryProvider: { id in
+        SpotlightCampoHostGeometry(displayID: id, sensorRect: sensor, displayFrame: CGRect(x: 0, y: 0, width: 1040, height: 800), showWhenIdle: true)
+    }, onStateChange: { _, state in if state == .idle { releases += 1 } })
+    var terminal: [SpotlightStateEvent] = []
+    client.sendStateOverride = { event in
+        if event.phase == .dismissed { terminal.append(event) }
+        let drop = event.phase == .dismissed && terminal.count == 1
+        if drop && !delivered { return nil }
+        let ack = router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(event))
+        return drop ? nil : ack.flatMap { decodeSpotlightWire(SpotlightAckReply.self, from: $0) }
+    }
+    client.beginSession()
+    client.sendState(displayID: 1, phase: .willShow, panelFrame: sensor, cornerRadius: 16)
+    client.sendState(displayID: 1, phase: .dismissed, panelFrame: sensor, cornerRadius: 16)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+    check(terminal.count == 2 && terminal.first == terminal.last && router.state(for: 1) == .idle && releases == 1,
+          "terminal replay releases once (initial delivery: \(delivered))")
+    terminal.removeAll()
+    client.beginSession()
+    client.sendState(displayID: 1, phase: .willShow, panelFrame: sensor, cornerRadius: 16)
+    client.sendState(displayID: 1, phase: .dismissed, panelFrame: sensor, cornerRadius: 16)
+    client.beginSession()
+    client.sendState(displayID: 1, phase: .willShow, panelFrame: sensor, cornerRadius: 16)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+    check(terminal.count == 1 && router.state(for: 1) != .idle, "reopen cancels pending replay (initial delivery: \(delivered))")
+}
+
+// Both terminal attempts can fail while Spotlight stays alive. A replacement must survive a late release.
+for replace in [false, true] {
+    let client = GGSpotlightIslandClient(portName: "test.gg.campo.\(UUID().uuidString)")
+    var failed = 0
+    let router = SpotlightCampoRouter(geometryProvider: { id in
+        SpotlightCampoHostGeometry(displayID: id, sensorRect: .zero, displayFrame: .zero, showWhenIdle: true)
+    }, onStateChange: { _, _ in })
+    client.sendStateOverride = { event in
+        if event.phase == .detached { failed += 1; return nil }
+        return router.handle(SpotlightCampoMessage.stateUpdate.rawValue, encodeSpotlightWire(event))
+            .flatMap { decodeSpotlightWire(SpotlightAckReply.self, from: $0) }
+    }
+    client.beginSession()
+    client.sendState(displayID: 1, phase: .willShow, panelFrame: .zero, cornerRadius: 16)
+    client.sendState(displayID: 1, phase: .detached, panelFrame: .zero, cornerRadius: 16)
+    if replace {
+        DispatchQueue.main.async {
+            client.sendState(displayID: 1, phase: .redocked, panelFrame: .zero, cornerRadius: 16)
+        }
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    check(failed == 2 && (router.state(for: 1) != .idle) == replace,
+          "lost terminal and retry reconcile without touching a new claim (redocked: \(replace))")
+}
 
 // An absent synthetic Island must remain synthetic, never fall back to the user's live IPC port.
 let previousTestHost = ProcessInfo.processInfo.environment["GG_SPOTLIGHT_TEST_HOST"]

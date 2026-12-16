@@ -31,6 +31,7 @@
 @property (nonatomic, assign) BOOL shouldCenter;
 @property (nonatomic, assign) BOOL fakeKeyWindow;
 @property (nonatomic, assign) BOOL fakeVisible;
+@property (nonatomic, assign) BOOL isInvokingWithGesture;
 @property (nonatomic, assign) int resignKeyCalls;
 - (void)configureAppearanceAndBehavior;
 - (NSPoint)defaultPositionOriginForWindowSize:(NSSize)size screen:(NSScreen *)screen;
@@ -102,6 +103,7 @@
 
 @interface _TtC17SpotlightAppMacOS19SearchNavigationBar : NSView
 @property (nonatomic, strong) NSView *horizontalStackView;
+@property (nonatomic) NSEdgeInsets layoutMargins;
 @end
 
 @implementation _TtC17SpotlightAppMacOS19SearchNavigationBar
@@ -185,6 +187,10 @@ int main(int argc, const char *argv[]) {
         const char *(*stateFn)(void) = dlsym(h, "gg_spotlight_state");
         const char *state = stateFn ? stateFn() : "missing";
         printf("STATE:%s\n", state);
+        if (getenv("SPOTLIGHT_MISSING_COORDINATOR")) {
+            printf("CONST_WIDTH:%.1f\n", [_TtC17SpotlightAppMacOS15SearchConstants standardWindowWidth]);
+            return 0;
+        }
 
         // Floating fixtures must not discover or send state to the user's live Island.
         void (*setDockEnabled)(int) = dlsym(h, "gg_spotlight_set_dock_enabled");
@@ -400,6 +406,24 @@ int main(int argc, const char *argv[]) {
                                            && fabs(gradSub.opacity - 0.90f) < 0.02f
                                            && fabs(gradSub.frame.size.height - round(86.0 * 1.05)) < 1.0);
             BOOL sensorBlendPresent = (solBlend != nil && solBlend.hidden && (solSensorCap == nil || solSensorCap.hidden));
+            // NUI lays the navigation bar out at the full grid width again after the panel hook.
+            fNav.horizontalStackView = [[NSView alloc] initWithFrame:NSZeroRect];
+            [fNav addSubview:fNav.horizontalStackView];
+            BOOL fits = YES;
+            for (NSNumber *w in @[@844, @844, @520]) {
+                CGFloat width = w.doubleValue;
+                flippedHost.frame = NSMakeRect(40, 40, width, 430);
+                fNav.frame = NSMakeRect(0, 0, width, 86);
+                fRes.frame = NSMakeRect(0, 94, width, 336);
+                [spPanel setFrame:NSMakeRect(200, 200, width + 80, 510) display:NO];
+                fNav.frame = NSMakeRect(0, 0, width, 86);
+                NSEdgeInsets m = fNav.layoutMargins;
+                fNav.horizontalStackView.frame = NSMakeRect(m.left, m.top, width - m.left - m.right, 57);
+                NSRect row = [fNav convertRect:fNav.horizontalStackView.frame toView:flippedHost];
+                fits &= fabs(NSMinX(row) - NSMinX(solTop.frame)) < 0.01 && fabs(NSWidth(row) - 520) < 0.01
+                     && fabs(NSWidth(solRes.frame) - width) < 0.01;
+            }
+            printf("BROWSE_ROW_INSIDE_GLASS:%d\n", fits);
             BOOL expDisabled = ![SUIUtilities isExpansionAnimationEnabled];
             [spPanel orderOut:nil];
             BOOL shadowDetached = (spPanel.childWindows.count == 0);
@@ -499,6 +523,7 @@ int main(int argc, const char *argv[]) {
                                      && gLastDismissInvokeSeq > gLastIslandDismissedSeq
                                      && (gLastDismissInvokeTime - gLastIslandDismissedTime) >= 0.010
                                      && dockPanel.childWindows.count == 0
+                                     && dockPanel.level == 23
                                      && !dockPanel.ignoresMouseEvents
                                      && dockPanel.resignKeyCalls == 0);
                 if (!handoffOrder) {
@@ -557,8 +582,57 @@ int main(int argc, const char *argv[]) {
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.50]];
                 BOOL reinvokeCancelled = (reinvokeDismissed == 0);
 
+                // The outer native invoke returns last, after its completion opens a different panel.
+                int32_t (*ownsPanel)(void *) = dlsym(h, "gg_spotlight_owns_panel");
+                _TtC17SpotlightAppMacOS20MainWindowController *browseWC = [[_TtC17SpotlightAppMacOS20MainWindowController alloc] initWithWindow:browsePanel];
+                browseWC.panelRef = browsePanel;
+                [browseWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:^{
+                    [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
+                }];
+                printf("NESTED_INVOKE_OWNER:%d\n", ownsPanel && ownsPanel((__bridge void *)dockPanel) && !ownsPanel((__bridge void *)browsePanel));
+
                 dockPanel.fakeVisible = NO;
                 [dockPanel orderOut:nil];
+                setTestIsland(2, 726.5, 941.0, 59.0, 32.0, hostOnIslandState);
+                browsePanel.fakeVisible = YES;
+                [browseWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
+                BOOL holding = browsePanel.alphaValue == 0;
+                browsePanel.alphaValue = 1;
+                dockPanel.alphaValue = 0.7;
+                BOOL isolated = browsePanel.alphaValue == 0 && fabs(dockPanel.alphaValue - 0.7) < 0.01;
+                [browseWC dismissSpotlightWithAnimated:NO completion:nil];
+                printf("BROWSE_WAIT_ALPHA:%d\n", holding && isolated && browsePanel.alphaValue == 0);
+
+                // SPAppDelegate.prepare sets the gesture flag AFTER the synchronous invoke.
+                [browseWC invokeSpotlightWithResetPosition:NO reason:22 animated:NO completion:nil];
+                browsePanel.isInvokingWithGesture = YES;
+                BOOL pinchHeld = browsePanel.alphaValue == 0;
+                [browseWC dismissSpotlightWithAnimated:NO completion:nil];
+                browsePanel.isInvokingWithGesture = NO;
+                printf("PINCH_WAIT:%d\n", pinchHeld && browsePanel.alphaValue == 0);
+                setTestIsland(1, 726.5, 941.0, 59.0, 32.0, hostOnIslandState);
+                dockPanel.fakeVisible = YES;
+                [dockWC invokeSpotlightWithResetPosition:NO reason:22 animated:NO completion:nil];
+                dockPanel.isInvokingWithGesture = YES;
+                browsePanel.isInvokingWithGesture = NO;
+                NSView *pinchShadow = nil;
+                for (NSWindow *child in dockPanel.childWindows)
+                    if ([child.identifier isEqualToString:@"GGSpotlightShadowWindow"])
+                        pinchShadow = findViewByIdentifier(child.contentView, @"GGSpotlightTopShadow");
+                BOOL tracking = pinchShadow.hidden && dockPanel.isInvokingWithGesture;
+                dockPanel.isInvokingWithGesture = NO;
+                printf("PINCH_COMMIT:%d\n", tracking && !pinchShadow.hidden && !dockPanel.isInvokingWithGesture);
+                [dockWC invokeSpotlightWithResetPosition:NO reason:22 animated:NO completion:nil];
+                dockPanel.isInvokingWithGesture = YES;
+                __block int canceled = 0;
+                int beforeCancel = gEventSeq;
+                [dockWC dismissSpotlightWithAnimated:NO completion:^{ canceled++; }];
+                dockPanel.isInvokingWithGesture = NO;
+                printf("PINCH_CANCEL:%d\n", canceled == 1 && gLastIslandDismissedSeq == beforeCancel + 1 && gLastDismissInvokeSeq == beforeCancel + 2);
+                dockPanel.fakeVisible = NO;
+                [dockPanel orderOut:nil];
+                browsePanel.fakeVisible = NO;
+                [browsePanel orderOut:nil];
                 if (setDockEnabled) setDockEnabled(0);
                 setTestIsland(0, 0, 0, 0, 0, NULL);
 
