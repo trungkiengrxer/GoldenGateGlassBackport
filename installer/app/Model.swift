@@ -437,7 +437,17 @@ func latestReportingPID(_ reports: [FeatureStatus]) -> Int32? {
     return latest?.pid
 }
 
-func excludedBundleIDs(guardDirs: [String], list: (String) -> [String], read: (String) -> String? = { _ in nil }) -> [String] {
+// A pending third launch owns an exclusive lock until it resets the count or exits.
+private func readLaunchCount(_ path: String) -> String? {
+    let fd = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var bytes = [UInt8](repeating: 0, count: 32)
+    let n = Darwin.read(fd, &bytes, bytes.count)
+    return n > 0 ? String(bytes: bytes.prefix(n), encoding: .utf8) : nil
+}
+
+func excludedBundleIDs(guardDirs: [String], list: (String) -> [String], read: (String) -> String? = readLaunchCount) -> [String] {
     let excludedSuffix = ".excluded"
     let bootsSuffix = ".legibility-boots"
     var ids: Set<String> = []

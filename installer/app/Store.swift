@@ -76,8 +76,7 @@ final class Store {
         logLevel = LogLevel.parse(stringPref(logLevelPrefKey))
         excluded = excludedBundleIDs(
             guardDirs: dirs.map { $0 + "/guard" },
-            list: { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] },
-            read: { try? String(contentsOfFile: $0, encoding: .utf8) }
+            list: { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] }
         )
     }
 

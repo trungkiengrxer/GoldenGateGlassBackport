@@ -72,6 +72,12 @@ mkdir -p ${wm:h}
 clang -arch x86_64 -fobjc-arc -O2 -framework Foundation -framework CoreGraphics \
     -F/System/Library/PrivateFrameworks -framework SkyLight -o $wm $here/centerhud-windowmanager.m || exit 1
 native_wm=$($wm)
+GG_TEST_GUARD_RESET=1 GG_PREFS=$t/wm-guard.plist GG_HOME=$t/wm-guard DYLD_INSERT_LIBRARIES=$loader $wm >$t/wm-guard.log 2>&1 &
+guard_pid=$!
+mkdir -p $t/wm-third/Library/Logs/GoldenGate/guard
+printf 2 >$t/wm-third/Library/Logs/GoldenGate/guard/WindowManager.app.legibility-boots
+GG_TEST_GUARD_RESET=3 GG_PREFS=$t/wm-third.plist GG_HOME=$t/wm-third DYLD_INSERT_LIBRARIES=$loader $wm >$t/wm-third.log 2>&1 &
+third_pid=$!
 wm_result=$(env GG_PREFS=$prefs GG_HOME=$t/wm-on DYLD_INSERT_LIBRARIES=$loader $wm 2>/dev/null)
 [[ "$wm_result" == *"GGAPP:nodylib"* ]] && ok "WindowManager uses lightweight system loader" || bad "WindowManager loader" "$wm_result"
 grep -q 'feature island-obstruction=on (checks passed)' $t/wm-on/Library/Logs/GoldenGate/ggapp.log \
@@ -237,6 +243,8 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${h
 clang -arch x86_64 -dynamiclib -fobjc-arc -x objective-c -framework Foundation -o $t/handshake-fault.dylib $here/fail_interpose.c 2>$t/err \
     && env HANDSHAKE_FOREGROUND=1 GG_FAIL_CLASS=CABackdropLayer GG_HOME=$t/foreground-home GG_PREFS=$t/foreground.plist \
     DYLD_INSERT_LIBRARIES=$t/handshake-fault.dylib DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }
+wait $third_pid && ok "WindowManager third launch stays pending until healthy reset" || bad "WindowManager pending guard" "$(cat $t/wm-third.log)"
+wait $guard_pid && ok "WindowManager resets its healthy launch marker in a read-only directory" || bad "WindowManager guard reset" "$(cat $t/wm-guard.log)"
 rm -rf $t
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"
 exit $fail

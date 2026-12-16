@@ -29,8 +29,7 @@ static BOOL ggLegibilityErrorsOnly(void) {
     return [raw isKindOfClass:[NSString class]] && [[(NSString *)raw lowercaseString] isEqualToString:@"errors"];
 }
 
-void gg_legibility_feature(const char *name, BOOL on, const char *reason) {
-    if (ggLegibilityErrorsOnly() && (on || (reason && strstr(reason, "disabled in settings")))) return;
+static void appendLegibilityLog(NSString *message) {
     const char *home = getenv("GG_HOME");
     NSString *dir = [(home ? @(home) : NSHomeDirectory()) stringByAppendingPathComponent:@"Library/Logs/GoldenGate"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -41,10 +40,15 @@ void gg_legibility_feature(const char *name, BOOL on, const char *reason) {
         char bak[PATH_MAX];
         if (snprintf(bak, sizeof bak, "%s.1", p) < (int)sizeof bak) (void)rename(p, bak);
     }
-    NSString *line = [NSString stringWithFormat:@"%@ [%d] feature %s=%s (%s)\n", [NSDate date], getpid(), name,
-                      on ? "on" : "off", on ? "checks passed" : reason];
+    NSString *line = [NSString stringWithFormat:@"%@ [%d] %@\n", [NSDate date], getpid(), message];
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(fd, data.bytes, data.length); close(fd); }
+}
+
+void gg_legibility_feature(const char *name, BOOL on, const char *reason) {
+    if (ggLegibilityErrorsOnly() && (on || (reason && strstr(reason, "disabled in settings")))) return;
+    appendLegibilityLog([NSString stringWithFormat:@"feature %s=%s (%s)", name, on ? "on" : "off",
+                         on ? "checks passed" : reason]);
 }
 
 BOOL gg_legibility_method(const char *feature, const char *cls, const char *sel, const char *encoding, BOOL meta) {
@@ -548,10 +552,24 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
             int boots = [[NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil] intValue];
             if (boots >= 3) { gLegState = "systemui:guard"; return; }
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            [@(boots + 1).stringValue writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                [@"0" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            });
+            if ([@(MAX(0, boots) + 1).stringValue writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                // WindowManager cannot replace directory entries after startup. Reset only this launch's
+                // one-byte marker; a newer launch atomically replaces it with a different inode.
+                int marker = open(file.fileSystemRepresentation, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                if (marker >= 0) {
+                    // A live third launch is not yet excluded. The kernel releases this advisory
+                    // lock on early exit, or close releases it after the healthy reset below.
+                    if (boots == 2) (void)flock(marker, LOCK_EX | LOCK_NB);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        struct stat st;
+                        if (fstat(marker, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()
+                            && st.st_nlink == 1 && st.st_size == 1) {
+                            (void)pwrite(marker, "0", 1, 0);
+                        }
+                        close(marker);
+                    });
+                }
+            }
         }
         // The executable's Swift display storage is initialized after this inserted-library constructor.
         // Install the import before that first query; do not call WindowServer from the constructor.

@@ -35,6 +35,17 @@ enum ModelTests {
         check(excludedBundleIDs(guardDirs: ["container", "user"], list: { files[$0] ?? [] }, read: { bootCounts[$0] })
               == ["ControlCenter.app", "WindowManager.app", "a", "z"],
               "merges, dedupes and sorts excluded apps and tripped legibility guards")
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".legibility-boots")
+        try! Data("3".utf8).write(to: marker)
+        let owner = try! FileHandle(forWritingTo: marker)
+        func pendingExclusions() -> [String] {
+            excludedBundleIDs(guardDirs: [marker.deletingLastPathComponent().path], list: { _ in [marker.lastPathComponent] })
+        }
+        check(flock(owner.fileDescriptor, LOCK_EX | LOCK_NB) == 0, "lock live launch marker")
+        check(pendingExclusions().isEmpty, "third launch still alive is not an exclusion")
+        try! owner.close()
+        check(pendingExclusions() == [marker.deletingPathExtension().lastPathComponent], "failed third launch remains excluded")
+        try! FileManager.default.removeItem(at: marker)
         check(systemInterfaceService(forExcludedName: "ControlCenter.app") == "com.apple.controlcenter", "maps ControlCenter guard to launchd agent")
         check(systemInterfaceService(forExcludedName: "WindowManager.app") == "com.apple.WindowManager.agent", "maps WindowManager guard to launchd agent")
         check(systemInterfaceService(forExcludedName: "Dock.app") == "com.apple.Dock.agent"
