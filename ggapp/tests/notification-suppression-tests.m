@@ -3,6 +3,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <xpc/xpc.h>
+#import <notify.h>
+#include <unistd.h>
 #include <mach-o/dyld.h>
 #import <dlfcn.h>
 
@@ -125,8 +127,18 @@ static BOOL xpcHasAlertContent(void *reqPtr) {
            gg_notification_suppression_filter_xpc(reqPtr, "attr", rawXpcGetValue) != NULL;
 }
 
-int main(void) {
+int main(int argc, const char **argv) {
     @autoreleasepool {
+        if (argc == 2 && strcmp(argv[1], "--replacement-host") == 0) {
+            NSString *name = [NSString stringWithFormat:@"test.gg.replacement.%d", getppid()];
+            int token = NOTIFY_TOKEN_INVALID;
+            if (notify_register_check(name.UTF8String, &token) != NOTIFY_STATUS_OK ||
+                notify_set_state(token, ((uint64_t)getpid() << 32) | 2) != NOTIFY_STATUS_OK) return 1;
+            putchar('R');
+            fflush(stdout);
+            (void)getchar();
+            return 0; // Leave a stale alarm bit, like an abrupt ControlCenter exit.
+        }
         // Real host runtime ABI check on 26.6 UserNotificationsCore & DoNotDisturb.
         dlopen("/System/Library/PrivateFrameworks/UserNotificationsCore.framework/UserNotificationsCore", RTLD_NOW);
         dlopen("/System/Library/PrivateFrameworks/DoNotDisturb.framework/DoNotDisturb", RTLD_NOW);
@@ -147,7 +159,40 @@ int main(void) {
                @"abiDNDBundle");
 
         gg_notification_suppression_install_classes([FakeUNSRecord class], [FakeUNSettings class], [FakeDNDDetails class]);
-
+        extern void gg_notification_subscribe_replacements(const char *name);
+        expect(!isSuppressed(makeRecord(@"missing", @"MTAlarmCategory", nil, YES), nil, YES), @"absentHostPreservesAlarm");
+        NSString *name = [NSString stringWithFormat:@"test.gg.replacement.%d", getpid()];
+        int token = NOTIFY_TOKEN_INVALID;
+        notify_register_check(name.UTF8String, &token);
+        gg_notification_subscribe_replacements(name.UTF8String);
+        NSTask *host = [NSTask new];
+        host.executableURL = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments.firstObject];
+        host.arguments = @[@"--replacement-host"];
+        NSPipe *input = [NSPipe pipe], *ready = [NSPipe pipe];
+        host.standardInput = input;
+        host.standardOutput = ready;
+        if ([host launchAndReturnError:NULL]) {
+            NSData *signal = [ready.fileHandleForReading readDataOfLength:1];
+            expect(signal.length == 1 && isSuppressed(makeRecord(@"live", @"MTAlarmCategory", nil, YES), nil, YES),
+                   @"livePeerReplacesAlarm");
+            [input.fileHandleForWriting closeFile];
+            [host waitUntilExit];
+            expect(host.terminationStatus == 0 && !isSuppressed(makeRecord(@"stale", @"MTAlarmCategory", nil, YES), nil, YES),
+                   @"deadPeerPreservesAlarm");
+        } else {
+            expect(NO, @"launchReplacementHost");
+        }
+        uint64_t owner = (uint64_t)getpid() << 32;
+        notify_set_state(token, owner | 1);
+        expect(!isSuppressed(makeRecord(@"timer-only", @"MTAlarmCategory", nil, YES), nil, YES), @"timerDoesNotReplaceAlarm");
+        notify_set_state(token, owner | 2);
+        expect([makeRecord(@"snooze", @"AlarmSnoozeCountdown", nil, NO) shouldPresentAlert] == 1,
+               @"firingAlarmCannotReplaceSnoozeCountdown");
+        notify_set_state(token, owner | 16);
+        expect([makeRecord(@"snooze", @"AlarmSnoozeCountdown", nil, NO) shouldPresentAlert] == 0 &&
+               [makeRecord(@"alarm", @"MTAlarmCategory", nil, YES) shouldPresentAlert] == 1,
+               @"snoozeOnlyReplacesCountdown");
+        notify_set_state(token, owner | 63);
         // 1. Timer & all 7 Alarm categories suppress banner+list+lockscreen while preserving sound.
         FakeUNSettings *settings = makeSettings();
         NSArray *mtCats = @[
@@ -212,6 +257,21 @@ int main(void) {
                && [settings notificationCenterSetting] == 2 && [settings alertSetting] == 2,
                @"noTLSLeakToSubsequentNotification");
 
+        FakeUNSRecord *unrelated = makeRecord(@"org.example.low-battery", nil, nil, NO);
+        expect([unrelated shouldPresentAlert] == 1, @"unrelatedBatterySuffixStaysNative");
+        FakeUNSRecord *foreignTimer = makeRecord(@"foreign-timer", @"MTTimerCategory", nil, NO);
+        foreignTimer.defaultActionBundleIdentifier = @"org.example.other";
+        expect([foreignTimer shouldPresentAlert] == 1, @"otherAppTimerCategoryStaysNative");
+        dnd.identifier = @"airdrop-prog";
+        dnd.bundleIdentifier = nil;
+        expect([makeRecord(@"airdrop-prog", nil, nil, NO) shouldPresentAlert] == 1, @"clearedBundleCannotSuppressNextRecord");
+        FakeUNSRecord *pending = makeRecord(@"pending", @"MTTimerCategory", nil, YES);
+        (void)[pending presentationOptions];
+        notify_set_state(token, owner | 2);
+        expect([settings notificationCenterSetting] == 2 && [settings alertSetting] == 2, @"releasedTimerCannotOverrideSettings");
+        (void)[pending title];
+        notify_set_state(token, owner | 63);
+
         // 6. Wrong selector encoding fails closed without installing hooks.
         Class badRec = objc_allocateClassPair([NSObject class], "GGWrongUNSRecord", 0);
         class_addMethod(badRec, @selector(shouldPresentAlert),
@@ -260,6 +320,27 @@ int main(void) {
         expect(alarmReq2 != NULL && !xpcHasAlertContent(alarmReq2) &&
                gg_notification_suppression_filter_xpc(alarmReq2, "soun", rawXpcGetValue) != NULL,
                @"xpc.alarmFreshUUIDPlaysSound");
+
+        xpc_object_t silent = makeXPCRecord(0x51, "com.apple.clock", "MTAlarmCategory", "late", "Clock", "Alarm", nil, nil, NO);
+        xpc_object_t audible = makeXPCRecord(0x51, "com.apple.clock", "MTAlarmCategory", "late", "Clock", "Alarm", nil, nil, YES);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)silent, "req", rawXpcGetValue) == NULL,
+               @"xpc.silentUpdateStillHidden");
+        void *late = gg_notification_suppression_filter_xpc((__bridge void *)audible, "req", rawXpcGetValue);
+        expect(late && !xpcHasAlertContent(late) && rawXpcGetValue(late, "soun"), @"xpc.silentUpdateCannotConsumeFirstSound");
+        xpc_object_t foreign = makeXPCRecord(0x52, "org.example.other", "MTTimerCategory", "other", "Other", "Other", nil, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)foreign, "req", rawXpcGetValue) != NULL,
+               @"xpc.timerCategoryFromOtherAppStaysNative");
+        xpc_object_t foreignAD = makeXPCRecord(0x53, "org.example.other", nil, "other", "Other", "Other", @{@"__airdrop__": @YES}, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)foreignAD, "req", rawXpcGetValue) != NULL,
+               @"xpc.airdropMarkerFromOtherAppStaysNative");
+
+        xpc_object_t badSound = makeXPCRecord(0x54, "com.apple.clock", "MTTimerCategory", "invalid", "Clock", "Timer", nil, nil, NO);
+        xpc_dictionary_set_string(xpc_dictionary_get_value(badSound, "req"), "soun", "unknown");
+        void *unknown = gg_notification_suppression_filter_xpc((__bridge void *)badSound, "req", rawXpcGetValue);
+        expect(unknown && xpcHasAlertContent(unknown), @"xpc.unknownSoundFormatStaysNative");
+        xpc_object_t sameUUID = makeXPCRecord(0x11, "com.apple.clock", "MTTimerCategory", "timer", "Clock", "Timer", nil, nil, YES);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)sameUUID, "req", rawXpcGetValue) != NULL,
+               @"xpc.alarmCannotConsumeTimerSound");
 
         // 10. XPC Clock Timer with sound.
         xpc_object_t timer1 = makeXPCRecord(0x13, "com.apple.clock", "MTTimerCategory", "timer-1",
@@ -340,6 +421,29 @@ int main(void) {
         expect(filteredPtr != NULL && filteredPtr == filteredPtr2 &&
                xpc_get_type(filteredArr) == XPC_TYPE_ARRAY && xpc_array_get_count(filteredArr) == 2,
                @"xpc.restoreArrayFiltersSuppressedKeepsValid");
+
+        notify_set_state(token, owner | 8);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adDone, "req", rawXpcGetValue) != NULL &&
+               gg_notification_suppression_filter_xpc((__bridge void *)adSend, "req", rawXpcGetValue) == NULL,
+               @"xpc.sendCannotHideIncomingFile");
+        notify_set_state(token, owner | 32);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adSend, "req", rawXpcGetValue) != NULL &&
+               gg_notification_suppression_filter_xpc((__bridge void *)adDone, "req", rawXpcGetValue) == NULL,
+               @"xpc.receiveCannotHideSend");
+        xpc_object_t onlyReceive = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)restoreMsg, "n", rawXpcGetValue);
+        expect(onlyReceive && xpc_array_get_count(onlyReceive) == 4 && xpc_array_get_value(onlyReceive, 3) == adAsk,
+               @"xpc.receiveOnlyRestoreKeepsAskAndClock");
+
+        // The same restore message can be read again after the island relinquishes some or all alerts.
+        notify_set_state(token, owner | 2);
+        xpc_object_t onlyAlarm = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)restoreMsg, "n", rawXpcGetValue);
+        expect(onlyAlarm && xpc_array_get_count(onlyAlarm) == 4 && xpc_array_get_value(onlyAlarm, 1) == lowBatApp,
+               @"xpc.restoreArrayRechecksReplacementMask");
+        notify_set_state(token, 0);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)restoreMsg, "n", rawXpcGetValue) == (__bridge void *)restoreArr,
+               @"xpc.restoreArrayReturnsOriginalWithoutHost");
+        expect(xpcHasAlertContent(timerReq1), @"xpc.cachedSoundRequestRestoresAlertWithoutHost");
+        notify_set_state(token, owner | 63);
 
         // Unrelated array (e.g. _messageRemoveDisplayed "uuids") is returned untouched.
         xpc_object_t removeMsg = xpc_dictionary_create(NULL, NULL, 0);

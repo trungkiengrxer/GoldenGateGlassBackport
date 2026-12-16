@@ -224,6 +224,8 @@ int main(void) {
             gg_island_should_forward = NULL;
 
             // ControlCenter low-battery UNUserNotification must be suppressed while invoking completionHandler.
+            extern BOOL (*gg_island_suppress_low_battery)(void);
+            gg_island_suppress_low_battery = suppress;
             if (gg_island_hook_user_notifications_class) {
                 gg_island_hook_user_notifications_class([FakeUNUserNotificationCenter class]);
             }
@@ -232,6 +234,11 @@ int main(void) {
             lowBatReq.identifier = @"com.apple.controlcenter.notifications.low-battery";
             FakeUNRequest *otherReq = [FakeUNRequest new];
             otherReq.identifier = @"com.apple.controlcenter.notifications.other";
+            unForwarded = 0; unCompleted = 0;
+            suppressOn = NO;
+            [unCenter addNotificationRequest:lowBatReq withCompletionHandler:^(NSError *err) { (void)err; unCompleted++; }];
+            expect(unForwarded == 1 && unCompleted == 1, @"lowBatteryWithoutReplacementForwarded");
+            suppressOn = YES;
             unForwarded = 0; unCompleted = 0;
             [unCenter addNotificationRequest:lowBatReq withCompletionHandler:^(NSError *err) { (void)err; unCompleted++; }];
             expect(unForwarded == 0 && unCompleted == 1, @"lowBatteryUserNotificationSuppressed");

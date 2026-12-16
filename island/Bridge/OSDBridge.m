@@ -75,6 +75,7 @@ __attribute__((visibility("default"))) GGIslandForward gg_island_should_forward;
 /// M3: YES = drop the 26.6 SystemBannerWindow ordering (Focus banner, an internal Swift request in 26.6).
 typedef BOOL (*GGIslandSuppress)(void);
 __attribute__((visibility("default"))) GGIslandSuppress gg_island_suppress_banner;
+__attribute__((visibility("default"))) GGIslandSuppress gg_island_suppress_low_battery;
 
 /// Reports the call; returns whether the original must run.
 static BOOL emit(SEL sel, NSArray *args) {
@@ -209,7 +210,7 @@ void gg_island_hook_user_notifications_class(Class c) {
     [hooked addObject:c];
     __block void (*orig)(id, SEL, id, void (^)(NSError *)) = NULL;
     orig = (void *)override(c, sel, ^(id me, id req, void (^done)(NSError *)) {
-        if (shouldSuppressUserNotification(req)) {
+        if (shouldSuppressUserNotification(req) && gg_island_suppress_low_battery && gg_island_suppress_low_battery()) {
             os_log(gg_log(), "26.6 Low Battery user notification suppressed");
             if (done) done(nil);
             return;

@@ -22,13 +22,15 @@ typedef void *(*GGXpcDictGetValueFn)(void *xdict, const char *key);
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *gBundleByIdentifier;
-static uint8_t gSuppressedUUIDs[256][16];
+static struct { uint8_t uuid[16]; uint32_t bit; } gSuppressedUUIDs[256];
 static uint32_t gSuppressedUUIDCount = 0;
 static uint32_t gSuppressedUUIDHead = 0;
-static __thread BOOL gSuppressNextSettings = NO;
+static __thread uint32_t gSettingsBit = 0;
 static GGXpcDictGetValueFn gOrigXpcDictGetValue = NULL;
 static const char kHideAlertContentKey = 0;
-static const char kFilteredArrayKey = 0;
+// v2: timer, firing alarm, battery, outgoing AirDrop, snooze, incoming AirDrop.
+// Each filtered result remains borrowed for the lifetime of the XPC message.
+static const char kFilteredArrayKeys[64] = {0};
 
 static NSString *safeString(id obj, SEL sel) {
     if (!obj || ![obj respondsToSelector:sel]) return nil;
@@ -43,8 +45,13 @@ static NSDictionary *safeDict(id obj, SEL sel) {
 }
 
 static void recordBundleMapping(NSString *ident, NSString *bundle) {
-    if (!ident.length || !bundle.length) return;
+    if (!ident.length) return;
     os_unfair_lock_lock(&gLock);
+    if (!bundle.length) {
+        [gBundleByIdentifier removeObjectForKey:ident];
+        os_unfair_lock_unlock(&gLock);
+        return;
+    }
     if (!gBundleByIdentifier) gBundleByIdentifier = [NSMutableDictionary dictionary];
     if (gBundleByIdentifier.count >= 128 && !gBundleByIdentifier[ident]) [gBundleByIdentifier removeAllObjects];
     gBundleByIdentifier[ident] = [bundle copy];
@@ -59,15 +66,16 @@ static NSString *lookupBundleMapping(NSString *ident) {
     return b;
 }
 
-static BOOL recordOrCheckSuppressedUUID(const uint8_t uuid[16]) {
+static BOOL recordOrCheckSuppressedUUID(const uint8_t uuid[16], uint32_t bit) {
     os_unfair_lock_lock(&gLock);
     for (uint32_t i = 0; i < gSuppressedUUIDCount; i++) {
-        if (memcmp(gSuppressedUUIDs[i], uuid, 16) == 0) {
+        if (gSuppressedUUIDs[i].bit == bit && memcmp(gSuppressedUUIDs[i].uuid, uuid, 16) == 0) {
             os_unfair_lock_unlock(&gLock);
             return YES;
         }
     }
-    memcpy(gSuppressedUUIDs[gSuppressedUUIDHead], uuid, 16);
+    gSuppressedUUIDs[gSuppressedUUIDHead].bit = bit;
+    memcpy(gSuppressedUUIDs[gSuppressedUUIDHead].uuid, uuid, 16);
     gSuppressedUUIDHead = (gSuppressedUUIDHead + 1) & 255;
     if (gSuppressedUUIDCount < 256) gSuppressedUUIDCount++;
     os_unfair_lock_unlock(&gLock);
@@ -106,7 +114,7 @@ static BOOL safeBool(id obj) {
 
 static BOOL isLowBatteryBundleOrIdentifier(NSString *value) {
     NSString *s = stripSystemCenterPrefix(value);
-    return s.length && [s hasSuffix:@".low-battery"];
+    return [s isEqualToString:@"com.apple.controlcenter.notifications.low-battery"];
 }
 
 static BOOL isAirDropSendBundleID(NSString *bundle) {
@@ -126,27 +134,49 @@ static BOOL isAirDropSoundName(NSString *soundName) {
            [soundName rangeOfString:@"Air Drop" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
-static BOOL shouldSuppressRecord(id record) {
-    if (!record) return NO;
+// The ControlCenter host publishes only currently visible replacements. The lower-level
+// filter may subscribe to a separate name for an isolated host.
+#import <notify.h>
+#include <signal.h>
+#include <unistd.h>
+static int replacementToken = NOTIFY_TOKEN_INVALID;
+void gg_notification_subscribe_replacements(const char *name) {
+    if (replacementToken == NOTIFY_TOKEN_INVALID) notify_register_check(name, &replacementToken);
+}
+
+static uint32_t replacementMask(void) {
+    uint64_t state = 0;
+    if (replacementToken == NOTIFY_TOKEN_INVALID || notify_get_state(replacementToken, &state) != NOTIFY_STATUS_OK) return 0;
+    pid_t pid = (pid_t)(state >> 32);
+    uint32_t mask = state & (sizeof kFilteredArrayKeys - 1);
+    return mask && pid > 0 && kill(pid, 0) == 0 ? mask : 0;
+}
+
+static BOOL hasReplacement(uint32_t bit) {
+    return bit && (replacementMask() & bit) != 0;
+}
+
+static uint32_t clockBit(NSString *category, NSString *bundle) {
+    if (bundle.length && ![stripSystemCenterPrefix(bundle) isEqualToString:@"com.apple.clock"]) return 0;
+    if ([category isEqualToString:@"AlarmSnoozeCountdown"]) return 16;
+    return [category isEqualToString:@"MTTimerCategory"] ? 1 : 2;
+}
+
+static uint32_t recordReplacementBit(id record) {
+    if (!record) return 0;
     NSString *category = safeString(record, @selector(categoryIdentifier));
-    if (isMobileTimerCategory(category)) return YES;
     NSString *ident = safeString(record, @selector(identifier));
-    if (isLowBatteryBundleOrIdentifier(ident)) return YES;
+    NSString *bundle = safeString(record, @selector(defaultActionBundleIdentifier))
+                    ?: safeString(record, @selector(iconApplicationIdentifier)) ?: lookupBundleMapping(ident);
+    if (isMobileTimerCategory(category)) return clockBit(category, bundle);
+    if (isLowBatteryBundleOrIdentifier(ident) || isLowBatteryBundleOrIdentifier(bundle)) return 4;
     NSDictionary *info = safeDict(record, @selector(userInfo));
-    BOOL twoActions = safeBool(info[@"__alwaysShowTwoActions__"]);
-    if (twoActions) return NO;
-    if (safeBool(info[@"__airdrop__"])) return YES;
-    NSString *bundle = lookupBundleMapping(ident);
-    if (isLowBatteryBundleOrIdentifier(bundle)) return YES;
-    if (!isAirDropBundleID(bundle)) bundle = safeString(record, @selector(iconApplicationIdentifier));
-    if (isLowBatteryBundleOrIdentifier(bundle)) return YES;
-    if (!isAirDropBundleID(bundle)) bundle = safeString(record, @selector(defaultActionBundleIdentifier));
-    if (!isAirDropBundleID(bundle)) bundle = category;
-    if (isAirDropSendBundleID(bundle)) return YES;
-    if (isSharingdBundleID(bundle)) {
-        return [safeString(record, @selector(title)) isEqualToString:@"AirDrop"];
-    }
-    return NO;
+    if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
+    if (bundle.length && !isAirDropBundleID(bundle)) return 0;
+    if (!bundle.length) bundle = category;
+    if (isAirDropSendBundleID(bundle)) return 8;
+    if (safeBool(info[@"__airdrop__"])) return 32;
+    return isSharingdBundleID(bundle) && [safeString(record, @selector(title)) isEqualToString:@"AirDrop"] ? 32 : 0;
 }
 
 static NSString *xpcString(void *xdict, const char *key, GGXpcDictGetValueFn origFn) {
@@ -156,17 +186,12 @@ static NSString *xpcString(void *xdict, const char *key, GGXpcDictGetValueFn ori
     return (s && s[0]) ? @(s) : nil;
 }
 
-static NSDictionary *xpcUserInfo(void *reqDict, BOOL forceDecode, GGXpcDictGetValueFn origFn) {
+static NSDictionary *xpcUserInfo(void *reqDict, GGXpcDictGetValueFn origFn) {
     void *v = origFn(reqDict, "usda");
     if (!v || xpc_get_type((__bridge xpc_object_t)v) != XPC_TYPE_DATA) return nil;
     size_t len = xpc_data_get_length((__bridge xpc_object_t)v);
     const void *bytes = xpc_data_get_bytes_ptr((__bridge xpc_object_t)v);
     if (!bytes || len == 0 || len > 256 * 1024) return nil;
-    if (!forceDecode &&
-        !memmem(bytes, len, "__airdrop__", 11) &&
-        !memmem(bytes, len, "__alwaysShowTwoActions__", 24)) {
-        return nil;
-    }
     NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
     id plist = [NSPropertyListSerialization propertyListWithData:data
                                                          options:NSPropertyListImmutable
@@ -181,25 +206,23 @@ static NSString *xpcSoundName(void *reqDict, GGXpcDictGetValueFn origFn) {
     return xpcString(soun, "nam", origFn);
 }
 
-static BOOL shouldSuppressXPCRecord(void *recordDict, void *reqDict, GGXpcDictGetValueFn origFn) {
+static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetValueFn origFn) {
     NSString *category = xpcString(reqDict, "cate", origFn);
-    if (isMobileTimerCategory(category)) return YES;
     NSString *app = xpcString(recordDict, "app", origFn);
+    if (isMobileTimerCategory(category)) return app.length ? clockBit(category, app) : 0;
     NSString *ident = xpcString(reqDict, "iden", origFn);
-    if (isLowBatteryBundleOrIdentifier(app) || isLowBatteryBundleOrIdentifier(ident)) return YES;
+    if (isLowBatteryBundleOrIdentifier(app) || isLowBatteryBundleOrIdentifier(ident)) return 4;
 
     BOOL isADSend = isAirDropSendBundleID(app);
     BOOL isSharingd = isSharingdBundleID(app);
-    NSDictionary *info = xpcUserInfo(reqDict, isADSend || isSharingd, origFn);
-    if (safeBool(info[@"__alwaysShowTwoActions__"])) return NO;
-    if (safeBool(info[@"__airdrop__"])) return YES;
-    if (isADSend) return YES;
-    if (isSharingd) {
-        NSString *title = xpcString(reqDict, "titl", origFn);
-        if ([title isEqualToString:@"AirDrop"]) return YES;
-        return isAirDropSoundName(xpcSoundName(reqDict, origFn));
-    }
-    return NO;
+    if (!isADSend && !isSharingd) return 0;
+    NSDictionary *info = xpcUserInfo(reqDict, origFn);
+    if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
+    if (isADSend) return 8;
+    NSString *title = xpcString(reqDict, "titl", origFn);
+    if (safeBool(info[@"__airdrop__"]) || [title isEqualToString:@"AirDrop"] ||
+        isAirDropSoundName(xpcSoundName(reqDict, origFn))) return 32;
+    return 0;
 }
 
 void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpcDictGetValueFn origFn) {
@@ -210,7 +233,8 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
     if ((key[0] == 't' && strcmp(key, "titl") == 0) ||
         (key[0] == 'b' && strcmp(key, "body") == 0) ||
         (key[0] == 'a' && strcmp(key, "attr") == 0)) {
-        if (objc_getAssociatedObject((__bridge id)xdict, &kHideAlertContentKey) != nil) return NULL;
+        NSNumber *bit = objc_getAssociatedObject((__bridge id)xdict, &kHideAlertContentKey);
+        if (bit && hasReplacement(bit.unsignedIntValue)) return NULL;
         return val;
     }
 
@@ -224,60 +248,55 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         }
         const uint8_t *uuidBytes = (const uint8_t *)xpc_data_get_bytes_ptr((__bridge xpc_object_t)uuidVal);
         if (!uuidBytes) return val;
-        BOOL suppress = NO;
+        uint32_t bit;
         @autoreleasepool {
-            suppress = shouldSuppressXPCRecord(xdict, val, origFn);
+            bit = xpcReplacementBit(xdict, val, origFn);
         }
-        if (!suppress) return val;
+        if (!bit || !hasReplacement(bit)) return val;
 
-        BOOL hasSound = (origFn(val, "soun") != NULL);
-        BOOL alreadySeen = recordOrCheckSuppressedUUID(uuidBytes);
-        if (!hasSound || alreadySeen) return NULL;
-        objc_setAssociatedObject((__bridge id)val, &kHideAlertContentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        void *sound = origFn(val, "soun");
+        if (!sound) return NULL; // A silent update must not consume the first audible delivery.
+        if (xpc_get_type((__bridge xpc_object_t)sound) != XPC_TYPE_DICTIONARY) return val;
+        if (recordOrCheckSuppressedUUID(uuidBytes, bit)) return NULL;
+        objc_setAssociatedObject((__bridge id)val, &kHideAlertContentKey, @(bit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return val;
     }
 
     if (xpc_get_type((__bridge xpc_object_t)val) == XPC_TYPE_ARRAY) {
-        id cached = objc_getAssociatedObject((__bridge id)val, &kFilteredArrayKey);
-        if (cached) return (__bridge void *)cached;
         xpc_object_t arr = (__bridge xpc_object_t)val;
         size_t count = xpc_array_get_count(arr);
         if (count == 0) return val;
+        uint32_t mask = replacementMask();
+        if (!mask) return val;
+        const void *cacheKey = &kFilteredArrayKeys[mask];
+        id cached = objc_getAssociatedObject((id)arr, cacheKey);
+        if (cached) return (__bridge void *)cached;
 
-        void *result = val;
         @autoreleasepool {
-            BOOL anySuppressed = NO;
+            xpc_object_t filtered = nil;
             for (size_t i = 0; i < count; i++) {
                 xpc_object_t elem = xpc_array_get_value(arr, i);
-                if (!elem || xpc_get_type(elem) != XPC_TYPE_DICTIONARY) continue;
                 void *elemPtr = (__bridge void *)elem;
-                void *reqVal = origFn(elemPtr, "req");
-                if (!reqVal || xpc_get_type((__bridge xpc_object_t)reqVal) != XPC_TYPE_DICTIONARY) continue;
-                if (shouldSuppressXPCRecord(elemPtr, reqVal, origFn)) {
-                    anySuppressed = YES;
-                    break;
+                void *req = elem && xpc_get_type(elem) == XPC_TYPE_DICTIONARY ? origFn(elemPtr, "req") : NULL;
+                if (req && xpc_get_type((__bridge xpc_object_t)req) == XPC_TYPE_DICTIONARY &&
+                    (mask & xpcReplacementBit(elemPtr, req, origFn))) {
+                    if (!filtered) {
+                        filtered = xpc_array_create(NULL, 0);
+                        for (size_t j = 0; j < i; j++) xpc_array_append_value(filtered, xpc_array_get_value(arr, j));
+                    }
+                } else if (filtered && elem) {
+                    xpc_array_append_value(filtered, elem);
                 }
             }
-            if (anySuppressed) {
-                xpc_object_t filtered = xpc_array_create(NULL, 0);
-                for (size_t i = 0; i < count; i++) {
-                    xpc_object_t elem = xpc_array_get_value(arr, i);
-                    if (elem && xpc_get_type(elem) == XPC_TYPE_DICTIONARY) {
-                        void *elemPtr = (__bridge void *)elem;
-                        void *reqVal = origFn(elemPtr, "req");
-                        if (reqVal && xpc_get_type((__bridge xpc_object_t)reqVal) == XPC_TYPE_DICTIONARY &&
-                            shouldSuppressXPCRecord(elemPtr, reqVal, origFn)) {
-                            continue;
-                        }
-                    }
-                    if (elem) xpc_array_append_value(filtered, elem);
-                }
-                objc_setAssociatedObject((__bridge id)val, &kFilteredArrayKey, (id)filtered,
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                result = (__bridge void *)filtered;
+            if (!filtered) return val;
+            // Concurrent readers must not replace a borrowed result another thread is using.
+            @synchronized ((id)arr) {
+                cached = objc_getAssociatedObject((id)arr, cacheKey);
+                if (cached) return (__bridge void *)cached;
+                objc_setAssociatedObject((id)arr, cacheKey, (id)filtered, OBJC_ASSOCIATION_RETAIN);
+                return (__bridge void *)filtered;
             }
         }
-        return result;
     }
 
     return val;
@@ -365,7 +384,7 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
         hookMethod(hooked, recordCls, presentAlertSel, ^id(IMP orig) {
             signed char (*origFn)(id, SEL) = (signed char (*)(id, SEL))orig;
             return ^signed char(id self) {
-                if (shouldSuppressRecord(self)) return 0;
+                if (hasReplacement(recordReplacementBit(self))) return 0;
                 return origFn(self, presentAlertSel);
             };
         });
@@ -373,7 +392,7 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
         hookMethod(hooked, recordCls, lockSel, ^id(IMP orig) {
             signed char (*origFn)(id, SEL) = (signed char (*)(id, SEL))orig;
             return ^signed char(id self) {
-                if (shouldSuppressRecord(self)) return 0;
+                if (hasReplacement(recordReplacementBit(self))) return 0;
                 return origFn(self, lockSel);
             };
         });
@@ -381,11 +400,9 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
         hookMethod(hooked, recordCls, presSel, ^id(IMP orig) {
             unsigned long long (*origFn)(id, SEL) = (unsigned long long (*)(id, SEL))orig;
             return ^unsigned long long(id self) {
-                if (shouldSuppressRecord(self)) {
-                    gSuppressNextSettings = YES;
-                    return 0;
-                }
-                gSuppressNextSettings = NO;
+                uint32_t bit = recordReplacementBit(self);
+                gSettingsBit = hasReplacement(bit) ? bit : 0;
+                if (gSettingsBit) return 0;
                 return origFn(self, presSel);
             };
         });
@@ -394,7 +411,7 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
             id (*origFn)(id, SEL) = (id (*)(id, SEL))orig;
             return ^id(id self) {
                 // NotificationModel.init calls title unconditionally after settings check, clearing TLS even when settings == nil.
-                gSuppressNextSettings = NO;
+                gSettingsBit = 0;
                 return origFn(self, titleSel);
             };
         });
@@ -407,17 +424,18 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
             long long (*origFn)(id, SEL) = (long long (*)(id, SEL))orig;
             return ^long long(id self) {
                 long long r = origFn(self, ncSel);
-                return gSuppressNextSettings ? 1 : r;
+                if (!hasReplacement(gSettingsBit)) gSettingsBit = 0;
+                return gSettingsBit ? 1 : r;
             };
         });
         SEL alertSel = @selector(alertSetting);
         hookMethod(hooked, settingsCls, alertSel, ^id(IMP orig) {
             long long (*origFn)(id, SEL) = (long long (*)(id, SEL))orig;
             return ^long long(id self) {
-                BOOL sup = gSuppressNextSettings;
-                gSuppressNextSettings = NO;
+                uint32_t bit = gSettingsBit;
+                gSettingsBit = 0;
                 long long r = origFn(self, alertSel);
-                return sup ? 1 : r;
+                return hasReplacement(bit) ? 1 : r;
             };
         });
     }
@@ -427,6 +445,7 @@ void gg_notification_suppression_install_classes(Class recordCls, Class settings
 void gg_notification_suppression_install(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        gg_notification_subscribe_replacements("com.goldengate.island.presented.v2");
         gg_notification_suppression_install_xpc("/NotificationCenter.app/Contents/MacOS/NotificationCenter");
         gg_notification_suppression_install_classes(
             objc_getClass("UNSNotificationRecord"),
