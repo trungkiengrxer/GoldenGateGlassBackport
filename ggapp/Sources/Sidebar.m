@@ -14,6 +14,13 @@
 // 4. (GGApp.sidebarGlass, off by default) 27 SidebarRecipe glass parameters computed in-app like 27 does: Planar face,
 //    edge bleed sat 1.5, outer refraction and shadow off; inactive same as active (27 has no inactive schema for sidebars).
 //    The GGGlass shader must recognize this signature to draw kVariant 2, so it is not enabled by default yet.
+// 5. Flat sidebar toolbar buttons (27.3): 27.3 -[NSToolbarView _layoutDirtyItemViewersAndTileToolbarAndRecalculateKeyViewLoop:]
+//    (0x18ae16d3c..0x18ae16dac) always passes NO to setInGlassSidebar: and creates glass platters for _leadingLayout items;
+//    -[NSToolbarToggleSidebarItem glassBehavior] (0x18a89491c) and -[NSToolbarToggleInspectorItem glassBehavior] (0x18b09ab2c)
+//    return 1 (standalone glass platter). On 26.x, -[NSToolbarView _configurePlatterSections] (0x7ff807c21111) and
+//    -[NSToolbarView layout] (0x7ff806ee7570) gate _leadingLayout platters and inGlassSidebar on [window _sidebarSitsBelowToolbar],
+//    and -[NSToolbarItem glassBehavior] is objc_direct. Scoped YES on _sidebarSitsBelowToolbar inside -[NSToolbarView layout]
+//    (cleared inside -[NSThemeFrame _updateContentLayoutGuideFrame]) plus -[NSToolbarItemViewer glassBehavior] matches 27.3.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -135,6 +142,39 @@ static void hBackdropSetFilters(CALayer *self, SEL _cmd, NSArray *filters) {
     ((void (*)(id, SEL, id))up)(self, _cmd, filters);
 }
 
+// ---- 5. flat sidebar toolbar button glass (27.3) ----
+static __thread int tlsToolbarLayout;
+static IMP oToolbarLayout, oContentLayoutGuide, oSidebarSitsBelow, oViewerGlassBehavior;
+
+static void hToolbarLayout(id self, SEL _cmd) {
+    tlsToolbarLayout++;
+    ((void (*)(id, SEL))oToolbarLayout)(self, _cmd);
+    tlsToolbarLayout--;
+}
+
+static void hContentLayoutGuide(id self, SEL _cmd) {
+    int prev = tlsToolbarLayout;
+    tlsToolbarLayout = 0;
+    ((void (*)(id, SEL))oContentLayoutGuide)(self, _cmd);
+    tlsToolbarLayout = prev;
+}
+
+static BOOL hSidebarSitsBelow(id self, SEL _cmd) {
+    if (tlsToolbarLayout > 0) return YES;
+    return ((BOOL (*)(id, SEL))oSidebarSitsBelow)(self, _cmd);
+}
+
+static NSUInteger hViewerGlassBehavior(id self, SEL _cmd) {
+    if (((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("inGlassSidebar"))) return 0;
+    id it = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("item"));
+    if (it) {
+        Class sb = NSClassFromString(@"NSToolbarToggleSidebarItem");
+        Class insp = NSClassFromString(@"NSToolbarToggleInspectorItem");
+        if ((sb && [it isKindOfClass:sb]) || (insp && [it isKindOfClass:insp])) return 1;
+    }
+    return ((NSUInteger (*)(id, SEL))oViewerGlassBehavior)(self, _cmd);
+}
+
 /// Glass search field like App Store 27. App Store 26.6 has its own NSSearchField subclass that only overrides
 /// searchTextBounds; the Aquaduck provider (26.6 0x7ff8071dbde1, 27 0x18b649ea8) calls
 /// _NSSubclassOverridesAnyOfTheseSelectors with [searchButtonBounds, searchTextBounds, cancelButtonBounds] (27 adds drawRect:),
@@ -217,7 +257,13 @@ static BOOL sidebarChecks(void) {
         && ggCheckMethod("sidebar", "NSTableCellView", "_textFieldForStyling", "@16@0:8", NO)
         && ggCheckMethod("sidebar", "NSTableCellView", "_updateFont", "v16@0:8", NO)
         && ggCheckMethod("sidebar", "NSWindow", "_isKeyWindowIgnoringFocus", "c16@0:8", NO)
-        && ggCheckMethod("sidebar", "NSColor", "_colorWithDynamicAlphaComponent:", "@24@0:8d16", NO);
+        && ggCheckMethod("sidebar", "NSColor", "_colorWithDynamicAlphaComponent:", "@24@0:8d16", NO)
+        && ggCheckMethod("sidebar", "NSToolbarView", "layout", "v16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSThemeFrame", "_updateContentLayoutGuideFrame", "v16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSWindow", "_sidebarSitsBelowToolbar", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSToolbarItemViewer", "glassBehavior", "Q16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSToolbarItemViewer", "inGlassSidebar", "c16@0:8", NO)
+        && ggCheckMethod("sidebar", "NSToolbarItemViewer", "item", "@16@0:8", NO);
 }
 
 static BOOL installSidebarGlass(void) {
@@ -257,6 +303,10 @@ void gg_sidebar_install(void) {
     BOOL b = ggSwizzle(NSClassFromString(@"NSImageCell"), sel_registerName("_vibrancyFilterForControlView:"), (IMP)hVibrancy, &oVibrancy)
           && ggSwizzle(NSClassFromString(@"NSTintConfiguration"), sel_registerName("_sidebarRowTintColorForSelectedRow:wantsSolarium:contentType:"), (IMP)hRowTint, &oRowTint);
     BOOL c = ggSwizzle(NSClassFromString(@"NSTableCellView"), sel_registerName("_updateSourceListAttributesInRowView:"), (IMP)hSourceListAttrs, &oSourceListAttrs);
-    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d", a, b, c, d);
-    gg_feature_log("sidebar", a && b && c, "sidebar swizzle failed");
+    BOOL e = ggSwizzle(NSClassFromString(@"NSToolbarView"), @selector(layout), (IMP)hToolbarLayout, &oToolbarLayout)
+          && ggSwizzle(NSClassFromString(@"NSThemeFrame"), sel_registerName("_updateContentLayoutGuideFrame"), (IMP)hContentLayoutGuide, &oContentLayoutGuide)
+          && ggSwizzle([NSWindow class], sel_registerName("_sidebarSitsBelowToolbar"), (IMP)hSidebarSitsBelow, &oSidebarSitsBelow)
+          && ggSwizzle(NSClassFromString(@"NSToolbarItemViewer"), sel_registerName("glassBehavior"), (IMP)hViewerGlassBehavior, &oViewerGlassBehavior);
+    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d, toolbar glass %d", a, b, c, d, e);
+    gg_feature_log("sidebar", a && b && c && e, "sidebar swizzle failed");
 }

@@ -19,9 +19,21 @@
 //    setTopSidebarInset:] with the titlebar/toolbar inset + 8.0 when -[NSWindow _isSidebarFloating] (the UIKit adapter has
 //    no allowsFloatingLayout, so it is always "floating"). AppKit 27 no longer adds 8 (0x18a42a038..0x18a42a144). In
 //    Catalyst processes the window does not treat the sidebar as floating.
+//
+// 4. Sidebar search bar margins: 26.6 -[_TtC5UIKit44_UINavigationBarVisualProviderModernIOSSwift resolvedSearchBarMargins]
+//    (0x7ff91ab7a570) checks toolbarLocation == 0 && prefersLargeTitles (0x7ff91ab7a050) and transiently returns 16 pt large-title
+//    margins during Weather's initial layout (shrinking UISearchBarTextField to 216 pt until clicked, when it snaps to 228 pt).
+//    UIKitCore 27.3 (0x1acefee78..0x1aceff078, helper 0x1acf0dba8) resolves automatic large-title mode to .never on Mac/sidebar
+//    and returns 8.0 pt leading/trailing margins when _UISolariumEnabled() && idiom == Mac && (_semanticContext == 2 ||
+//    searchBar.traitCollection._hasSplitViewControllerContextSidebarColumn).
+//
+// 5. Weather sidebar list clip: 26.6 Weather applies _ClipEffect (.clipped()) to its sidebar List (0x1008f9f30), wrapping
+//    ListRepresentable in a SwiftUI._UIInheritedView (clipsToBounds=YES) at safeArea.top and slicing off the top 3 pt of the
+//    first location card's outer selection border. 27.3 Weather removes _ClipEffect from the sidebar List (0x10091ee00..0x10091f49c).
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import "Checks.h"
 BOOL ggSettingDefault(NSString *key, BOOL def);
 
@@ -84,6 +96,94 @@ static BOOL ggReplace(NSString *cls, SEL sel, IMP imp, IMP *orig) {
     return YES;
 }
 
+/// Overrides -[cls sel] only on `cls` (using class_addMethod if inherited from superclass), storing the prior IMP in *orig.
+static BOOL ggOverrideOnClass(Class cls, SEL sel, IMP imp, IMP *orig) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    IMP cur = method_getImplementation(m);
+    if (cur == imp) return YES;
+    if (orig) *orig = cur;
+    if (!class_addMethod(cls, sel, imp, method_getTypeEncoding(m))) {
+        method_setImplementation(m, imp);
+    }
+    return YES;
+}
+
+static BOOL ggSolariumEnabled(void) {
+    static BOOL (*fn)(void);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "_UISolariumEnabled"); });
+    return fn ? fn() : YES;
+}
+
+static IMP gResolvedSearchBarMargins;
+static GGEdgeInsets hResolvedSearchBarMargins(id self, SEL _cmd) {
+    GGEdgeInsets r = ((GGEdgeInsets (*)(id, SEL))gResolvedSearchBarMargins)(self, _cmd);
+    if (!ggSolariumEnabled()) return r;
+    SEL nbSel = sel_registerName("navigationBar");
+    id nb = [self respondsToSelector:nbSel] ? ((id (*)(id, SEL))objc_msgSend)(self, nbSel) : nil;
+    SEL idiomSel = sel_registerName("_userInterfaceIdiom");
+    if (!nb || ![nb respondsToSelector:idiomSel]) return r;
+    if (((long (*)(id, SEL))objc_msgSend)(nb, idiomSel) != 5) return r;   // UIUserInterfaceIdiomMac
+    BOOL inSidebar = NO;
+    SEL tcSel = sel_registerName("traitCollection");
+    SEL semSel = sel_registerName("_semanticContext");
+    id tc = [nb respondsToSelector:tcSel] ? ((id (*)(id, SEL))objc_msgSend)(nb, tcSel) : nil;
+    if (tc && [tc respondsToSelector:semSel] && ((long (*)(id, SEL))objc_msgSend)(tc, semSel) == 2) {
+        inSidebar = YES;
+    } else {
+        SEL stackSel = sel_registerName("stack"), topSel = sel_registerName("topItem");
+        SEL scSel = sel_registerName("searchController"), sbSel = sel_registerName("searchBar");
+        SEL sbColSel = sel_registerName("_hasSplitViewControllerContextSidebarColumn");
+        id stack = [self respondsToSelector:stackSel] ? ((id (*)(id, SEL))objc_msgSend)(self, stackSel) : nil;
+        id top = (stack && [stack respondsToSelector:topSel]) ? ((id (*)(id, SEL))objc_msgSend)(stack, topSel) : nil;
+        id sc = (top && [top respondsToSelector:scSel]) ? ((id (*)(id, SEL))objc_msgSend)(top, scSel) : nil;
+        id sb = (sc && [sc respondsToSelector:sbSel]) ? ((id (*)(id, SEL))objc_msgSend)(sc, sbSel) : nil;
+        id sbtc = (sb && [sb respondsToSelector:tcSel]) ? ((id (*)(id, SEL))objc_msgSend)(sb, tcSel) : nil;
+        if (sbtc && [sbtc respondsToSelector:sbColSel]) {
+            inSidebar = ((BOOL (*)(id, SEL))objc_msgSend)(sbtc, sbColSel);
+        }
+    }
+    if (inSidebar) {
+        r.leading = 8.0;
+        r.trailing = 8.0;
+    }
+    return r;
+}
+
+static BOOL ggHasListRepresentableSubview(id view) {
+    SEL subSel = sel_registerName("subviews");
+    if (![view respondsToSelector:subSel]) return NO;
+    NSArray *subs = ((id (*)(id, SEL))objc_msgSend)(view, subSel);
+    for (id sub in subs) {
+        if ([NSStringFromClass([sub class]) containsString:@"ListRepresentable"]) return YES;
+    }
+    return NO;
+}
+
+static IMP gInhSetClipsToBounds, gInhDidAddSubview;
+static void hInhSetClipsToBounds(id self, SEL _cmd, BOOL clip) {
+    if (clip && ggHasListRepresentableSubview(self)) clip = NO;
+    ((void (*)(id, SEL, BOOL))gInhSetClipsToBounds)(self, _cmd, clip);
+}
+
+static void hInhDidAddSubview(id self, SEL _cmd, id sub) {
+    ((void (*)(id, SEL, id))gInhDidAddSubview)(self, _cmd, sub);
+    if (sub && [NSStringFromClass([sub class]) containsString:@"ListRepresentable"]) {
+        ((void (*)(id, SEL, BOOL))gInhSetClipsToBounds)(self, sel_registerName("setClipsToBounds:"), NO);
+    }
+}
+
+void gg_sidebar_weather_unclip_install(void) {
+    Class inh = NSClassFromString(@"SwiftUI._UIInheritedView");
+    if (!inh) return;
+    if (!ggCheckMethod("sidebarCatalyst", "SwiftUI._UIInheritedView", "setClipsToBounds:", "v20@0:8c16", NO)
+        || !ggCheckMethod("sidebarCatalyst", "SwiftUI._UIInheritedView", "didAddSubview:", "v24@0:8@16", NO)) return;
+    BOOL c1 = ggOverrideOnClass(inh, sel_registerName("setClipsToBounds:"), (IMP)hInhSetClipsToBounds, &gInhSetClipsToBounds);
+    BOOL c2 = ggOverrideOnClass(inh, sel_registerName("didAddSubview:"), (IMP)hInhDidAddSubview, &gInhDidAddSubview);
+    ggLog(@"Weather sidebar list unclip 27: setClipsToBounds %d, didAddSubview %d", c1, c2);
+}
+
 void gg_sidebar_uikit_install(void) {
     if (!NSClassFromString(@"_UISidebarPlatformMetrics")) return;   // not a Catalyst process
     if (!ggSettingDefault(@"GGApp.sidebarCatalyst", YES)) { gg_feature_log("sidebarCatalyst", NO, "disabled in settings"); return; }
@@ -102,6 +202,16 @@ void gg_sidebar_uikit_install(void) {
     BOOL top = ggReplace(@"NSWindow", sel_registerName("_isSidebarFloating"), (IMP)retNO, NULL);
     BOOL split = ggReplace(@"_UISplitViewControllerAdaptiveImpl", sel_registerName("_layoutColumnViewForColumn:layout:"), (IMP)hLayoutColumn, &gLayoutColumn)
               && ggReplace(@"_UISplitViewControllerAdaptivePanelLayout", sel_registerName("backgroundStyleForSplitViewControllerColumn:"), (IMP)hPanelBgStyle, &gPanelBgStyle);
-    ggLog(@"Catalyst sidebar 27: non-floating tab sidebar %d, metrics %d, top inset without +8 %d, split view column background %d", tab, metrics, top, split);
+    BOOL search = NO;
+    if (NSClassFromString(@"UIKit._UINavigationBarVisualProviderModernIOSSwift")
+        && ggCheckMethod("sidebarCatalyst", "UIKit._UINavigationBarVisualProviderModernIOSSwift", "resolvedSearchBarMargins", "{NSDirectionalEdgeInsets=dddd}16@0:8", NO)) {
+        search = ggReplace(@"UIKit._UINavigationBarVisualProviderModernIOSSwift", sel_registerName("resolvedSearchBarMargins"),
+                           (IMP)hResolvedSearchBarMargins, &gResolvedSearchBarMargins);
+    }
+    if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.weather"]) {
+        gg_sidebar_weather_unclip_install();
+    }
+    ggLog(@"Catalyst sidebar 27: non-floating tab sidebar %d, metrics %d, top inset without +8 %d, split view column background %d, search margins %d",
+          tab, metrics, top, split, search);
     gg_feature_log("sidebarCatalyst", tab && metrics && top && split, "Catalyst swizzle failed");
 }

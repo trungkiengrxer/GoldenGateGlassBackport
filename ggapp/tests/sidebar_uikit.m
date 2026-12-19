@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 
 extern void gg_sidebar_uikit_install(void);
+extern void gg_sidebar_weather_unclip_install(void);
 
 static int gFail;
 
@@ -74,9 +75,106 @@ static void expect(BOOL ok, const char *name, NSString *got) {
 }
 @end
 
+// Test doubles for 27.3 sidebar search bar margins (UIKit._UINavigationBarVisualProviderModernIOSSwift).
+@interface GGFakeTraitCollection : NSObject
+@property (nonatomic) long semanticContext;
+@property (nonatomic) BOOL hasSidebarColumn;
+- (long)_semanticContext;
+- (BOOL)_hasSplitViewControllerContextSidebarColumn;
+@end
+@implementation GGFakeTraitCollection
+- (long)_semanticContext { return _semanticContext; }
+- (BOOL)_hasSplitViewControllerContextSidebarColumn { return _hasSidebarColumn; }
+@end
+
+@interface GGFakeSearchBar : NSObject
+@property (nonatomic, strong) GGFakeTraitCollection *traitCollection;
+@end
+@implementation GGFakeSearchBar
+@end
+
+@interface GGFakeSearchController : NSObject
+@property (nonatomic, strong) GGFakeSearchBar *searchBar;
+@end
+@implementation GGFakeSearchController
+@end
+
+@interface GGFakeNavItem : NSObject
+@property (nonatomic, strong) GGFakeSearchController *searchController;
+@end
+@implementation GGFakeNavItem
+@end
+
+@interface GGFakeNavStack : NSObject
+@property (nonatomic, strong) GGFakeNavItem *topItem;
+@end
+@implementation GGFakeNavStack
+@end
+
+@interface GGFakeNavBar : NSObject
+@property (nonatomic) long idiom;
+@property (nonatomic, strong) GGFakeTraitCollection *traitCollection;
+- (long)_userInterfaceIdiom;
+@end
+@implementation GGFakeNavBar
+- (long)_userInterfaceIdiom { return _idiom; }
+@end
+
+__attribute__((objc_runtime_name("UIKit._UINavigationBarVisualProviderModernIOSSwift")))
+@interface GGFakeModernNavBarVPSwift : NSObject
+@property (nonatomic, strong) GGFakeNavBar *navigationBar;
+@property (nonatomic, strong) GGFakeNavStack *stack;
+@property (nonatomic) NSDirectionalEdgeInsets rawMargins;
+- (NSDirectionalEdgeInsets)resolvedSearchBarMargins;
+@end
+@implementation GGFakeModernNavBarVPSwift
+- (NSDirectionalEdgeInsets)resolvedSearchBarMargins { return _rawMargins; }
+@end
+
+// Test doubles for 27.3 Weather unclipped sidebar ListRepresentable (SwiftUI._UIInheritedView).
+@interface GGFakeUIView : NSObject {
+    NSMutableArray *_subs;
+}
+@property (nonatomic) BOOL clipsToBounds;
+- (NSArray *)subviews;
+- (void)addSubview:(id)sub;
+- (void)didAddSubview:(id)sub;
+@end
+@implementation GGFakeUIView
+- (instancetype)init {
+    if ((self = [super init])) _subs = [NSMutableArray array];
+    return self;
+}
+- (NSArray *)subviews { return [_subs copy]; }
+- (void)addSubview:(id)sub {
+    [_subs addObject:sub];
+    [self didAddSubview:sub];
+}
+- (void)didAddSubview:(id)sub { (void)sub; }
+@end
+
+__attribute__((objc_runtime_name("SwiftUI._UIInheritedView")))
+@interface GGFakeInheritedView : GGFakeUIView
+@end
+@implementation GGFakeInheritedView
+@end
+
+__attribute__((objc_runtime_name("_TtGC7SwiftUI21UIKitPlatformViewHost17ListRepresentable_")))
+@interface GGFakeListRepresentableHost : GGFakeUIView
+@end
+@implementation GGFakeListRepresentableHost
+@end
+
+__attribute__((objc_runtime_name("GGFakeHostingScrollContainer")))
+@interface GGFakeHostingScrollContainer : GGFakeUIView
+@end
+@implementation GGFakeHostingScrollContainer
+@end
+
 int main(void) {
     @autoreleasepool {
         gg_sidebar_uikit_install();
+        gg_sidebar_weather_unclip_install();
 
         _UIFloatingTabBarPlatformMetrics_GlassMac *tabMetrics = [_UIFloatingTabBarPlatformMetrics_GlassMac new];
         expect(tabMetrics.supportsFloatingSidebar == NO,
@@ -139,6 +237,88 @@ int main(void) {
         expect(outside == 0,
                "outside _layoutColumnViewForColumn:layout: raw 0 stays 0",
                @(outside).stringValue);
+
+        // 27.3 Mac Catalyst Solarium sidebar search bar margins (8.0 pt leading/trailing, never 16.0).
+        GGFakeModernNavBarVPSwift *vp = [GGFakeModernNavBarVPSwift new];
+        GGFakeNavBar *nb = [GGFakeNavBar new];
+        GGFakeTraitCollection *nbtc = [GGFakeTraitCollection new];
+        GGFakeNavStack *stack = [GGFakeNavStack new];
+        GGFakeNavItem *topItem = [GGFakeNavItem new];
+        GGFakeSearchController *sc = [GGFakeSearchController new];
+        GGFakeSearchBar *sb = [GGFakeSearchBar new];
+        GGFakeTraitCollection *sbtc = [GGFakeTraitCollection new];
+        nb.traitCollection = nbtc;
+        sb.traitCollection = sbtc;
+        sc.searchBar = sb;
+        topItem.searchController = sc;
+        stack.topItem = topItem;
+        vp.navigationBar = nb;
+        vp.stack = stack;
+
+        // Case 1: Mac sidebar (_semanticContext == 2) with 26.6 stale 16pt large-title margins -> 8pt (preserving top/bottom).
+        nb.idiom = 5;
+        nbtc.semanticContext = 2;
+        sbtc.hasSidebarColumn = NO;
+        vp.rawMargins = NSDirectionalEdgeInsetsMake(4.0, 16.0, 2.0, 16.0);
+        NSDirectionalEdgeInsets m1 = [vp resolvedSearchBarMargins];
+        expect(m1.top == 4.0 && m1.leading == 8.0 && m1.bottom == 2.0 && m1.trailing == 8.0,
+               "Mac sidebar (_semanticContext=2) resolves search bar margins to 8.0",
+               [NSString stringWithFormat:@"(%g,%g,%g,%g)", m1.top, m1.leading, m1.bottom, m1.trailing]);
+
+        // Case 2: Mac sidebar via searchBar trait _hasSplitViewControllerContextSidebarColumn -> 8pt.
+        nbtc.semanticContext = 0;
+        sbtc.hasSidebarColumn = YES;
+        vp.rawMargins = NSDirectionalEdgeInsetsMake(0.0, 16.0, 0.0, 16.0);
+        NSDirectionalEdgeInsets m2 = [vp resolvedSearchBarMargins];
+        expect(m2.leading == 8.0 && m2.trailing == 8.0,
+               "Mac sidebar via searchBar sidebar trait resolves margins to 8.0",
+               [NSString stringWithFormat:@"(%g,%g,%g,%g)", m2.top, m2.leading, m2.bottom, m2.trailing]);
+
+        // Case 3: Mac non-sidebar preserves original margins untouched.
+        nbtc.semanticContext = 0;
+        sbtc.hasSidebarColumn = NO;
+        vp.rawMargins = NSDirectionalEdgeInsetsMake(0.0, 16.0, 0.0, 16.0);
+        NSDirectionalEdgeInsets m3 = [vp resolvedSearchBarMargins];
+        expect(m3.leading == 16.0 && m3.trailing == 16.0,
+               "Mac non-sidebar preserves original search bar margins",
+               [NSString stringWithFormat:@"(%g,%g,%g,%g)", m3.top, m3.leading, m3.bottom, m3.trailing]);
+
+        // Case 4: Non-Mac (idiom 1) in sidebar preserves original margins untouched.
+        nb.idiom = 1;
+        nbtc.semanticContext = 2;
+        sbtc.hasSidebarColumn = YES;
+        vp.rawMargins = NSDirectionalEdgeInsetsMake(0.0, 10.0, 0.0, 10.0);
+        NSDirectionalEdgeInsets m4 = [vp resolvedSearchBarMargins];
+        expect(m4.leading == 10.0 && m4.trailing == 10.0,
+               "Non-Mac sidebar preserves original search bar margins",
+               [NSString stringWithFormat:@"(%g,%g,%g,%g)", m4.top, m4.leading, m4.bottom, m4.trailing]);
+
+        // 27.3 Weather sidebar ListRepresentable unclip (removes 26.6 _ClipEffect slicing Cell 0 top border).
+        GGFakeInheritedView *inhBefore = [GGFakeInheritedView new];
+        inhBefore.clipsToBounds = YES;
+        [inhBefore addSubview:[GGFakeListRepresentableHost new]];
+        expect(inhBefore.clipsToBounds == NO,
+               "Weather _UIInheritedView clears clipsToBounds when ListRepresentable is added",
+               inhBefore.clipsToBounds ? @"YES" : @"NO");
+
+        inhBefore.clipsToBounds = YES;
+        expect(inhBefore.clipsToBounds == NO,
+               "Weather _UIInheritedView blocks subsequent setClipsToBounds:YES when wrapping ListRepresentable",
+               inhBefore.clipsToBounds ? @"YES" : @"NO");
+
+        GGFakeInheritedView *inhOther = [GGFakeInheritedView new];
+        inhOther.clipsToBounds = YES;
+        [inhOther addSubview:[GGFakeHostingScrollContainer new]];
+        expect(inhOther.clipsToBounds == YES,
+               "Weather _UIInheritedView keeps clipsToBounds=YES for non-ListRepresentable subviews",
+               inhOther.clipsToBounds ? @"YES" : @"NO");
+
+        GGFakeUIView *plainView = [GGFakeUIView new];
+        plainView.clipsToBounds = YES;
+        [plainView addSubview:[GGFakeListRepresentableHost new]];
+        expect(plainView.clipsToBounds == YES,
+               "Non-_UIInheritedView keeps clipsToBounds=YES even with ListRepresentable subview",
+               plainView.clipsToBounds ? @"YES" : @"NO");
     }
     return gFail;
 }
