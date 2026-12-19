@@ -295,6 +295,7 @@ sleep 2; st=$(notifyutil -g $abi2 2>/dev/null | awk '{print $2}'); wait
 
 zsh "$here/features.sh" || fail=1
 fresh; "$build/handshake" "$build" "$src" "$root" || fail=1
+swiftc -O -o "$build/edr_highlight" "$here/edr_highlight.swift" && "$build/edr_highlight" "$src" || fail=1
 
 rm -rf /tmp/gg-test.*
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"

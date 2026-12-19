@@ -584,7 +584,7 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
                 float3 V = cover > 0.5 ? C / fmax(A, 1e-6) : float3(1);
                 float3 k3 = saturate(-u.key_fill_highlight_color_bias * H * fma(float3(-2), saturate(V), float3(3)));
                 float k = fmax(fmax(k3.x, k3.y), k3.z);
-                return float4(C * (1 - k3), A + rem * k) * edr;
+                return float4(C * (1 - k3) * edr, A + rem * k);
             }
             float3 Bu = clean(bs.rgb / fmax(bs.a, 1e-6));
             float3 Bh = Bu;
@@ -1456,13 +1456,17 @@ static float4 gg27_core(VOut in, texture2d<float> source_texture, GlassBackgroun
     GlassBackgroundUniforms27 v; GlassBackgroundUniformsExt x; float4 hl;
     float xs = 2 * fmin(u.sdf.arg.x, u.sdf.arg.y);
     gg27_params(u.glass, xs, bleed, variant0, dark0, inact0, v, x, hl, t, texels_per_point(source_texture, u.glass));
-    float4 r = base27_inl(in.sdf_uv, in.src_uv, u.sdf, v, x, source_texture, edr_scale, false, FC(kInBounds, !gg27_forced()));
+    // Run base27 + gg27_highlight in unscaled SDR space, then apply edr_scale once to RGB (matches 27.3
+    // GlassBackgroundFilter::render + render_vibrant_color_matrix, preventing top/bottom highlight HDR blowout).
+    float4 r = base27_inl(in.sdf_uv, in.src_uv, u.sdf, v, x, source_texture, 1.0, false, FC(kInBounds, !gg27_forced()));
     // Highlight only on the automatic path (WindowServer); the forcing harness draws a separate highlight layer for comparison.
     // During show/hide animations, highlight intensity follows progress t.
     int mode = int(u.sdf.arg.z);
     float4 s = mode > -1 ? compute_sdf_with_mode(in.sdf_uv, mode, u.sdf) : float4(1e9, 0, 0, 0);
-    return (hl.w >= 0 && !gg27_forced())
-        ? mix(r, gg27_highlight(r, s.x, s.yz, FC(kGlassSize, gg27_size(u.glass, xs)), hl, gg27_in_bounds(u.glass)), t * gg27_hl_gain(u.glass)) : r;
+    if (hl.w >= 0 && !gg27_forced())
+        r = mix(r, gg27_highlight(r, s.x, s.yz, FC(kGlassSize, gg27_size(u.glass, xs)), hl, gg27_in_bounds(u.glass)), t * gg27_hl_gain(u.glass));
+    r.rgb *= edr_scale;
+    return r;
 }
 
 // Test-only kernel (glass-harness/classify.swift): the 27 parameter set the automatic path (WindowServer) builds from
@@ -1625,13 +1629,14 @@ static float4 gg27_tex_entry(TexVOut in, texture2d<float> tex, texture2d<float> 
     else {
         GlassBackgroundUniforms27 v; GlassBackgroundUniformsExt x; float4 hl;
         gg27_params(g, xs, bleed, max(mode, 0), dark, inact, v, x, hl, t, texels_per_point(tex, g));
-        r = base27_tex(in.texcoord0, in.texcoord1, sdft, v, x, tex, edr, 2 * pl, kEdge, FC(kInBounds, !gg27_forced()));
+        r = base27_tex(in.texcoord0, in.texcoord1, sdft, v, x, tex, 1.0, 2 * pl, kEdge, FC(kInBounds, !gg27_forced()));
         // Raw sample (no 1e4 substitution: the jump inflates fwidth and the lobe becomes 0.5 at the SDF boundary); empty
         // texels drop the highlight via a select after computing, so derivatives stay uniform within the quad.
         if (hl.w >= 0 && !forced) {
             float4 h = gg27_highlight(r, s0.x / kEdge, s0.yz, FC(kGlassSize, gg27_size(g, xs)), hl, gg27_in_bounds(g));
             r = s0.w > 1e-4 ? mix(r, h, t * gg27_hl_gain(g)) : r;
         }
+        r.rgb *= edr;
     }
     r = gg27_debug(r, gg_debug_sig(g), true, in.position.xy, xs);
     // debugScale (constant 49): the glass interior writes R = texels/point from screen derivatives, G = |d(s.x)/dx|,
