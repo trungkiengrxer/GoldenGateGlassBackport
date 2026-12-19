@@ -8,15 +8,17 @@ enum SliderMetrics {
     // Slider row frame 0x2b1ae5c84 (isInflated ? 18 : 4); the drawn track is always 4 (TickedSliderTrack, RE-27-BEHAVIOR s16).
     static let trackHeight: CGFloat = 4, inflatedRowHeight: CGFloat = 18
     // [I] 27.3 ExpandedSlider (0x2b1ae5970..0x2b1ae59c0) passes knobVisibility = (isInflated && isEnabled) ? .automatic : .hidden
-    // to SwiftUI.Slider inside the 18 pt inflated row; SystemBannerUI does not hardcode thumb diameter/shadow, so we size
-    // a 16 pt circular white knob cleanly inside the 18 pt row.
-    static let knobDiameter: CGFloat = 16
+    // to SwiftUI.Slider (.sliderStyle(CustomizableTrackSliderStyle) -> DesignLibrary.MacLinearSliderKnob -> GenericKnob<Capsule>)
+    // inside the 18 pt inflated row. The 27.3 ControlSize GOT (0x2d8078598) is [UNKNOWN]; macOS 26.6 native SwiftUI.Slider
+    // at .controlSize(.small) (matching the 4 pt barRect height of TickedSliderTrack) measures an 18 x 14 pt horizontal Capsule
+    // thumb, fitting cleanly inside the 18 pt row with 2 pt top/bottom clearance for its drop shadow.
+    static let knobSize = CGSize(width: 18, height: 14)
     static let disabledOpacity: Double = 0.4                             // [I] dimmed icon/track opacity when !enabled
     static let cornerRadius: CGFloat = 2                                 // UnevenRoundedRectangle radii 2
     static let ticks = 16, tickWidth: CGFloat = 1                        // TickedTrackMask(tickCount: 16, tickWidth: 1)
     static let leading: CGFloat = 64, trailing: CGFloat = 31             // padding(.leading 64) / (.trailing 31)
     static let iconLeading: CGFloat = 16, iconTrailing: CGFloat = 9      // EdgeInsets 16 / 9 of closure 0x2b1ae4ef0 [I icon]
-    static let iconSize: CGFloat = 27, iconInflatedScale: CGFloat = 1.1  // SystemBannerAssetView expanded 27; scale 1.1
+    static let iconSize: CGFloat = 26, iconInflatedScale: CGFloat = 1.1  // SliderBannerImageView centerHUD 26 (0x2b1aaabb8); scale 1.1
     // ExpandedComposition = SwiftUI.JindoTripleVStack(notchSize: centerHUDSize), insets 0 (RE-27-BEHAVIOR s14): the stack reserves
     // the notch (h) on top; leading = icon, vertically centred on the whole island; bottom = VStack(alignment: .leading)
     // { SystemBannerSlider.frame(height: (4 | 18) + max(0, 41 - h)), Text? (device name only), Spacer().frame(height: h) }
@@ -63,6 +65,14 @@ enum SliderMetrics {
 
     /// ExpandedSlider (0x2b1ae5970..0x2b1ae59c0): knobVisibility = (isInflated && isEnabled) ? .automatic : .hidden.
     static func showsKnob(inflated: Bool, enabled: Bool) -> Bool { inflated && enabled }
+
+    /// Horizontal Capsule thumb rect in TrackView coordinates, centered vertically on the 4 pt track.
+    static func knobFrame(value: Double, trackWidth: CGFloat, trackHeight: CGFloat = SliderMetrics.trackHeight) -> CGRect {
+        let clamped = min(max(value, 0), 1)
+        let travel = max(0, trackWidth - knobSize.width)
+        return CGRect(x: travel * clamped, y: (trackHeight - knobSize.height) / 2,
+                      width: knobSize.width, height: knobSize.height)
+    }
 
     /// TickedTrackMask(tickCount: 16, tickWidth: 1, tickProgress:) gaps (0x2b1aeba74).
     static func tickRects(width: CGFloat, height: CGFloat, progress: CGFloat) -> [CGRect] {
@@ -128,16 +138,9 @@ struct SliderView: View {
 
     private func content(_ size: CGSize) -> some View {
         let track = SliderMetrics.trackFrame(in: size), icon = SliderMetrics.iconBox(in: size)
+        let symbol = SliderMetrics.symbol(model.kind, model.value)
         return ZStack(alignment: .topLeading) {
-            Image(systemName: SliderMetrics.symbol(model.kind, model.value))
-                .font(.system(size: SliderMetrics.iconSize))   // Font.system(size:) without weight (SystemBannerAssetView)
-                .foregroundStyle(.white)                       // SliderBannerImageView Color.white
-                .symbolEffect(.bounce, options: .default, value: model.bounceSeed)
-                .offset(y: model.kind == .displayBrightness ? -0.5 : 0)   // brightness symbol vertical offset (0x2b1acf7bc)
-                .scaleEffect(model.inflated ? SliderMetrics.iconInflatedScale : 1, anchor: .trailing)
-                // Native brightness centers both sun variants; volume keeps its leading speaker anchor (0x2b1acf84c / 0x2b1ad131c).
-                .frame(width: icon.width, height: icon.height, alignment: model.kind == .displayBrightness ? .center : .leading)
-                .offset(x: icon.minX, y: icon.minY)
+            iconView(symbol: symbol, box: icon)
             TrackView(value: model.value,
                       tickProgress: SliderMetrics.tickProgress(inflated: model.inflated, enabled: model.enabled),
                       showsKnob: SliderMetrics.showsKnob(inflated: model.inflated, enabled: model.enabled))
@@ -147,6 +150,34 @@ struct SliderView: View {
         }
         .opacity(model.enabled ? 1 : SliderMetrics.disabledOpacity)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func iconView(symbol: String, box icon: CGRect) -> some View {
+        let glyph = Image(systemName: symbol)
+            .font(.system(size: SliderMetrics.iconSize))
+            .foregroundStyle(.white)                       // SliderBannerImageView Color.white
+            .symbolEffect(.bounce, options: .default, value: model.bounceSeed)
+            .animation(nil, value: symbol)                 // 0x2b1ae9928: no animation on discrete symbol swap
+        let aligned: some View = Group {
+            if model.kind == .volume {
+                // Anchor speaker.slash.fill on the same typographic baseline as speaker.wave.1.fill so its lower slash
+                // does not lift the speaker cone ~1 px (27.3 uses VerticalAlignment.firstTextLineCenter at 0x2b1ad1324).
+                Image(systemName: "speaker.wave.1.fill")
+                    .font(.system(size: SliderMetrics.iconSize))
+                    .hidden()
+                    .overlay(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) { glyph }
+            } else {
+                glyph
+            }
+        }
+        // Scale around the fixed 39 pt box's trailing edge (after .frame) so variable-width speaker glyphs do not shift
+        // left by 0.1 * width when inflated; apply the -0.5 pt brightness offset after scaling (0x2b1ae9a5c).
+        aligned
+            .frame(width: icon.width, alignment: model.kind == .displayBrightness ? .center : .leading)
+            .scaleEffect(model.inflated ? SliderMetrics.iconInflatedScale : 1, anchor: .trailing)
+            .frame(height: icon.height, alignment: .center)
+            .offset(x: icon.minX, y: icon.minY + (model.kind == .displayBrightness ? -0.5 : 0))
     }
 }
 
@@ -159,7 +190,6 @@ private struct TrackView: View {
         GeometryReader { g in
             let r = SliderMetrics.cornerRadius, tr = SliderMetrics.fillTrailingRadius(value: value)
             let clamped = min(max(value, 0), 1)
-            let knob = SliderMetrics.knobDiameter
             ZStack(alignment: .leading) {
                 Capsule().fill(.tertiary)   // Capsule + HierarchicalShapeStyle.tertiary (global @0x2b1aaac98), RE-27-BEHAVIOR s16
                 UnevenRoundedRectangle(topLeadingRadius: r, bottomLeadingRadius: r, bottomTrailingRadius: tr, topTrailingRadius: tr)
@@ -170,13 +200,15 @@ private struct TrackView: View {
             .mask { TickMask(progress: tickProgress).fill(style: FillStyle(eoFill: true)) }
             .overlay {
                 if showsKnob {
-                    // [I] Circular white thumb knob inside the 18 pt inflated row (27.3 SwiftUI.Slider knobVisibility = .automatic).
-                    let travel = max(0, g.size.width - knob)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: knob, height: knob)
+                    // [I] Horizontal Capsule thumb matching 27.3 DesignLibrary.MacLinearSliderKnob -> GenericKnob<Capsule>
+                    // (ControlBorderShapeStyle + shadow; macOS 26.6 native SwiftUI.Slider .small measured 18 x 14 pt).
+                    let knob = SliderMetrics.knobFrame(value: clamped, trackWidth: g.size.width, trackHeight: g.size.height)
+                    Capsule()
+                        .fill(Color(white: 0.94))
+                        .overlay(Capsule().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5))
+                        .frame(width: knob.width, height: knob.height)
                         .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
-                        .position(x: knob / 2 + travel * clamped, y: g.size.height / 2)
+                        .position(x: knob.midX, y: knob.midY)
                 }
             }
         }

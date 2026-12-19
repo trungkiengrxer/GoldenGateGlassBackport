@@ -1,8 +1,10 @@
 // Window-free tests for macOS 27.3 OSD HUD parity: dynamic sensorHeight, tickProgress/showsKnob,
-// disabled/locked OSD parsing & IslandController.levelEnabled, classic keyboard brightness chiclets,
-// and CoreAudio mute-clear logic on volume drag.
+// capsule thumb rendering, one-way isInflated latch, didMoveMouse guard, disabled/locked OSD parsing
+// & IslandController.levelEnabled, classic keyboard brightness chiclets, and CoreAudio mute-clear logic.
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 
 private var failures = 0
 private var checks = 0
@@ -14,9 +16,12 @@ private func expect(_ condition: Bool, _ name: String) {
 }
 
 @main enum OSDHUDTests {
-    static func main() {
+    @MainActor static func main() {
         sensorHeightMetrics()
         ticksAndKnob()
+        capsuleThumbRendering()
+        sliderOneWayInflateLatch()
+        sliderDidMoveMouseGuard()
         disabledAndLockedOSD()
         keyboardBrightnessChiclets()
         muteClearLogic()
@@ -79,6 +84,210 @@ private func expect(_ condition: Bool, _ name: String) {
         let defaultModel = SliderModel(kind: .volume, value: 0.5)
         let disabledModel = SliderModel(kind: .displayBrightness, value: 0.25, enabled: false)
         expect(defaultModel.enabled && !disabledModel.enabled, "sliderModel.enabledInit")
+
+        // Capsule thumb proportions & frame (18 x 14 pt inside 18 pt inflated row, horizontal pill w > h).
+        expect(SliderMetrics.knobSize == CGSize(width: 18, height: 14)
+               && SliderMetrics.knobSize.width > SliderMetrics.knobSize.height
+               && SliderMetrics.knobSize.height < SliderMetrics.inflatedRowHeight,
+               "knobSize.horizontalCapsuleFitsRow")
+        let trackW = SliderMetrics.trackFrame(inflated: true).width
+        let k0 = SliderMetrics.knobFrame(value: 0, trackWidth: trackW)
+        let kMid = SliderMetrics.knobFrame(value: 0.5, trackWidth: trackW)
+        let k1 = SliderMetrics.knobFrame(value: 1, trackWidth: trackW)
+        expect(k0.minX == 0 && abs(kMid.midX - trackW / 2) < 1e-9 && abs(k1.maxX - trackW) < 1e-9
+               && abs(kMid.midY - SliderMetrics.trackHeight / 2) < 1e-9,
+               "knobFrame.boundsAndCentering")
+    }
+
+    @MainActor static func capsuleThumbRendering() {
+        let scale: CGFloat = 4
+        func renderRGBA(_ model: SliderModel) -> (rgba: [UInt8], w: Int, h: Int)? {
+            let size = SliderMetrics.size(inflated: model.inflated)
+            let renderer = ImageRenderer(
+                content: SliderView(model: model)
+                    .frame(width: size.width, height: size.height)
+                    .background(Color.black)
+                    .environment(\.layoutDirection, .leftToRight)
+            )
+            renderer.scale = scale
+            guard let cgImage = renderer.cgImage else { return nil }
+            let w = cgImage.width, h = cgImage.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return (rgba, w, h)
+        }
+
+        // Measure bright pixels in the track horizontal band strictly outside the 4 pt track height
+        // (|y - midY| > 3 pt -> > 12 px at 4x), plus full knob bounding box around track center.
+        func knobBoundsOutsideTrack(_ img: (rgba: [UInt8], w: Int, h: Int), inflated: Bool) -> CGRect? {
+            let track = SliderMetrics.trackFrame(inflated: inflated)
+            let x0 = Int(floor(track.minX * scale))
+            let x1 = Int(ceil(track.maxX * scale))
+            let midY = CGFloat(img.h) / 2
+            var minX = Int.max, maxX = Int.min, minY = Int.max, maxY = Int.min
+            for y in 0..<img.h {
+                // Exclude the 4 pt track (+1 pt AA margin) so only thumb pixels above/below track count.
+                if abs(CGFloat(y) + 0.5 - midY) <= 3.0 * scale { continue }
+                let row = y * img.w * 4
+                for x in max(0, x0)..<min(img.w, x1) {
+                    let i = row + x * 4
+                    if img.rgba[i] > 180 && img.rgba[i + 1] > 180 && img.rgba[i + 2] > 180 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
+                    }
+                }
+            }
+            guard minX <= maxX, minY <= maxY else { return nil }
+            // Also measure full horizontal extent of the knob at the vertical midline (for accurate capsule width),
+            // scanning along a row inside the knob's straight/curved side just outside the 4 pt track (midY - 3.5 pt).
+            let probeY = Int(round(midY - 3.5 * scale))
+            if probeY >= 0 && probeY < img.h {
+                let row = probeY * img.w * 4
+                for x in max(0, x0)..<min(img.w, x1) {
+                    let i = row + x * 4
+                    if img.rgba[i] > 180 && img.rgba[i + 1] > 180 && img.rgba[i + 2] > 180 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                    }
+                }
+            }
+            // Measure full width at track midline around the knob center (where right side is dim tertiary track).
+            let midRow = Int(round(midY))
+            let knobCenterX = (minX + maxX) / 2
+            var rightEdge = maxX
+            if midRow >= 0 && midRow < img.h {
+                let row = midRow * img.w * 4
+                for x in knobCenterX..<min(img.w, x1) {
+                    let i = row + x * 4
+                    if img.rgba[i] > 180 && img.rgba[i + 1] > 180 && img.rgba[i + 2] > 180 {
+                        rightEdge = x
+                    } else {
+                        break
+                    }
+                }
+            }
+            let halfWidth = CGFloat(rightEdge - knobCenterX)
+            let fullWidth = (halfWidth * 2 + 1) / scale
+            let fullHeight = CGFloat(maxY - minY + 1) / scale
+            return CGRect(x: CGFloat(knobCenterX) / scale - fullWidth / 2,
+                          y: CGFloat(minY) / scale,
+                          width: fullWidth,
+                          height: fullHeight)
+        }
+
+        // Inflated + enabled -> horizontal capsule thumb rendered (~18 x 14 pt, width > height, NOT 16x16 circle).
+        let inflatedModel = SliderModel(kind: .volume, value: 0.5, enabled: true)
+        inflatedModel.inflated = true
+        if let img = renderRGBA(inflatedModel), let rect = knobBoundsOutsideTrack(img, inflated: true) {
+            expect(rect.width >= 16.5 && rect.width <= 19.5
+                   && rect.height >= 12.5 && rect.height <= 15.0
+                   && (rect.width - rect.height) >= 3.0,
+                   "capsuleThumb.renderedHorizontalCapsule actual=\(String(format: "%.2fx%.2f", rect.width, rect.height))")
+        } else {
+            expect(false, "capsuleThumb.renderedHorizontalCapsule")
+        }
+
+        // Uninflated + enabled -> thumb hidden.
+        let thinModel = SliderModel(kind: .volume, value: 0.5, enabled: true)
+        if let img = renderRGBA(thinModel) {
+            expect(knobBoundsOutsideTrack(img, inflated: false) == nil, "capsuleThumb.hiddenWhenUninflated")
+        } else {
+            expect(false, "capsuleThumb.hiddenWhenUninflated")
+        }
+
+        // Inflated + disabled -> thumb hidden.
+        let disabledInflatedModel = SliderModel(kind: .volume, value: 0.5, enabled: false)
+        disabledInflatedModel.inflated = true
+        if let img = renderRGBA(disabledInflatedModel) {
+            expect(knobBoundsOutsideTrack(img, inflated: true) == nil, "capsuleThumb.hiddenWhenDisabled")
+        } else {
+            expect(false, "capsuleThumb.hiddenWhenDisabled")
+        }
+    }
+
+    static func sliderOneWayInflateLatch() {
+        var controller = IslandController()
+        expect(controller.handle(.level(.volume, value: 0.5, fadeMs: 1000), now: 10.0), "latch.startSession")
+        let model = SliderModel(kind: .volume, value: 0.5)
+        var hover = SliderHoverState(initialMouseLocation: CGPoint(x: 500, y: 900))
+        expect(!model.inflated && !hover.inflated && controller.nextDeadline == 11.0, "latch.initialUninflated")
+
+        // Hover enter with moved cursor -> latches inflated = true and pauses auto-dismiss.
+        let enter = hover.apply(inside: true, mouseLocation: CGPoint(x: 520, y: 900), model: model, controller: &controller, now: 10.2)
+        expect(enter == SliderHoverUpdate(isCursorOverContent: true, inflated: true, didInflate: true)
+               && model.inflated && controller.nextDeadline == nil,
+               "latch.hoverEnterInflatesAndHolds")
+
+        // Subsequent pointer movement while inside -> stays inflated, does NOT re-trigger reshape.
+        let move = hover.apply(inside: true, mouseLocation: CGPoint(x: 530, y: 900), model: model, controller: &controller, now: 10.3)
+        expect(move == SliderHoverUpdate(isCursorOverContent: true, inflated: true, didInflate: false)
+               && model.inflated && controller.nextDeadline == nil,
+               "latch.moveInsideDoesNotReshapeAgain")
+
+        // Hover exit -> stays inflated (one-way latch!) while releasing hover hold to 0.5 s dismiss deadline.
+        let exit = hover.apply(inside: false, mouseLocation: CGPoint(x: 700, y: 700), model: model, controller: &controller, now: 10.4)
+        expect(exit == SliderHoverUpdate(isCursorOverContent: false, inflated: true, didInflate: false)
+               && model.inflated
+               && controller.nextDeadline == 10.4 + IslandController.idleAfterInteraction,
+               "latch.hoverExitStaysInflatedAndReleasesHoldTimer")
+
+        // Re-entering before dismiss holds again without re-inflating.
+        let reenter = hover.apply(inside: true, mouseLocation: CGPoint(x: 525, y: 900), model: model, controller: &controller, now: 10.6)
+        expect(reenter == SliderHoverUpdate(isCursorOverContent: true, inflated: true, didInflate: false)
+               && model.inflated && controller.nextDeadline == nil,
+               "latch.reenterHoldsWithoutReshape")
+
+        // Exit again and let 0.5 s timer dismiss; fresh session starts with inflated == false.
+        _ = hover.apply(inside: false, mouseLocation: CGPoint(x: 700, y: 700), model: model, controller: &controller, now: 10.7)
+        controller.tick(now: 11.21)
+        expect(controller.presentation == nil, "latch.dismissesAfterHoldRelease")
+
+        let freshModel = SliderModel(kind: .volume, value: 0.5)
+        let freshHover = SliderHoverState(initialMouseLocation: CGPoint(x: 525, y: 900))
+        expect(!freshModel.inflated && !freshHover.inflated, "latch.freshSessionStartsUninflated")
+    }
+
+    static func sliderDidMoveMouseGuard() {
+        let parked = CGPoint(x: 600, y: 950)
+        var controller = IslandController()
+        _ = controller.handle(.level(.displayBrightness, value: 0.5, fadeMs: 1000), now: 30.0)
+        let model = SliderModel(kind: .displayBrightness, value: 0.5)
+        var hover = SliderHoverState(initialMouseLocation: parked)
+
+        // Cursor parked inside pill at banner appear -> must NOT inflate or pause auto-dismiss.
+        let onEnterParked = hover.apply(inside: true, mouseLocation: parked, model: model, controller: &controller, now: 30.05)
+        expect(onEnterParked == SliderHoverUpdate(isCursorOverContent: false, inflated: false, didInflate: false)
+               && !model.inflated && controller.nextDeadline == 31.0,
+               "didMoveMouse.parkedCursorDoesNotInflate")
+
+        // Repeated callback with same parked location still ignored.
+        let stillParked = hover.apply(inside: true, mouseLocation: parked, model: model, controller: &controller, now: 30.1)
+        expect(stillParked == SliderHoverUpdate(isCursorOverContent: false, inflated: false, didInflate: false)
+               && !model.inflated && controller.nextDeadline == 31.0,
+               "didMoveMouse.stillParkedIgnored")
+
+        // Moving by even 1 pt horizontally while inside inflates immediately and holds banner open.
+        let moved1ptX = hover.apply(inside: true, mouseLocation: CGPoint(x: parked.x + 1, y: parked.y),
+                                    model: model, controller: &controller, now: 30.2)
+        expect(moved1ptX == SliderHoverUpdate(isCursorOverContent: true, inflated: true, didInflate: true)
+               && model.inflated && controller.nextDeadline == nil,
+               "didMoveMouse.move1ptXInflatesImmediately")
+
+        // Moving by 1 pt vertically on a fresh session also inflates immediately.
+        var c2 = IslandController()
+        _ = c2.handle(.level(.volume, value: 0.4, fadeMs: 1000), now: 40.0)
+        let m2 = SliderModel(kind: .volume, value: 0.4)
+        var h2 = SliderHoverState(initialMouseLocation: parked)
+        let moved1ptY = h2.apply(inside: true, mouseLocation: CGPoint(x: parked.x, y: parked.y + 1),
+                                 model: m2, controller: &c2, now: 40.1)
+        expect(moved1ptY == SliderHoverUpdate(isCursorOverContent: true, inflated: true, didInflate: true)
+               && m2.inflated && c2.nextDeadline == nil,
+               "didMoveMouse.move1ptYInflatesImmediately")
     }
 
     static func disabledAndLockedOSD() {

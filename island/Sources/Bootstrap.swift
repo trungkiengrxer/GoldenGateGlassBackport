@@ -2,6 +2,7 @@
 // content views, and slider drags to the system volume / brightness. Started by the bridge constructor on the main
 // queue; only in ControlCenter (or with GG_ISLAND_FORCE_UI) so test binaries never open a window.
 import AppKit
+import Darwin
 import QuartzCore
 import SwiftUI
 import notify
@@ -287,7 +288,7 @@ func elementImportance(for element: PassiveElement, activities: [ClientActivity]
 }
 
 /// AVModulePresence anchoring (MenuBarAgent sub_1000a5bfc / sub_1000d4468): clients whose bundle (or attached AV
-/// bundles, e.g. InCallService -> FaceTime, VoiceMemos -> mic) matches an active camera/mic/sharing stream are
+/// bundles, e.g. InCallService -> FaceTime, audio recorder -> mic) matches an active camera/mic/sharing stream are
 /// promoted to `band = .avModuleAnchored`.
 func avModuleAnchoredClientIDs(activities: [ClientActivity], activeAVBundles: Set<String>) -> Set<String> {
     guard !activeAVBundles.isEmpty else { return [] }
@@ -594,6 +595,179 @@ func screenRecordingTipAnchorFrame(panel: IslandPanel) -> CGRect {
     return target.height > 0 && displayed.height > target.height + 1 ? target : displayed
 }
 
+struct ScreenRecordingProcessInfo: Equatable {
+    let uid: uid_t
+    let ppid: pid_t
+}
+
+enum ScreenRecordingStopOutcome: Equatable {
+    case signaled([pid_t])
+    case fallback
+}
+
+/// Stops Control Center screen recording by sending SIGINT to any same-UID `/usr/sbin/screencapture`
+/// spawned by same-UID `SystemUIServer` (matching SystemUIServer `0x1000203a8..0x1000203ac`),
+/// falling back to the `Cmd+Ctrl+Esc` shortcut only when no matching process is found.
+struct ScreenRecordingStopper {
+    static let screencapturePath = "/usr/sbin/screencapture"
+    static let systemUIServerPath = "/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer"
+
+    var currentUID: () -> uid_t = { getuid() }
+    var listAllPIDs: () -> [pid_t] = ScreenRecordingStopper.darwinListAllPIDs
+    var processInfo: (pid_t) -> ScreenRecordingProcessInfo? = ScreenRecordingStopper.darwinProcessInfo
+    var processPath: (pid_t) -> String? = ScreenRecordingStopper.darwinProcessPath
+    var sendSignal: (pid_t, Int32) -> Int32 = { pid, sig in kill(pid, sig) }
+    var fallback: () -> Void = ScreenRecordingStopper.postStopShortcut
+
+    func matchingPIDs() -> [pid_t] {
+        let uid = currentUID()
+        var matches: [pid_t] = []
+        var seen: Set<pid_t> = []
+        for pid in listAllPIDs() where pid > 0 && !seen.contains(pid) {
+            seen.insert(pid)
+            guard let info = processInfo(pid), info.uid == uid, info.ppid > 0 else { continue }
+            guard processPath(pid) == Self.screencapturePath else { continue }
+            guard let parentInfo = processInfo(info.ppid), parentInfo.uid == uid else { continue }
+            guard processPath(info.ppid) == Self.systemUIServerPath else { continue }
+            matches.append(pid)
+        }
+        return matches
+    }
+
+    @discardableResult
+    func stop() -> ScreenRecordingStopOutcome {
+        let targets = matchingPIDs()
+        guard !targets.isEmpty else {
+            fallback()
+            return .fallback
+        }
+        for pid in targets {
+            _ = sendSignal(pid, SIGINT)
+        }
+        return .signaled(targets)
+    }
+
+    static func darwinListAllPIDs() -> [pid_t] {
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [] }
+        var capacity = max(Int(estimated) + 64, Int(estimated) * 2)
+        for _ in 0..<2 {
+            var pids = [pid_t](repeating: 0, count: capacity)
+            let count = pids.withUnsafeMutableBytes { buf in
+                proc_listallpids(buf.baseAddress, Int32(buf.count))
+            }
+            guard count > 0 else { return [] }
+            let actual = min(Int(count), pids.count)
+            if actual < capacity {
+                return Array(pids.prefix(actual)).filter { $0 > 0 }
+            }
+            capacity *= 2
+        }
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let count = pids.withUnsafeMutableBytes { buf in
+            proc_listallpids(buf.baseAddress, Int32(buf.count))
+        }
+        guard count > 0 else { return [] }
+        return Array(pids.prefix(min(Int(count), pids.count))).filter { $0 > 0 }
+    }
+
+    static func darwinProcessInfo(_ pid: pid_t) -> ScreenRecordingProcessInfo? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        guard info.pbi_ppid <= UInt32(Int32.max) else { return nil }
+        return ScreenRecordingProcessInfo(uid: info.pbi_uid, ppid: pid_t(info.pbi_ppid))
+    }
+
+    static func darwinProcessPath(_ pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        buffer[min(Int(length), buffer.count - 1)] = 0
+        return String(cString: buffer)
+    }
+
+    /// screencaptureui 26.6 stops on its documented shortcut Command-Control-Esc (string " to stop screen recording", RE 22.10).
+    static func postStopShortcut() {
+        let src = CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)   // kVK_Escape
+            e?.flags = [.maskCommand, .maskControl]
+            e?.post(tap: .cghidEventTap)
+        }
+    }
+}
+
+struct ScreenRecordingStopStepResult: Equatable {
+    let stopPressed: Bool
+    let shouldStop: Bool
+}
+
+/// Latches the stop button in its trimmed/spinning state for ~2 s after commit so `/usr/sbin/screencapture`
+/// can flush the `.mov` and double-clicks do not spam repeated SIGINTs; cleared immediately when recording ends.
+struct ScreenRecordingStoppingLatch {
+    static let duration: TimeInterval = 2.0
+    private var expiresAt: Double?
+    private(set) var generation: UInt64 = 0
+
+    func isActive(now: Double) -> Bool {
+        guard let expiresAt else { return false }
+        return now < expiresAt
+    }
+
+    /// Engages the latch for `duration` seconds if not already active at `now`.
+    /// Returns true when the caller should dispatch the stop action.
+    mutating func begin(now: Double, duration: TimeInterval = Self.duration) -> Bool {
+        guard !isActive(now: now) else { return false }
+        generation &+= 1
+        expiresAt = now + duration
+        return true
+    }
+
+    /// Clears the latch if its deadline has elapsed. Returns true if it transitioned to inactive.
+    @discardableResult
+    mutating func expireIfNeeded(now: Double) -> Bool {
+        guard let expiresAt, now >= expiresAt else { return false }
+        self.expiresAt = nil
+        return true
+    }
+
+    /// Clears the latch when the scheduled timer for `target` generation fires.
+    @discardableResult
+    mutating func expire(generation target: UInt64) -> Bool {
+        guard expiresAt != nil, generation == target else { return false }
+        expiresAt = nil
+        return true
+    }
+
+    /// Immediately clears the latch (for example, when `.screenRecording` ends).
+    mutating func reset() {
+        generation &+= 1
+        expiresAt = nil
+    }
+
+    mutating func handlePress(
+        _ phase: IslandPanel.DragPhase,
+        start: Date?,
+        inside: Bool,
+        now: Double,
+        press: inout RecordingStopPress
+    ) -> ScreenRecordingStopStepResult {
+        _ = expireIfNeeded(now: now)
+        if isActive(now: now) {
+            press.cancel()
+            return ScreenRecordingStopStepResult(stopPressed: true, shouldStop: false)
+        }
+        let commit = press.handle(phase, start: start, inside: inside)
+        if commit && begin(now: now) {
+            return ScreenRecordingStopStepResult(stopPressed: true, shouldStop: true)
+        }
+        return ScreenRecordingStopStepResult(stopPressed: press.active && inside, shouldStop: false)
+    }
+}
+
 enum ClientAutoExpandTrigger {
     case timer
     case alarm
@@ -629,6 +803,56 @@ func applyClientAutoExpand(
     return true
 }
 
+struct SliderHoverUpdate: Equatable {
+    let isCursorOverContent: Bool
+    let inflated: Bool
+    let didInflate: Bool
+}
+
+/// macOS 27.3 slider banner hover state:
+/// - `didMoveMouse` anti-accidental-hover guard (SystemBannerUI 0x2b1aaf568..0x2b1aafa04):
+///   ignores hover while `mouseLocation == lastCursorLocationBeforeShowingSlider`.
+/// - One-way `isInflated` latch (SystemBannerUI 0x2b1ae4344, 0x2b1ae5d1c..0x2b1ae6298):
+///   latches `true` on first qualifying hover and never deflates back to `false` until a fresh slider session starts.
+struct SliderHoverState: Equatable {
+    let lastCursorLocationBeforeShowingSlider: CGPoint
+    private(set) var isCursorOverContent = false
+    private(set) var inflated = false
+
+    init(initialMouseLocation: CGPoint) {
+        self.lastCursorLocationBeforeShowingSlider = initialMouseLocation
+    }
+
+    mutating func update(inside: Bool, mouseLocation: CGPoint) -> SliderHoverUpdate {
+        let over = inside && (mouseLocation != lastCursorLocationBeforeShowingSlider)
+        isCursorOverContent = over
+        let didInflate: Bool
+        if over && !inflated {
+            inflated = true
+            didInflate = true
+        } else {
+            didInflate = false
+        }
+        return SliderHoverUpdate(isCursorOverContent: over, inflated: inflated, didInflate: didInflate)
+    }
+
+    @discardableResult
+    mutating func apply(
+        inside: Bool,
+        mouseLocation: CGPoint,
+        model: SliderModel,
+        controller: inout IslandController,
+        now: Double
+    ) -> SliderHoverUpdate {
+        let step = update(inside: inside, mouseLocation: mouseLocation)
+        controller.setHovering(step.isCursorOverContent, now: now)
+        if step.didInflate {
+            model.inflated = true
+        }
+        return step
+    }
+}
+
 @discardableResult
 func wirePanelRoleCallbacks(
     _ win: IslandPanel,
@@ -638,7 +862,8 @@ func wirePanelRoleCallbacks(
     onPrimaryDirectDrag: @escaping (CGPoint, CGPoint?, IslandPanel.DragPhase, TimeInterval) -> Void,
     onPrimaryPointerMove: @escaping (CGPoint?) -> Void,
     onPrimaryScrollGesture: @escaping (CGPoint, CGPoint?, NSEvent.Phase, NSEvent.Phase, CGFloat, CGFloat, Bool, TimeInterval) -> Void,
-    onSecondaryDirectDrag: @escaping (CGPoint, CGPoint?, IslandPanel.DragPhase, TimeInterval) -> Void
+    onSecondaryDirectDrag: @escaping (CGPoint, CGPoint?, IslandPanel.DragPhase, TimeInterval) -> Void,
+    onSecondaryPointerMove: ((CGPoint?) -> Void)? = nil
 ) -> Bool {
     win.onHover = onHover
     if displayID == primaryDisplayID {
@@ -648,7 +873,7 @@ func wirePanelRoleCallbacks(
         return true
     } else {
         win.onDirectDrag = onSecondaryDirectDrag
-        win.onPointerMove = nil
+        win.onPointerMove = onSecondaryPointerMove
         win.onScrollGesture = nil
         return false
     }
@@ -812,6 +1037,8 @@ final class IslandHost {
     private var shown = Shown.none
     private var slider: SliderModel?
     private var sliderView: NSView?
+    private var sliderHover: SliderHoverState?
+    var mouseLocation: () -> CGPoint = { NSEvent.mouseLocation }
     private var renderBatchDepth = 0
     private var renderNeedsFlush = false
     private let focusControls = FocusControls()
@@ -820,6 +1047,7 @@ final class IslandHost {
     private var focusExpandedSizes: [CGDirectDisplayID: CGSize] = [:]
     private var secondaryShown: [CGDirectDisplayID: Shown] = [:]
     private var secondarySliders: [CGDirectDisplayID: SliderModel] = [:]
+    private var secondarySliderHover: [CGDirectDisplayID: SliderHoverState] = [:]
     private enum PressHoldTarget: Equatable {
         case passive(Passive, throughInert: Bool)
         case focus(CGDirectDisplayID, FocusActivity, Bool, UInt64)
@@ -866,6 +1094,10 @@ final class IslandHost {
     private var recordingStart: Date?   // screen recording first seen [I: screencaptureui's own start time is not read]
     private var recordingExpandedView: NSHostingView<ScreenRecordingExpanded>?
     private var recordingPress = RecordingStopPress()
+    private var recordingStoppingLatch = ScreenRecordingStoppingLatch()
+    private var recordingStoppingClear: DispatchWorkItem?
+    private let screenRecordingStopper = ScreenRecordingStopper()
+    private var recordingStopping: Bool { recordingStoppingLatch.isActive(now: now) }
     private var avExpandedView: NSHostingView<AVModuleExpanded>?
     private let nativeAV = NativeAVSource()
     private let avPanel = AVPanelModel()
@@ -1216,6 +1448,10 @@ final class IslandHost {
                 if self.handleFocusDirectDrag(windowPoint: wp, contentPoint: cp, phase: phase, displayID: displayID) { return }
                 guard let cp else { return }
                 self.dragSecondarySlider(cp, phase, displayID: displayID)
+            },
+            onSecondaryPointerMove: { [weak self] pt in
+                guard let self, pt != nil else { return }
+                _ = self.updateSliderHover(inside: true, displayID: displayID, mouseLocation: self.mouseLocation())
             }
         )
     }
@@ -1225,6 +1461,7 @@ final class IslandHost {
             notify_set_state(replacementToken, 0)
             notify_cancel(replacementToken)
         }
+        AirDropReceiveCorrelation.clear()
         pressHoldWork?.cancel()
         removeOutsideClickMonitors()
         removeCampoPullUpMonitor()
@@ -1249,6 +1486,7 @@ final class IslandHost {
             }
             secondaryShown.removeValue(forKey: id)
             secondarySliders.removeValue(forKey: id)
+            secondarySliderHover.removeValue(forKey: id)
         }
         if let newPrimary = DisplayRouter.targetDisplay(requested: nil, activeDisplayIDs: displayController.activeDisplayIDs,
                                                         mainDisplayID: displayController.mainDisplayID) {
@@ -1276,8 +1514,7 @@ final class IslandHost {
         )
         if panel !== previousPanel {
             cancelInteractions()
-            slider = nil
-            sliderView = nil
+            clearSlider()
             shown = .none
             lastPrimary = nil
             pendingThrough = false
@@ -1343,9 +1580,14 @@ final class IslandHost {
     /// Compact AirDrop; progress updates go to the same trailing view (no re-presentation).
     /// RE s21.3: compact while transferring; finished incoming -> prominent expanded ReadyForOpen; single terminal
     /// failure/cancel/decline -> AirDropCancelledFailedView (234 pt); a click on the compact shows expanded ProgressView.
-    private func renderAirDrop(_ a: AirDropProgress) {
+    private func clearSlider() {
         slider = nil
         sliderView = nil
+        sliderHover = nil
+    }
+
+    private func renderAirDrop(_ a: AirDropProgress) {
+        clearSlider()
         if let terminal = a.terminalState, a.transfers.count <= 1, !inExpose {
             cancelAirDropPress()
             let subtitle = a.statusDescription
@@ -1493,14 +1735,39 @@ final class IslandHost {
         shown = .airDrop
     }
 
-    /// screencaptureui 26.6 stops on its documented shortcut Command-Control-Esc (string " to stop screen recording", RE 22.10).
+    /// Sends SIGINT to SystemUIServer-owned `/usr/sbin/screencapture`, falling back to Cmd+Ctrl+Esc if none is running.
     private func stopScreenRecording() {
         guard LockScreenPolicy.allowsAction(.stopScreenRecording, mode: lockMode) else { return }
-        let src = CGEventSource(stateID: .hidSystemState)
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)   // kVK_Escape
-            e?.flags = [.maskCommand, .maskControl]
-            e?.post(tap: .cghidEventTap)
+        switch screenRecordingStopper.stop() {
+        case let .signaled(pids):
+            let list = pids.map(String.init).joined(separator: ",")
+            log.notice("screen recording stop signaled SIGINT to screencapture pids=\(list, privacy: .public)")
+        case .fallback:
+            log.notice("screen recording stop fell back to Cmd+Ctrl+Esc")
+        }
+    }
+
+    private func scheduleRecordingStoppingClear(generation: UInt64) {
+        recordingStoppingClear?.cancel()
+        let c = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recordingStoppingClear = nil
+            if self.recordingStoppingLatch.expire(generation: generation), !self.recordingPress.active {
+                if self.recordingExpandedView?.rootView.stopPressed == true {
+                    self.recordingExpandedView?.rootView.stopPressed = false
+                }
+            }
+        }
+        recordingStoppingClear = c
+        DispatchQueue.main.asyncAfter(deadline: .now() + ScreenRecordingStoppingLatch.duration, execute: c)
+    }
+
+    private func clearRecordingStopping() {
+        recordingStoppingClear?.cancel()
+        recordingStoppingClear = nil
+        recordingStoppingLatch.reset()
+        if !recordingPress.active, recordingExpandedView?.rootView.stopPressed == true {
+            recordingExpandedView?.rootView.stopPressed = false
         }
     }
 
@@ -1689,9 +1956,12 @@ final class IslandHost {
             coveredDisplays = covered
             replacementMask = mask
         }
+        let rxIDs = (mask & 32) != 0 ? (airDrop?.receiveTransferIDs ?? []) : []
+        if !rxIDs.isEmpty { AirDropReceiveCorrelation.publishPresented(transferIDs: rxIDs) }
         if replacementToken != NOTIFY_TOKEN_INVALID {
             notify_set_state(replacementToken, (UInt64(getpid()) << 32) | mask)
         }
+        if rxIDs.isEmpty { AirDropReceiveCorrelation.clear() }
         syncMenuBar()
         reportClientModes()
         if panel.isContentCovered { pauseAVPreviews() }
@@ -1705,6 +1975,24 @@ final class IslandHost {
             focusPointers.removeAll()
             shownFocusExpansion.removeAll()
             focusExpandedSizes.removeAll()
+        }
+        // A fresh slider banner session starts with `isCursorOverContent = false` (didMoveMouse guard);
+        // clear any stale hover hold from a prior passive/non-matching banner before `handleOSD` sets the 1.0 s timeout.
+        if let parsed = parseTargetedOSD(event, args) {
+            let incomingLevelKind: LevelKind?
+            switch parsed.event {
+            case let .level(kind, _, _), let .disabledLevel(kind, _, _): incomingLevelKind = kind
+            default: incomingLevelKind = nil
+            }
+            if let kind = incomingLevelKind,
+               let targetID = DisplayRouter.targetDisplay(requested: parsed.targetDisplayID,
+                                                          activeDisplayIDs: displayController.activeDisplayIDs,
+                                                          mainDisplayID: displayController.mainDisplayID) {
+                displayController.updateController(for: targetID) { controller in
+                    if case .level(kind, _)? = controller.presentation { return }
+                    controller.setHovering(false, now: now)
+                }
+            }
         }
         guard displayController.handleOSD(event, args, now: now) != nil else { return }
         render()
@@ -1863,8 +2151,7 @@ final class IslandHost {
                     case .nowPlaying: renderNowPlaying()
                     }
                 } else {
-                    slider = nil
-                    sliderView = nil
+                    clearSlider()
                     if shown != .none {
                         showPassive(.inert, primary: nil)
                         shown = .none
@@ -1893,14 +2180,14 @@ final class IslandHost {
             } else {
                 let s = SliderModel(kind: kind, value: value, enabled: enabled)
                 slider = s
+                sliderHover = SliderHoverState(initialMouseLocation: mouseLocation())
                 let size = SliderMetrics.size(inflated: false, sensorHeight: h)
                 let view = hosted(SliderView(model: s), size: size)
                 sliderView = view
                 panel.show(.expanded(view, size: size, type: nil, adjunct: expandedAdjunctView(beside: nil)), momentary: true)
             }
         } else if shown != .momentary(p) || focusNeedsRender(p, displayID: primaryDisplayID) || momentaryExpandedAdjunctChanged(p, displayID: primaryDisplayID) {
-            slider = nil
-            sliderView = nil
+            clearSlider()
             showMomentaryBanner(p, on: panel, displayID: primaryDisplayID)
         }
         shown = .momentary(p)
@@ -1926,6 +2213,7 @@ final class IslandHost {
                   LockScreenPolicy.allowsBannerDisplay(mode: lockMode) else {
                 if secondaryShown[id] != nil {
                     secondarySliders.removeValue(forKey: id)
+                    secondarySliderHover.removeValue(forKey: id)
                     win.show(.inert)
                     secondaryShown.removeValue(forKey: id)
                 }
@@ -1939,10 +2227,12 @@ final class IslandHost {
                     let enabled = displayController.controller(for: id)?.levelEnabled ?? true
                     let s = SliderModel(kind: kind, value: value, enabled: enabled)
                     secondarySliders[id] = s
+                    secondarySliderHover[id] = SliderHoverState(initialMouseLocation: mouseLocation())
                     let size = SliderMetrics.size(inflated: false, sensorHeight: win.geometry.sensor.height)
                     win.show(.expanded(hosted(SliderView(model: s), size: size), size: size, type: nil), momentary: true)
                 } else {
                     secondarySliders.removeValue(forKey: id)
+                    secondarySliderHover.removeValue(forKey: id)
                     showMomentaryBanner(p, on: win, displayID: id)
                 }
             }
@@ -2041,6 +2331,7 @@ final class IslandHost {
         if !m.contains(.screenRecording) {
             recordingStart = nil
             screenRecordingArrivalOrder = nil
+            clearRecordingStopping()
         } else {
             if recordingStart == nil { recordingStart = Date() }
             if screenRecordingArrivalOrder == nil { screenRecordingArrivalOrder = nextArrival() }
@@ -2241,8 +2532,7 @@ final class IslandHost {
     }
 
     private func renderMedia(_ m: MediaActivity) {
-        slider = nil
-        sliderView = nil
+        clearSlider()
         let h = panel.geometry.sensor.height
         if !inExpose, mediaExpanded == m, case .av = m {
             let changed = avPanel.presentation != avExpandedPresentation || avPanel.expandedEffect != avExpandedEffect
@@ -2271,7 +2561,8 @@ final class IslandHost {
             guard shown != .mediaExpanded(m) || obstructionChanged || expandedAdjunctChanged(beside: .media(m)) else { return }
             let steady = shown == .mediaExpanded(m)   // keep the content view while updating obstruction / adjunct
             let size = ScreenRecordingMetrics.expandedSize(obstruction: h)
-            let content = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: h)
+            let stopPressed = recordingStopping || (steady && recordingExpandedView?.rootView.stopPressed == true)
+            let content = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: h, stopPressed: stopPressed)
             let v = (steady ? recordingExpandedView : nil) ?? NSHostingView(rootView: content)
             v.rootView = content
             v.frame.size = size
@@ -2328,8 +2619,7 @@ final class IslandHost {
     }
 
     private func renderClient(_ a: ClientActivity) {
-        slider = nil
-        sliderView = nil
+        clearSlider()
         let mode = effectiveClientMode(a)
         if mode == .expanded, let v = clientView(for: a, variant: .expanded) {
             let steady = shown == .clientExpanded(a.id) && clientExpandedView === v
@@ -2435,8 +2725,7 @@ final class IslandHost {
     }
 
     private func renderSplit(_ p: Passive, _ a: Passive) {
-        slider = nil
-        sliderView = nil
+        clearSlider()
         let steady = shown == .split(p, a)
         func resolve(_ element: Passive, cached: NSView?) -> NSView? {
             if case .client = element { return minimalView(element) }
@@ -2463,8 +2752,7 @@ final class IslandHost {
     }
 
     private func renderNowPlaying() {
-        slider = nil
-        sliderView = nil
+        clearSlider()
         let mode: NowPlayingPresence.Mode? = inExpose && presence.mode == .expanded ? .compact : presence.mode
         let want: Shown = mode.map { .nowPlaying($0) } ?? .none
         let h = panel.geometry.sensor.height
@@ -2508,27 +2796,60 @@ final class IslandHost {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(d - now, 0) + 0.01, execute: w)
     }
 
+    @discardableResult
+    private func updateSliderHover(inside: Bool, displayID: CGDirectDisplayID, mouseLocation loc: CGPoint) -> Bool {
+        if displayID != primaryDisplayID {
+            guard let s = secondarySliders[displayID], let win = panels[displayID] else { return false }
+            var state = secondarySliderHover[displayID] ?? SliderHoverState(initialMouseLocation: loc)
+            let wasOver = state.isCursorOverContent
+            var step = SliderHoverUpdate(isCursorOverContent: false, inflated: s.inflated, didInflate: false)
+            displayController.updateController(for: displayID) { controller in
+                step = state.apply(inside: inside, mouseLocation: loc, model: s, controller: &controller, now: now)
+            }
+            secondarySliderHover[displayID] = state
+            if step.didInflate {
+                win.reshape(expanded: SliderMetrics.size(inflated: true, sensorHeight: win.geometry.sensor.height))
+            }
+            if step.didInflate || step.isCursorOverContent != wasOver {
+                schedule()
+            }
+            return true
+        }
+        guard let s = slider else { return false }
+        var state = sliderHover ?? SliderHoverState(initialMouseLocation: loc)
+        let wasOver = state.isCursorOverContent
+        var step = SliderHoverUpdate(isCursorOverContent: false, inflated: s.inflated, didInflate: false)
+        displayController.updateController(for: primaryDisplayID) { controller in
+            step = state.apply(inside: inside, mouseLocation: loc, model: s, controller: &controller, now: now)
+        }
+        sliderHover = state
+        hovering = step.isCursorOverContent
+        if step.didInflate {
+            panel.reshape(expanded: SliderMetrics.size(inflated: true, sensorHeight: panel.geometry.sensor.height))
+        }
+        if step.didInflate || step.isCursorOverContent != wasOver {
+            schedule()
+        }
+        return true
+    }
+
     func hover(_ inside: Bool, displayID: CGDirectDisplayID? = nil) {
         let targetID = displayID ?? primaryDisplayID
-        displayController.updateController(for: targetID) { $0.setHovering(inside, now: now) }
+        let loc = mouseLocation()
         if targetID != primaryDisplayID {
             if !inside, case .focus(targetID, _, _, _)? = pressHold.target { cancelPressHold() }
-            if let s = secondarySliders[targetID], let win = panels[targetID] {
-                s.inflated = inside
-                win.reshape(expanded: SliderMetrics.size(inflated: inside, sensorHeight: win.geometry.sensor.height))
-            }
+            if updateSliderHover(inside: inside, displayID: targetID, mouseLocation: loc) { return }
+            displayController.updateController(for: targetID) { $0.setHovering(inside, now: now) }
             schedule()
             return
         }
-        hovering = inside
         if !inside {
             cancelPressHold()
             if airDropPress.activeTarget == nil { airDropInteraction.reset() }
         }
-        if let s = slider {
-            s.inflated = inside
-            panel.reshape(expanded: SliderMetrics.size(inflated: inside, sensorHeight: panel.geometry.sensor.height))
-        }
+        if updateSliderHover(inside: inside, displayID: targetID, mouseLocation: loc) { return }
+        hovering = inside
+        displayController.updateController(for: targetID) { $0.setHovering(inside, now: now) }
         schedule()
     }
 
@@ -2826,9 +3147,14 @@ final class IslandHost {
     }
 
     private func pointerMove(_ p: CGPoint?) {
-        if case .mediaExpanded(.av) = shown {
-            let hovered = p.map { avPanel.controlFrames[.details]?.contains($0) == true } ?? false
-            if avPanel.previewHovered != hovered { avPanel.previewHovered = hovered }
+        if let p {
+            _ = updateSliderHover(inside: true, displayID: primaryDisplayID, mouseLocation: mouseLocation())
+            if case .mediaExpanded(.av) = shown {
+                let hovered = avPanel.controlFrames[.details]?.contains(p) == true
+                if avPanel.previewHovered != hovered { avPanel.previewHovered = hovered }
+            }
+        } else if case .mediaExpanded(.av) = shown, avPanel.previewHovered {
+            avPanel.previewHovered = false
         }
         guard let p, let target = clientTarget(at: p) else {
             if let prev = lastHoveredClient {
@@ -3336,7 +3662,9 @@ final class IslandHost {
 
     private func cancelRecordingPress() {
         recordingPress.cancel()
-        if recordingExpandedView?.rootView.stopPressed == true { recordingExpandedView?.rootView.stopPressed = false }
+        if recordingExpandedView?.rootView.stopPressed == true && !recordingStopping {
+            recordingExpandedView?.rootView.stopPressed = false
+        }
     }
 
     private func drag(_ p: CGPoint, _ phase: IslandPanel.DragPhase) {
@@ -3346,14 +3674,19 @@ final class IslandHost {
         }
         if case .mediaExpanded(.screenRecording) = shown, let view = recordingExpandedView {
             let inside = ScreenRecordingMetrics.stopButtonFrame(in: view.frame.size).contains(p)
-            if recordingPress.active || (phase == .began && inside) {
+            if recordingPress.active || (phase == .began && inside) || (recordingStopping && inside) {
                 guard LockScreenPolicy.allowsAction(.stopScreenRecording, mode: lockMode), !panel.isContentCovered else {
                     cancelRecordingPress()
                     return
                 }
-                let commit = recordingPress.handle(phase, start: recordingStart, inside: inside)
-                view.rootView.stopPressed = recordingPress.active && inside
-                if commit { stopScreenRecording() }
+                let step = recordingStoppingLatch.handlePress(
+                    phase, start: recordingStart, inside: inside, now: now, press: &recordingPress
+                )
+                view.rootView.stopPressed = step.stopPressed
+                if step.shouldStop {
+                    scheduleRecordingStoppingClear(generation: recordingStoppingLatch.generation)
+                    stopScreenRecording()
+                }
                 return
             }
         }

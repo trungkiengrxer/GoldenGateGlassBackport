@@ -3,6 +3,7 @@
 // Values and addresses: docs/RE-27-BEHAVIOR.md section 21. [V] read from the binary, [I] inferred, [?] unknown.
 import AppKit
 import Combine
+import CoreText
 import SwiftUI
 
 enum AirDropRingState: Equatable {
@@ -151,14 +152,24 @@ enum AirDropMetrics {
 
     /// AirDropProgressView in the island on macOS (isHostedInJindo): HStack spacing 8 (0x100036178), padding
     /// EdgeInsets(11, 16, 11, 11) (0x1000360e8), frame(minHeight: 60) (0x100038330), ring 38 (0x100036818),
-    /// wrapped in LowersBelowObstructionLayout (0x100047200..0x100047910) with ScaledMetric(14, .subheadline)
-    /// baseline clearance (0x100048fe0) [V].
+    /// wrapped in LowersBelowObstructionLayout (0x100047200..0x100047910) clearing ObstructionClearingSubtitleTop
+    /// (0x1000361d8) via CTLineGetBoundsWithOptions(.useGlyphPathBounds).maxY (0x100047b8c..0x100048fe0) [V].
     static let progressInsets = EdgeInsets(top: 11, leading: 16, bottom: 11, trailing: 11)
+    /// AirDropCancelledFailedView in the island on macOS (0x1000a37fc..0x1000a3808): EdgeInsets(11, 16, 11, 16) [V].
+    static let cancelledFailedInsets = EdgeInsets(top: 11, leading: 16, bottom: 11, trailing: 16)
     static let progressSpacing: CGFloat = 8
     static let progressMinHeight: CGFloat = 60
-    static let progressObstructionClearance: CGFloat = 14
     static let expandedRingSize: CGFloat = 38
     static let progressTitle = "AirDrop"   // String(localized: "AIRDROP"), same in en and vi
+
+    /// Exact glyph-path ink height above baseline for obstruction clearing (AirDropUI 0x100047b8c..0x10004808c) [V].
+    /// Returns nil when CGRectIsEmpty(bounds) (e.g. empty or whitespace-only text).
+    static func glyphTopOffset(text: String, font: NSFont) -> CGFloat? {
+        let attributed = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attributed)
+        let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        return CGRectIsEmpty(bounds) ? nil : bounds.maxY
+    }
 
     /// AirDropModernReadyForOpenView, macOS liveActivitiesUI + isHostedInJindo branch:
     /// VStack(.leading, spacing: 16).padding(16) (0x1000497d0..0x10004988c) ->
@@ -172,7 +183,7 @@ enum AirDropMetrics {
     static let readyButtonSpacing: CGFloat = 8
     static let readyIconSize = CGSize(width: 32, height: 27)
     static let readyPreviewSize: CGFloat = 70          // AirDropUI 0x10004b978..0x10004bb00 [V]
-    static let readyPreviewCornerRadius: CGFloat = 10  // [I]
+    static let readyPreviewCornerRadius: CGFloat = 11  // AirDropUI 0x10000604c..0x1000060a0 [V]
     static let readyForOpenDuration = 7.0
     static let sendCompletedDuration = 1.5
 
@@ -358,30 +369,43 @@ func airDropClickAction(expanded: Bool, onExpandedRing: Bool, allowsExpansion: B
     return .collapse
 }
 
-private enum AirDropObstructionTopID: AlignmentID {
+enum ObstructionClearingRow: Equatable {
+    case title
+    case subtitle
+
+    fileprivate var alignment: VerticalAlignment {
+        switch self {
+        case .title: return .airDropObstructionTitleTop
+        case .subtitle: return .airDropObstructionSubtitleTop
+        }
+    }
+}
+
+private enum AirDropObstructionTitleTopID: AlignmentID {
+    static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.top] }
+}
+private enum AirDropObstructionSubtitleTopID: AlignmentID {
     static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.top] }
 }
 private enum AirDropObstructionBottomID: AlignmentID {
     static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.bottom] }
 }
 private extension VerticalAlignment {
-    static let airDropObstructionTop = VerticalAlignment(AirDropObstructionTopID.self)
+    static let airDropObstructionTitleTop = VerticalAlignment(AirDropObstructionTitleTopID.self)
+    static let airDropObstructionSubtitleTop = VerticalAlignment(AirDropObstructionSubtitleTopID.self)
     static let airDropObstructionBottom = VerticalAlignment(AirDropObstructionBottomID.self)
 }
 
 /// LowersBelowObstructionLayout (AirDropUI 0x100047200..0x100047910): shifts the child down so its explicit
-/// text-row alignment guide (firstTextBaseline - clearance, 0x100048fe0) clears obstructionMaxY.
+/// text-row alignment guide (ObstructionClearingTitleTop or ObstructionClearingSubtitleTop,
+/// firstTextBaseline - glyphBounds.maxY at 0x100048fe0) clears obstructionMaxY.
 private struct AirDropLowersBelowObstructionLayout: Layout {
     var obstructionMaxY: CGFloat
+    var clearingRow: ObstructionClearingRow
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let subview = subviews.first else { return .zero }
         let dims = subview.dimensions(in: proposal)
-        let shift: CGFloat
-        if obstructionMaxY > 0, let top = dims[explicit: .airDropObstructionTop] {
-            shift = max(obstructionMaxY - top, 0)
-        } else {
-            shift = 0
-        }
+        let shift = verticalShift(for: dims)
         let bottom = dims[explicit: .airDropObstructionBottom] ?? dims.height
         let bottomOverflow = max(bottom - dims.height, 0)
         return CGSize(width: dims.width, height: dims.height + shift + min(bottomOverflow, shift))
@@ -389,13 +413,12 @@ private struct AirDropLowersBelowObstructionLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard let subview = subviews.first else { return }
         let dims = subview.dimensions(in: proposal)
-        let shift: CGFloat
-        if obstructionMaxY > 0, let top = dims[explicit: .airDropObstructionTop] {
-            shift = max(obstructionMaxY - top, 0)
-        } else {
-            shift = 0
-        }
+        let shift = verticalShift(for: dims)
         subview.place(at: CGPoint(x: bounds.minX, y: bounds.minY + shift), anchor: .topLeading, proposal: proposal)
+    }
+    private func verticalShift(for dims: ViewDimensions) -> CGFloat {
+        guard obstructionMaxY > 0, let top = dims[explicit: clearingRow.alignment] else { return 0 }
+        return max(obstructionMaxY - top, 0)
     }
 }
 
@@ -531,7 +554,6 @@ private struct AirDropDescription: View {
     var subtitleFont: Font
     var subtitleLineLimit: Int?
     var clearsObstruction = false
-    @ScaledMetric(relativeTo: .subheadline) private var baselineClearance = AirDropMetrics.progressObstructionClearance
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
@@ -539,7 +561,7 @@ private struct AirDropDescription: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(.primary)
-                .modifier(ObstructionClearingTitleGuide(enabled: clearsObstruction, clearance: baselineClearance))
+                .modifier(ObstructionClearingTextRowModifier(enabled: clearsObstruction, row: .title, text: title, font: titleFont))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, subtitle == nil ? 3 : 0)
             if let subtitle {
@@ -547,18 +569,26 @@ private struct AirDropDescription: View {
                     .font(subtitleFont)
                     .lineLimit(subtitleLineLimit)
                     .foregroundStyle(.primary.opacity(0.5))
+                    .modifier(ObstructionClearingTextRowModifier(enabled: clearsObstruction, row: .subtitle, text: subtitle, font: subtitleFont))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 }
 
-private struct ObstructionClearingTitleGuide: ViewModifier {
+/// ObstructionClearingTextRowModifier (AirDropUI 0x100047b8c..0x100048fe0): resolves CTFont, measures
+/// CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).maxY, and publishes firstTextBaseline - maxY.
+private struct ObstructionClearingTextRowModifier: ViewModifier {
     var enabled: Bool
-    var clearance: CGFloat
+    var row: ObstructionClearingRow
+    var text: String
+    var font: Font
+    @Environment(\.fontResolutionContext) private var fontResolutionContext
+
     func body(content: Content) -> some View {
-        if enabled {
-            content.alignmentGuide(.airDropObstructionTop) { $0[.firstTextBaseline] - clearance }
+        if enabled,
+           let offset = AirDropMetrics.glyphTopOffset(text: text, font: font.resolve(in: fontResolutionContext).ctFont as NSFont) {
+            content.alignmentGuide(row.alignment) { $0[.firstTextBaseline] - offset }
         } else {
             content
         }
@@ -598,7 +628,7 @@ struct AirDropExpandedProgress: View {
     }
 
     var body: some View {
-        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY) {
+        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY, clearingRow: .subtitle) {
             if progress.transfers.count > 1 {
                 VStack(alignment: .center, spacing: 0) {
                     ForEach(Array(progress.transfers.enumerated()), id: \.offset) { index, row in
@@ -675,7 +705,8 @@ struct AirDropExpandedProgress: View {
 }
 
 /// AirDropCancelledFailedView hosted in the island (AirDropUI 0x1000a3620, width 234 via 0x1000891b8):
-/// HStack(spacing: 8), padding (11, 16, 11, 11), minHeight 60, lowered below camera obstruction.
+/// HStack(spacing: 8), padding (11, 16, 11, 16) (0x1000a37fc..0x1000a3808), minHeight 60, lowered below camera
+/// obstruction via ObstructionClearingTitleTop (0x1000a3834).
 struct AirDropCancelledFailedView: View {
     var terminalState: AirDropTerminalState
     var subtitle: String? = nil
@@ -684,7 +715,7 @@ struct AirDropCancelledFailedView: View {
     private typealias M = AirDropMetrics
 
     var body: some View {
-        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY) {
+        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY, clearingRow: .title) {
             HStack(alignment: .center, spacing: M.progressSpacing) {
                 AirDropDescription(
                     title: M.progressTitle,
@@ -700,7 +731,7 @@ struct AirDropCancelledFailedView: View {
                     .frame(width: M.iconSize, height: M.iconSize)
                     .frame(width: M.expandedRingSize, height: M.expandedRingSize)
             }
-            .padding(M.progressInsets)
+            .padding(M.cancelledFailedInsets)
             .alignmentGuide(.airDropObstructionBottom) { $0[.bottom] }
             .frame(minHeight: M.progressMinHeight)
         }

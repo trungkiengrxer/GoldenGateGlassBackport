@@ -2,8 +2,10 @@
 // Expected values are computed by hand from docs/RE-27-BEHAVIOR.md section 21 (27.3 AirDropUI and its
 // airdrop-progress.ca package). Own executable (own @main) so it needs no hook in tests.swift.
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
+import notify
 
 private var failures = 0
 private func ok(_ c: Bool, _ name: String) { print(c ? "OK   airdrop.\(name)" : "FAIL airdrop.\(name)"); if !c { failures += 1 } }
@@ -16,6 +18,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         count()
         colors()
         transfersBridge()
+        receiveCorrelation()
         MainActor.assumeIsolated { renders(); expanded(); animation() }
         exit(failures == 0 ? 0 : 1)
     }
@@ -179,17 +182,33 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         }
         func size(_ i: CGImage?) -> CGSize? { i.map { CGSize(width: $0.width, height: $0.height) } }
 
-        // Sizes: width 274, height from content; without obstruction height >= 60, with 59x34 camera obstruction
-        // LowersBelowObstructionLayout (0x100047200..0x100047910) lowers the row below y = 34.
+        // Sizes: width 274, height from content; without obstruction height == 60, and with 59x34 camera obstruction
+        // AirDropProgressView passes ObstructionClearingSubtitleTop (0x1000361d8) using CTLine glyph bounds
+        // (0x100047b8c..0x100048fe0), so single-line subtitle already sits below y = 34 -> 274 x 60 (.shortPill, r = 30).
+        let subFont = NSFont.preferredFont(forTextStyle: .subheadline)
+        let subGlyphH = M.glyphTopOffset(text: "Receiving a photo", font: subFont)
+        ok(subGlyphH.map { $0 > 6 && $0 < 11 } ?? false
+           && M.glyphTopOffset(text: "", font: subFont) == nil
+           && M.glyphTopOffset(text: "   ", font: subFont) == nil,
+           "expanded.glyphTopOffset (\(String(describing: subGlyphH)))")
         let p = AirDropProgress(fraction: 0.25, itemCount: 1, isFinished: false)
         let notch = CGRect(x: -29.5, y: 0, width: 59, height: 34)
+        let tallNotch = CGRect(x: -29.5, y: 0, width: 59, height: 50)
         let cameraInCard = CGRect(x: (274 - 59) / 2, y: 0, width: 59, height: 34)
         let ps = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB", obstruction: .zero)
-        ok(ps.width == 274 && ps.height >= 60, "expanded.progressSize (\(ps))")
+        ok(ps == CGSize(width: 274, height: 60), "expanded.progressSize (\(ps))")
         let pr = size(image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: .zero)))
         ok(pr == CGSize(width: 274, height: ceil(ps.height)), "expanded.progressRenders (\(String(describing: pr)))")
         let psNotch = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch)
-        ok(psNotch.width == 274 && psNotch.height > ps.height, "expanded.progressLowersForObstruction (\(ps.height) -> \(psNotch.height))")
+        let psPhotoNotch = M.expandedProgressSize(progress: p, subtitle: "Receiving a photo", obstruction: notch)
+        let geom = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 1920, height: 1080), scale: 1)
+        let notchExpanded = geom.expanded(content: psNotch, type: nil, preference: .liveActivity)
+        ok(psNotch == CGSize(width: 274, height: 60) && psPhotoNotch == CGSize(width: 274, height: 60)
+           && notchExpanded.type == .shortPill && notchExpanded.shape.cornerRadius == 30,
+           "expanded.progressNotchShortPill60 (\(psNotch), \(psPhotoNotch), type=\(notchExpanded.type), r=\(notchExpanded.shape.cornerRadius))")
+        let psTallNotch = M.expandedProgressSize(progress: p, subtitle: "12 MB of 40 MB", obstruction: tallNotch)
+        ok(psTallNotch.width == 274 && psTallNotch.height > ps.height,
+           "expanded.progressLowersForTallObstruction (\(ps.height) -> \(psTallNotch.height))")
         let progressNotchShot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch).background(Color.black))
         ok(nonBlackPixels(progressNotchShot, in: cameraInCard) == 0,
            "expanded.progressClearsCamera (\(nonBlackPixels(progressNotchShot, in: cameraInCard)))")
@@ -266,12 +285,17 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(er == CGRect(x: 274 - 11 - 38, y: (ps.height - 38) / 2, width: 38, height: 38), "expanded.ringFrame (\(er))")
         let mid = pixel(shot, er.midX * s, er.midY * s)
         ok(mid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameOnStop \(String(describing: mid))")
-        // Lowered expanded ring hit rect tracks the obstruction shift and lands on the stop square.
+        // Expanded ring hit rect stays centered at standard 34 pt notch (shift = 0) and tracks deeper obstruction shifts.
         let erNotch = M.expandedRingFrame(in: psNotch, contentHeight: ps.height)
-        ok(erNotch.minY > er.minY, "expanded.ringFrameTracksObstruction (\(er.minY) -> \(erNotch.minY))")
+        ok(erNotch == er, "expanded.ringFrameUnshiftedAt34ptNotch (\(er.minY) -> \(erNotch.minY))")
         let notchShot4x = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: notch).background(Color.black), scale: s)
         let notchMid = pixel(notchShot4x, erNotch.midX * s, erNotch.midY * s)
         ok(notchMid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameNotchOnStop \(String(describing: notchMid))")
+        let erTall = M.expandedRingFrame(in: psTallNotch, contentHeight: ps.height)
+        ok(erTall.minY > er.minY, "expanded.ringFrameTracksTallObstruction (\(er.minY) -> \(erTall.minY))")
+        let tallShot4x = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB of 40 MB", obstruction: tallNotch).background(Color.black), scale: s)
+        let tallMid = pixel(tallShot4x, erTall.midX * s, erTall.midY * s)
+        ok(tallMid.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false, "expanded.ringFrameTallNotchOnStop \(String(describing: tallMid))")
 
         // Sender resolution priority and ReadyForOpen Show in Finder + Open dual buttons.
         ok(airDropSenderName(composite: "Alice", computer: "Alice Mac", first: "Al") == "Alice", "senderPriorityComposite")
@@ -304,8 +328,9 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
             ok(false, "expanded.dualShowInFinderRectMissing")
         }
 
-        // Task 1: AirDropCancelledFailedView (width 234, minHeight 60, clears camera obstruction, localized titles).
-        ok(M.cancelledFailedWidth == 234 && M.cancelledFailedDuration == 2.5, "cancelledFailed.metrics")
+        // Task 1: AirDropCancelledFailedView (width 234, minHeight 60, padding (11, 16, 11, 16), clears TitleTop via CTLine glyph height).
+        ok(M.cancelledFailedWidth == 234 && M.cancelledFailedDuration == 2.5
+           && M.cancelledFailedInsets == EdgeInsets(top: 11, leading: 16, bottom: 11, trailing: 16), "cancelledFailed.metrics")
         ok(M.terminalTitle(.cancelled, language: "en") == "Cancelled"
            && M.terminalTitle(.failed, language: "en") == "Failed"
            && M.terminalTitle(.declined, language: "en") == "Declined"
@@ -314,15 +339,17 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            && M.terminalTitle(.declined, language: "vi") == "Đã từ chối",
            "cancelledFailed.titles")
         let cfSize = M.cancelledFailedSize(terminalState: .failed, obstruction: .zero, language: "en")
-        ok(cfSize.width == 234 && cfSize.height >= 60, "cancelledFailed.size (\(cfSize))")
+        ok(cfSize == CGSize(width: 234, height: 60), "cancelledFailed.size (\(cfSize))")
         let cfNotch = M.cancelledFailedSize(terminalState: .cancelled, obstruction: notch, language: "en")
-        ok(cfNotch.width == 234 && cfNotch.height > cfSize.height, "cancelledFailed.lowersForObstruction (\(cfSize.height) -> \(cfNotch.height))")
+        // Clears TitleTop using CTLine glyph height (~9.2 pt, shift ~17 pt -> ~77 pt), strictly less than old 14 pt clearance (82 pt).
+        ok(cfNotch.width == 234 && cfNotch.height > cfSize.height && cfNotch.height < 80,
+           "cancelledFailed.lowersForObstructionTitleTop (\(cfSize.height) -> \(cfNotch.height))")
         let cfCameraInCard = CGRect(x: (234 - 59) / 2, y: 0, width: 59, height: 34)
         let cfShot = image(AirDropCancelledFailedView(terminalState: .declined, obstruction: notch, language: "en").background(Color.black))
         ok(nonBlackPixels(cfShot, in: cfCameraInCard) == 0, "cancelledFailed.clearsCamera")
 
-        // Task 2: ReadyForOpen 70x70 preview thumbnail (rendered when unlocked and non-nil, hidden when locked).
-        ok(M.readyPreviewSize == 70, "readyPreview.metric")
+        // Task 2: ReadyForOpen 70x70 preview thumbnail (corner radius 11 pt, rendered when unlocked and non-nil, hidden when locked).
+        ok(M.readyPreviewSize == 70 && M.readyPreviewCornerRadius == 11, "readyPreview.metric")
         let redThumb = NSImage(size: NSSize(width: 70, height: 70), flipped: false) { rect in
             NSColor(srgbRed: 1, green: 0.1, blue: 0.1, alpha: 1).setFill()
             rect.fill()
@@ -392,8 +419,9 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         )
         let multiBase = M.expandedProgressSize(progress: twoRows, subtitle: nil, obstruction: .zero, language: "en")
         let multiNotch = M.expandedProgressSize(progress: twoRows, subtitle: nil, obstruction: notch, language: "en")
-        ok(multiBase.width == 274 && multiBase.height >= 121 && multiNotch.height > multiBase.height,
-           "multiTransfer.stackedSize (\(multiBase), notch: \(multiNotch))")
+        let multiTallNotch = M.expandedProgressSize(progress: twoRows, subtitle: nil, obstruction: tallNotch, language: "en")
+        ok(multiBase.width == 274 && multiBase.height >= 121 && multiNotch.height == multiBase.height && multiTallNotch.height > multiBase.height,
+           "multiTransfer.stackedSize (\(multiBase), notch: \(multiNotch), tall: \(multiTallNotch))")
         let multiShot = image(AirDropExpandedProgress(progress: twoRows, subtitle: nil, obstruction: notch, language: "en").background(Color.black), scale: s)
         ok(nonBlackPixels(multiShot, in: cameraInCard, scale: s) == 0, "multiTransfer.clearsCamera")
         let ringRects = M.expandedRingFrames(in: multiNotch, rowCount: 2, contentHeight: multiBase.height, isRTL: false)
@@ -596,6 +624,7 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            && rxOpenOut.emittedReceiveFinish
            && rxOpenOut.progress.map(airDropShouldShowReadyForOpen) == true
            && rxOpenOut.progress?.peerName == "Minh Nguyen"
+           && rxOpenOut.progress?.receiveTransferIDs == ["RX-1"]
            && rxOpenOut.lastFile?.lastPathComponent == "photo.heic",
            "tracker.receiveReadyForOpenOnce")
 
@@ -945,5 +974,87 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         }
         client.stop()
         ok(started && gotValidSnapshot, "xpc.liveTransfersMonitorSnapshot")
+    }
+
+    static func receiveCorrelation() {
+        // Known deterministic FNV-1a 64-bit test vectors shared with ggapp/tests/notification-suppression-tests.m.
+        let uuid1Upper = "550E8400-E29B-41D4-A716-446655440000"
+        let uuid1Lower = "550e8400-e29b-41d4-a716-446655440000"
+        let uuid1Padded = "  550e8400-e29b-41d4-a716-446655440000 \n"
+        let uuid2 = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB"
+        let uuid3 = "11111111-2222-3333-4444-555555555555"
+
+        let tag1 = AirDropReceiveCorrelation.tag(for: uuid1Upper)
+        let tag2 = AirDropReceiveCorrelation.tag(for: uuid2)
+        let tag3 = AirDropReceiveCorrelation.tag(for: uuid3)
+        ok(tag1 == 0xe7749b474b09f528
+           && tag2 == 0xe31240513502ae69
+           && tag3 == 0x5ff56bf05c1d58f9,
+           "corr.knownVectors (t1=\(String(tag1, radix: 16)), t2=\(String(tag2, radix: 16)), t3=\(String(tag3, radix: 16)))")
+        ok(AirDropReceiveCorrelation.tag(for: uuid1Lower) == tag1
+           && AirDropReceiveCorrelation.tag(for: uuid1Padded) == tag1,
+           "corr.caseInsensitiveAndTrimmed")
+        ok(AirDropReceiveCorrelation.tag(for: "") == 0
+           && AirDropReceiveCorrelation.tag(for: "   \t\n ") == 0
+           && tag1 != 0 && tag2 != 0 && tag1 != tag2,
+           "corr.emptyZeroAndNonEmptyNonZero")
+
+        // Mixed receive+send progress exposes only .receiving transfer IDs for rx correlation.
+        let mixed = AirDropProgress(
+            fraction: 0.5, itemCount: 2, isFinished: false, direction: .receiving,
+            transfers: [
+                AirDropTransferRow(id: uuid1Upper, direction: .receiving, fraction: 0.4),
+                AirDropTransferRow(id: uuid2, direction: .sending, fraction: 0.6),
+                AirDropTransferRow(id: uuid3, direction: .receiving, fraction: 0.5),
+            ]
+        )
+        ok(mixed.receiveTransferIDs == [uuid1Upper, uuid3], "corr.receiveTransferIDsExcludesSend")
+
+        // Isolated Darwin notification slot round-trip, deduplication, overflow, zero-IPC churn, and clear.
+        let prefix = "test.gg.airdrop.rx.\(getpid())"
+        let pid = getpid()
+        func readState(_ suffix: String) -> UInt64 {
+            var tok: Int32 = NOTIFY_TOKEN_INVALID
+            _ = "\(prefix).\(suffix)".withCString { notify_register_check($0, &tok) }
+            defer { if tok != NOTIFY_TOKEN_INVALID { notify_cancel(tok) } }
+            var val: UInt64 = 0
+            if tok != NOTIFY_TOKEN_INVALID { _ = notify_get_state(tok, &val) }
+            return val
+        }
+
+        let w1 = AirDropReceiveCorrelation.publishPresented(transferIDs: [uuid1Lower, uuid1Upper, uuid2], pid: pid, prefix: prefix)
+        let expectedMeta2 = AirDropReceiveCorrelation.encodeMeta(pid: pid, count: 2, overflow: false)
+        ok(w1 > 0
+           && readState("meta") == expectedMeta2
+           && readState("0") == tag1
+           && readState("1") == tag2
+           && readState("2") == 0
+           && readState("3") == 0,
+           "corr.publishDeduplicatesAndWritesSlots")
+
+        // Repeating identical publish produces zero notify_set_state calls (zero IPC churn).
+        let wRepeat = AirDropReceiveCorrelation.publishPresented(transferIDs: [uuid1Upper, uuid2], pid: pid, prefix: prefix)
+        ok(wRepeat == 0, "corr.repeatPublishZeroIPCChurn (writes=\(wRepeat))")
+
+        // >4 concurrent receives set overflow bit and clear slots (fail open).
+        let fiveIDs = [uuid1Upper, uuid2, uuid3, "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"]
+        _ = AirDropReceiveCorrelation.publishPresented(transferIDs: fiveIDs, pid: pid, prefix: prefix)
+        let expectedOverflow = AirDropReceiveCorrelation.encodeMeta(pid: pid, count: 0, overflow: true)
+        ok(readState("meta") == expectedOverflow
+           && readState("0") == 0 && readState("1") == 0 && readState("2") == 0 && readState("3") == 0,
+           "corr.overflowSetsBitAndClearsSlots")
+
+        // Empty list with alive pid explicitly publishes count=0 for pid (preserve native).
+        _ = AirDropReceiveCorrelation.publishPresented(transferIDs: [], pid: pid, prefix: prefix)
+        ok(readState("meta") == AirDropReceiveCorrelation.encodeMeta(pid: pid, count: 0, overflow: false),
+           "corr.emptyPublishesZeroCountForPID")
+
+        // Clear writes 0 to meta and all slots; second clear incurs zero writes.
+        let wClear = AirDropReceiveCorrelation.clear(pid: pid, prefix: prefix)
+        let wClearAgain = AirDropReceiveCorrelation.clear(pid: pid, prefix: prefix)
+        ok(wClear > 0 && wClearAgain == 0
+           && readState("meta") == 0
+           && readState("0") == 0 && readState("1") == 0 && readState("2") == 0 && readState("3") == 0,
+           "corr.clearZeroesAllAndSecondClearNoOp")
     }
 }

@@ -4,10 +4,12 @@
 // and transfer cancellation. Falls back cleanly to `Progress.addSubscriber(forFileURL: ~/Downloads)` for incoming
 // files whenever the private XPC contract is unavailable.
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
 import ObjectiveC
 import UniformTypeIdentifiers
+import notify
 
 enum AirDropDirection: Equatable {
     case receiving
@@ -49,6 +51,162 @@ struct AirDropProgress: Equatable {
     var itemsDescription: String? = nil
 
     var isTerminalFailure: Bool { terminalState != nil }
+    var receiveTransferIDs: [String] {
+        transfers.filter { $0.direction == .receiving }.map(\.id)
+    }
+}
+
+// MARK: - Per-Transfer Receive Correlation (ControlCenter -> NotificationCenter)
+
+/// Publishes hashed 64-bit UUID tags for currently presented incoming AirDrop transfers over
+/// sandbox-safe Darwin notification state slots (`com.goldengate.island.airdrop.rx.{meta,0..3}`).
+/// Zero PII or filenames cross process boundaries, and unchanged states skip `notify_set_state`.
+enum AirDropReceiveCorrelation {
+    static let defaultPrefix = "com.goldengate.island.airdrop.rx"
+    static let slotCount = 4
+    static let overflowFlag: UInt64 = 0x10000
+
+    private final class ChannelState {
+        var metaToken: Int32 = NOTIFY_TOKEN_INVALID
+        var slotTokens: [Int32] = Array(repeating: NOTIFY_TOKEN_INVALID, count: slotCount)
+        var lastMeta: UInt64? = nil
+        var lastSlots: [UInt64?] = Array(repeating: nil, count: slotCount)
+
+        init(prefix: String) {
+            _ = "\(prefix).meta".withCString { notify_register_check($0, &metaToken) }
+            for i in 0..<slotCount {
+                var tok: Int32 = NOTIFY_TOKEN_INVALID
+                _ = "\(prefix).\(i)".withCString { notify_register_check($0, &tok) }
+                slotTokens[i] = tok
+            }
+        }
+    }
+
+    private static let lock = NSLock()
+    private static var channels: [String: ChannelState] = [:]
+
+    private static func channelLocked(prefix: String) -> ChannelState {
+        if let existing = channels[prefix] { return existing }
+        let created = ChannelState(prefix: prefix)
+        channels[prefix] = created
+        return created
+    }
+
+    /// Deterministic FNV-1a 64-bit hash of trimmed, uppercased transfer UUID string.
+    /// Returns 0 for empty/whitespace-only input; maps a zero hash to 1 so valid tags are always non-zero.
+    /// Must stay byte-for-byte identical to `ggAirDropTransferTag()` in `ggapp/Legibility/NotificationSuppression.m`.
+    static func tag(for transferID: String) -> UInt64 {
+        let normalized = transferID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !normalized.isEmpty else { return 0 }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in normalized.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x00000100000001B3
+        }
+        return hash == 0 ? 1 : hash
+    }
+
+    /// Encodes `(pid, count, overflow)` into `rx.meta`: `(uint64_t)pid << 32 | (count & 0xFFFF) | (overflow ? 0x10000 : 0)`.
+    static func encodeMeta(pid: pid_t, count: Int, overflow: Bool) -> UInt64 {
+        guard pid > 0 else { return 0 }
+        let pidBits = UInt64(UInt32(bitPattern: pid)) << 32
+        let countBits = UInt64(max(0, min(count, 0xFFFF))) & 0xFFFF
+        return pidBits | countBits | (overflow ? overflowFlag : 0)
+    }
+
+    /// Publishes currently presented incoming AirDrop transfer IDs for `pid`.
+    /// Only invokes `notify_set_state` when slot or meta values actually change (zero IPC churn).
+    @discardableResult
+    static func publishPresented(
+        transferIDs: [String],
+        pid: pid_t = getpid(),
+        prefix: String = defaultPrefix
+    ) -> Int {
+        guard pid > 0 else {
+            return clear(pid: pid, prefix: prefix)
+        }
+        var uniqueTags: [UInt64] = []
+        var seen: Set<UInt64> = []
+        for id in transferIDs {
+            let t = tag(for: id)
+            guard t != 0, seen.insert(t).inserted else { continue }
+            uniqueTags.append(t)
+        }
+
+        let overflow = uniqueTags.count > slotCount
+        let publishedCount = overflow ? 0 : uniqueTags.count
+        var desiredSlots = [UInt64](repeating: 0, count: slotCount)
+        if !overflow {
+            for i in 0..<publishedCount {
+                desiredSlots[i] = uniqueTags[i]
+            }
+        }
+        let desiredMeta = encodeMeta(pid: pid, count: publishedCount, overflow: overflow)
+
+        lock.lock()
+        defer { lock.unlock() }
+        let ch = channelLocked(prefix: prefix)
+        var writes = 0
+
+        let prevCount = Int((ch.lastMeta ?? 0) & 0xFFFF)
+        let writeMetaFirst = overflow || publishedCount < prevCount
+
+        func writeMetaIfNeeded() {
+            guard ch.lastMeta != desiredMeta else { return }
+            if ch.metaToken != NOTIFY_TOKEN_INVALID {
+                _ = notify_set_state(ch.metaToken, desiredMeta)
+                writes += 1
+            }
+            ch.lastMeta = desiredMeta
+        }
+
+        func writeSlotsIfNeeded() {
+            for i in 0..<slotCount {
+                guard ch.lastSlots[i] != desiredSlots[i] else { continue }
+                if ch.slotTokens[i] != NOTIFY_TOKEN_INVALID {
+                    _ = notify_set_state(ch.slotTokens[i], desiredSlots[i])
+                    writes += 1
+                }
+                ch.lastSlots[i] = desiredSlots[i]
+            }
+        }
+
+        if writeMetaFirst {
+            writeMetaIfNeeded()
+            writeSlotsIfNeeded()
+        } else {
+            writeSlotsIfNeeded()
+            writeMetaIfNeeded()
+        }
+        return writes
+    }
+
+    /// Writes 0 to meta and all slots; skips unchanged writes so repeated calls incur zero IPC churn.
+    @discardableResult
+    static func clear(pid: pid_t = getpid(), prefix: String = defaultPrefix) -> Int {
+        _ = pid
+        lock.lock()
+        defer { lock.unlock() }
+        let ch = channelLocked(prefix: prefix)
+        var writes = 0
+        if ch.lastMeta != 0 {
+            if ch.metaToken != NOTIFY_TOKEN_INVALID {
+                _ = notify_set_state(ch.metaToken, 0)
+                writes += 1
+            }
+            ch.lastMeta = 0
+        }
+        for i in 0..<slotCount {
+            if ch.lastSlots[i] != 0 {
+                if ch.slotTokens[i] != NOTIFY_TOKEN_INVALID {
+                    _ = notify_set_state(ch.slotTokens[i], 0)
+                    writes += 1
+                }
+                ch.lastSlots[i] = 0
+            }
+        }
+        return writes
+    }
 }
 
 typealias AirDropState = AirDropProgress
@@ -560,6 +718,7 @@ struct AirDropSnapshotTracker {
             peerName: receive.peerName,
             receivedFile: file,
             previewImage: preview,
+            transfers: [receive.asTransferRow()],
             senderIsMe: receive.senderIsMe,
             receivedItemCount: max(receive.completedURLs.count, receive.itemCount, 1),
             itemsDescription: receive.itemsDescription

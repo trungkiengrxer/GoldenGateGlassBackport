@@ -25,6 +25,8 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/transition-curs
 $b/transition-cursor-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/rankkey-tests ${here:h}/Sources/*.swift(N) $here/rankkey-tests.swift
 $b/rankkey-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/screenrec-stop-tests ${here:h}/Sources/*.swift(N) $here/screenrec-stop-tests.swift
+$b/screenrec-stop-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/airdrop-tests ${here:h}/Sources/*.swift(N) $here/airdrop-tests.swift
 $b/airdrop-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activities-tests ${here:h}/Sources/*.swift(N) $here/activities-tests.swift
