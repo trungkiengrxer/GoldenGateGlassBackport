@@ -131,7 +131,7 @@ int gg_recipe_campo_kind(CALayer *l) {
     return 0;
 }
 
-typedef struct { int recipe; bool dark, inactive, entry; } GGState;
+typedef struct { int recipe; bool dark, inactive, entry, control; } GGState;
 
 /// Picks the 27 recipe and state. false: unknown, keep the old code (the shader guesses).
 static BOOL ggResolve(CALayer *l, GGFace face, GGState *out) {
@@ -149,6 +149,11 @@ static BOOL ggResolve(CALayer *l, GGFace face, GGState *out) {
     out->entry = NO;
     id owner = view ? ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("superview")) : nil;
     for (id v = view; v && viewRecipe < 0; v = ((id (*)(id, SEL))objc_msgSend)(v, sel_registerName("superview"))) {
+        if ([v respondsToSelector:sel_registerName("gg_isSegmentedControlLens")]) {
+            out->control = true;
+            viewRecipe = GG_R_CLEAR;
+            break;
+        }
         // Entry field glass (Aquaduck NSSearchField/NSTextField, DesignLibrary.MacEngineeringSearchField): 27 uses
         // RegularEntryFieldRecipe = regular + DisableBlur (YCC/backdropScale/blur fill go through a closure not yet
         // reverse-engineered, kept as regular).
@@ -273,7 +278,7 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     if (x < 1) return nil;   // before layout: bounds 0, rewritten once bounds exist (setBounds: hook)
     if (ggMixedElements(l)) return nil;
     int campo = gg_recipe_campo_kind(l);
-    GGState s;
+    GGState s = {0};
     if (campo == 1) {
         // Campo top pill: encode GG_R_CLEAR (dark, a=0.5) so GGGlass skips Regular's 8pt blur_fill,
         // luma_compress (0.46), and ring_shadow while applying exact 27.3 CampoGlass.backdrop keys below.
@@ -286,6 +291,9 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     } else if (!ggResolve(l, face, &s)) {
         return nil;
     }
+    // Only route the shader's extra effects through the clear family. SegmentedMaterial
+    // owns the actual ControlClearSpec keys. An unmarked identity face means t=0 in interp_sig26.
+    if (s.control) return @{@"inputClampPreserveHue": @(gg_recipe_encode(GG_R_CLEAR, false, s.dark, ggFlagOf(f), a))};
     bool nc = s.recipe == GG_R_CHICLET || s.recipe == GG_R_NOTIF;
     // Notification cards: surfaceSize(.medium) = recipe computed with short side 166; the "x" button (20..24 pt) has no
     // surfaceSize. Simplification: cards and buttons are told apart by a 40 pt threshold, other large regular glass in
@@ -379,7 +387,7 @@ static BOOL ggIsGlassFilter(id f) {
 
 /// Whether the face on the filter is still the face the app wrote per plan v (26.6 has not changed it). v nil (no bounds yet): treated as unchanged.
 static BOOL ggFaceUnchanged(id f, NSDictionary *v) {
-    if (!v) return YES;
+    if (!v[@"inputFaceColorMatrixWhite"]) return YES;  // no face written (including code-only control plans)
     for (NSString *k in @[@"inputFaceColorMatrixBlack", @"inputFaceColorMatrixWhite", @"inputFaceColorMatrixSaturation"])
         if (fabs(ggNum(f, k, NAN) - [v[k] doubleValue]) > 1e-4) return NO;
     return YES;
@@ -408,8 +416,9 @@ bool gg_recipe_apply(id f, CALayer *l, float a) {
     if (!ours) face = ggFaceOf(f);
     face.x = ggShortSide(l);
     ggSetFace(l, face);   // remember -2 too (26.6 animation frame): later rewrites (bounds, window) must not apply the old identity over it
-    if (face.recipe == -2 && gg_recipe_campo_kind(l) == 0) return false;
     NSDictionary *v = ggPlan(f, l, face, a);
+    // Never replace an interpolated face. A code-only control plan leaves it intact.
+    if (face.recipe == -2 && v[@"inputFaceColorMatrixWhite"] && !gg_recipe_campo_kind(l)) return false;
     if (!v) return false;
     ggApplyPlan(v, f, l, nil);
     return true;

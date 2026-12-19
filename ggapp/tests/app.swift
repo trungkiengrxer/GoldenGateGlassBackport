@@ -1050,6 +1050,27 @@ final class SBData: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
 }
 let sbData = SBData()
 
+final class SBToolbarDelegate: NSObject, NSToolbarDelegate {
+    func toolbarDefaultItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .init("side1"), .init("side2"), .init("sidePlain"), .sidebarTrackingSeparator, .init("main1"), .flexibleSpace, .toggleInspector]
+    }
+    func toolbarAllowedItemIdentifiers(_ t: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(t) }
+    func toolbar(_ t: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar: Bool) -> NSToolbarItem? {
+        switch id.rawValue {
+        case "side1", "side2", "main1":
+            let i = NSToolbarItem(itemIdentifier: id)
+            i.image = NSImage(systemSymbolName: id.rawValue == "side1" ? "plus" : (id.rawValue == "side2" ? "folder" : "star"), accessibilityDescription: nil)
+            i.label = id.rawValue; i.isBordered = true; return i
+        case "sidePlain":
+            let i = NSToolbarItem(itemIdentifier: id)
+            i.image = NSImage(systemSymbolName: "bell", accessibilityDescription: nil)
+            i.label = id.rawValue; i.isBordered = false; return i
+        default: return nil
+        }
+    }
+}
+let sbToolbarDelegate = SBToolbarDelegate()
+
 struct SBSwiftUI: View {
     @State var sel: String? = "Recents"
     var body: some View {
@@ -1103,17 +1124,20 @@ func runSidebar() {
         p.becomesKeyOnlyIfNeeded = false
         return p
     }
-    let pa = panel(100), ps = panel(700)
+    let pa = panel(80), ps = panel(760)
     let split = NSSplitViewController(), side = NSViewController(), sv = NSScrollView(), ov = NSOutlineView()
     let col = NSTableColumn(identifier: .init("c")); ov.addTableColumn(col); ov.outlineTableColumn = col; ov.headerView = nil
     ov.style = .sourceList; ov.dataSource = sbData; ov.delegate = sbData
     sv.documentView = ov; sv.drawsBackground = false; side.view = sv
     let item = NSSplitViewItem(sidebarWithViewController: side)
     item.setValue(true, forKey: "wantsFloatingAppearance")
+    item.minimumThickness = 320; item.maximumThickness = 320
     let main = NSViewController(); main.view = NSView()
     split.addSplitViewItem(item); split.addSplitViewItem(NSSplitViewItem(viewController: main))
-    pa.contentViewController = split; pa.toolbar = NSToolbar(identifier: "sb")
-    pa.setFrame(NSRect(x: 100, y: 200, width: 560, height: 360), display: true)
+    pa.contentViewController = split
+    let sbTB = NSToolbar(identifier: "sb"); sbTB.delegate = sbToolbarDelegate; sbTB.displayMode = .iconOnly
+    pa.toolbar = sbTB; pa.toolbarStyle = .unified; pa.titleVisibility = .hidden
+    pa.setFrame(NSRect(x: 80, y: 200, width: 640, height: 360), display: true)
     ov.rowSizeStyle = .default   // like an IB-built sidebar (outlines created in code default to custom: own font, unchanged by 27)
     ov.reloadData(); ov.selectRowIndexes([1], byExtendingSelection: false)
     ps.contentViewController = NSHostingController(rootView: SBSwiftUI())
@@ -1147,6 +1171,42 @@ func runSidebar() {
             expect(!same, "[\(tag)] GGApp.sidebarGlass off: 26.6 face kept (got \(face))")
         }
     }
+    /// 27.3 flat sidebar toolbar buttons: inGlassSidebar = NO, glass platters created in sidebar, toggleSidebar/toggleInspector standalone (glassBehavior = 1).
+    func checkSidebarToolbar(_ tag: String, _ w: NSWindow, isAppKit: Bool) {
+        var vs: [NSView] = []; sbViews(w.contentView!.superview!, "NSToolbarItemViewer", &vs)
+        var byID: [String: NSView] = [:]
+        for v in vs {
+            if let it = v.value(forKey: "item") as? NSToolbarItem { byID[it.itemIdentifier.rawValue] = v }
+        }
+        func inSB(_ v: NSView) -> Bool { (v.value(forKey: "inGlassSidebar") as? Bool) ?? true }
+        func gb(_ v: NSView) -> Int { (v.value(forKey: "glassBehavior") as? Int) ?? -1 }
+        func platter(_ v: NSView) -> NSView? { v.value(forKey: "associatedPlatter") as? NSView }
+        if isAppKit {
+            expect((w.value(forKey: "_sidebarSitsBelowToolbar") as? Bool) == false, "[\(tag)] _sidebarSitsBelowToolbar stays false outside toolbar layout")
+            if let t = byID[NSToolbarItem.Identifier.toggleSidebar.rawValue], let s1 = byID["side1"], let s2 = byID["side2"], let sp = byID["sidePlain"],
+               let m1 = byID["main1"], let insp = byID[NSToolbarItem.Identifier.toggleInspector.rawValue] {
+                let pt = platter(t), p1 = platter(s1), p2 = platter(s2), pp = platter(sp), pm = platter(m1), pi = platter(insp)
+                expect(!inSB(t) && gb(t) == 1 && pt != nil && pt!.frame.height >= 30,
+                       "[\(tag)] toggleSidebar has standalone glass platter (inSB \(inSB(t)), gb \(gb(t)), platter \(pt?.frame ?? .zero))")
+                expect(!inSB(s1) && !inSB(s2) && gb(s1) == 2 && gb(s2) == 2 && p1 != nil && p1 === p2 && p1 !== pt,
+                       "[\(tag)] bordered sidebar buttons share a glass platter separate from toggleSidebar (inSB \(inSB(s1))/\(inSB(s2)), gb \(gb(s1))/\(gb(s2)), same \(p1 === p2), sep \(p1 !== pt))")
+                expect(!inSB(sp) && gb(sp) == 0 && pp == nil,
+                       "[\(tag)] borderless sidebar button stays without platter (inSB \(inSB(sp)), gb \(gb(sp)), platter \(pp != nil))")
+                expect(!inSB(insp) && gb(insp) == 1 && pi != nil && pi !== pm,
+                       "[\(tag)] toggleInspector has standalone glass platter (gb \(gb(insp)), sep \(pi !== pm))")
+            } else {
+                expect(false, "[\(tag)] expected sidebar toolbar item viewers present (got \(Array(byID.keys).sorted()))")
+            }
+        } else {
+            if let t = byID["com.apple.SwiftUI.navigationSplitView.toggleSidebar"] {
+                let pt = platter(t)
+                expect(!inSB(t) && pt != nil && pt!.frame.height >= 30,
+                       "[\(tag)] SwiftUI toggleSidebar has glass platter (inSB \(inSB(t)), platter \(pt?.frame ?? .zero))")
+            } else {
+                expect(false, "[\(tag)] SwiftUI toggleSidebar viewer present (got \(Array(byID.keys).sorted()))")
+            }
+        }
+    }
     /// Most saturated pixel in the icon (or text) of row r (window capture, y = 0 at the top).
     func iconColor(_ img: CGImage, _ r: Int, text: Bool = false) -> NSColor? {
         guard let iv: NSView = text ? cell(r)?.textField : cell(r)?.imageView else { return nil }
@@ -1171,6 +1231,7 @@ func runSidebar() {
                 let realKey = w.isKeyWindow
                 print("[\(tag) \(name)] real key \(realKey)")
                 checkGlass("\(tag) \(name)", w, dark: dark)
+                checkSidebarToolbar("\(tag) \(name)", w, isAppKit: w === pa)
                 let img = snap(w, "\(tag)-\(name.replacingOccurrences(of: " ", with: "-"))")
                 if w === pa {
                     // Selected row text semibold (27: -[NSTableCellView _updateFont] switches to weight 0.3), other rows regular.
@@ -1868,12 +1929,296 @@ final class SegTestDelegate: NSObject, NSToolbarDelegate {
         i.view = seg
         return i
     }
-    @objc func act(_ s: Any?) { print("ACTION seg \((s as? NSSegmentedControl)?.selectedSegment ?? -1)") }
+    var onSelection: ((NSSegmentedControl) -> Void)?
+    @objc func act(_ sender: NSSegmentedControl) {
+        print("ACTION seg \(sender.selectedSegment)")
+        onSelection?(sender)
+    }
 }
 let segTestDelegate = SegTestDelegate()
 
+// Exercise action callbacks with real AppKit tracking, independent of the host application.
+func runSegmentCallbacks(_ w: NSWindow, _ inline: NSSegmentedControl) {
+    let toolbar = segTestDelegate.seg!
+    inline.target = segTestDelegate
+    inline.action = #selector(SegTestDelegate.act)
+    for control in [toolbar, inline] {
+        for i in 0..<control.segmentCount { control.setTag(100 + i, forSegment: i) }
+    }
+    enum Action: String, CaseIterable { case plain, index, tag, delayedTag, redirect }
+    var cases = [toolbar, inline].flatMap { control in Action.allCases.map { (control, $0) } }
+    func next() {
+        guard !cases.isEmpty else {
+            segTestDelegate.onSelection = nil
+            for tracking in [NSSegmentedControl.SwitchTracking.selectAny, .momentary] {
+                inline.trackingMode = tracking
+                let before = segLensDebug()
+                inline.selectedSegment = 1
+                expect(segLensDebug()["slides"] == before["slides"], "\(tracking) selection bypasses lens")
+            }
+            func finish() {
+                print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")
+                exit(bad == 0 ? 0 : 1)
+            }
+            // With the physical-button watchdog enabled, also exercise a lost stopTracking.
+            if ProcessInfo.processInfo.environment["GG_SYNTH_EVENTS"] == nil {
+                let rect = toolbar.convert(toolbar.bounds, to: nil)
+                let point = NSPoint(x: rect.minX + 25, y: rect.midY)
+                let before = segLensDebug()
+                // Hold back mouseUp until after the watchdog check, then close AppKit's tracking loop.
+                RunLoop.main.add(Timer(timeInterval: 0.85, repeats: false) { _ in
+                    let state = segLensDebug()
+                    expect(state["presses"] == (before["presses"] ?? 0) + 1, "orphaned tracking starts a lens")
+                    expect(state["active"] == 0, "missing stopTracking still releases lens")
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                    after(0.1) { finish() }
+                }, forMode: .common)
+                mouse(w, .leftMouseDown, point)
+            } else { finish() }
+            return
+        }
+        let (control, action) = cases.removeFirst()
+        let name = (control === toolbar ? "toolbar-" : "inline-") + action.rawValue
+        let other = control === toolbar ? inline : toolbar
+        let unchanged = other.selectedSegment
+        let target = control.selectedSegment == 0 ? control.segmentCount - 1 : 0
+        let rect = control.convert(control.bounds, to: nil)
+        let point = NSPoint(x: target == 0 ? rect.minX + 25 : rect.maxX - 25, y: rect.midY)
+        var calls = 0
+        let before = segLensDebug()
+        segTestDelegate.onSelection = { sender in
+            calls += 1
+            expect(sender === control && sender.selectedSegment == target, "\(name) action sees clicked segment")
+            switch action {
+            case .plain: break
+            case .index: sender.selectedSegment = target
+            case .tag, .delayedTag:
+                if action == .delayedTag { Thread.sleep(forTimeInterval: 0.11) }
+                expect(sender.selectSegment(withTag: 100 + target), "\(name) selects matching tag")
+            case .redirect: sender.selectedSegment = 1
+            }
+        }
+        let hold = action == .plain ? 0.005 : 0.03
+        RunLoop.main.add(Timer(timeInterval: hold, repeats: false) { _ in
+            if control === toolbar, let host = control.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }) {
+                let highlight = host.layer?.sublayers?.first { layer in
+                    type(of: layer) == CALayer.self && layer.backgroundColor != nil && layer.bounds.width > 4 && layer.bounds.width < rect.width - 2
+                }
+                expect((highlight?.opacity ?? 0) == 0, "\(name) no separate pressed highlight under moving lens")
+            }
+            NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+        }, forMode: .common)
+        mouse(w, .leftMouseDown, point)
+        // A detached plusL fill appeared as a solid dark patch before the first lens frame.
+        // Sample below the labels; ignore the rim by checking a whole run, not one pixel.
+        if control === toolbar && action != .redirect {
+            guard let image = snap(w, "\(name)-release") else { expect(false, "release capture"); return next() }
+            let rep = NSBitmapImageRep(cgImage: image)
+            let scale = CGFloat(image.width) / w.frame.width
+            let y = Int((w.frame.height - rect.midY + 10) * scale)
+            let row = (Int((rect.minX + 10) * scale)..<Int((rect.maxX - 10) * scale)).compactMap {
+                rep.colorAt(x: $0, y: y)?.usingColorSpace(.sRGB)?.redComponent
+            }
+            let track = row.sorted().dropFirst(row.count / 2).first ?? 0
+            let dark = row.split { $0 >= track * 0.8 }.map(\.count).max() ?? 0
+            expect(track > 0 && CGFloat(dark) < rect.height * scale / 2, "\(name) no black release patch (\(dark) px)")
+        }
+        // Inline tracking may return from mouseDown before delivering the action.
+        after(0.10) {
+            let mid = segLensDebug()
+            let moving = snap(w, "\(name)-moving")
+            if control === toolbar, let moving {
+                let rep = NSBitmapImageRep(cgImage: moving)
+                let scale = CGFloat(rep.pixelsWide) / w.frame.width
+                let y = Int((w.frame.height - rect.midY) * scale)
+                // Sample the middle of Alarms, away from rounded ends and dividers.
+                let values = (Int((rect.minX + 115) * scale)..<Int((rect.minX + 145) * scale)).compactMap {
+                    rep.colorAt(x: $0, y: y)?.usingColorSpace(.sRGB)?.redComponent
+                }
+                let contrast = (values.max() ?? 0) - (values.min() ?? 0)
+                expect(contrast > 0.1, "\(name) toolbar label stays readable while moving (contrast \(contrast))")
+            }
+            if action != .redirect {
+                // 26C5047e keeps opacity at 1 for any positive progress. A 5 ms tap
+                // already has a small lift at 100 ms; check actual presentation, not a 10% floor.
+                let overlay = control.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                let lens = overlay?.subviews.first { !$0.isHidden && $0.alphaValue == 1 && $0.layer?.opacity == 1 }
+                expect(mid["active"] == 1 && (mid["lift"] ?? 0) > 0 && lens?.window === w,
+                       "\(name) click keeps lens lifted and fully visible (\(mid["lift"] ?? -1))")
+            }
+            after(0.65) {
+                let end = segLensDebug()
+                let slides = (end["slides"] ?? -1) - (before["slides"] ?? 0)
+                expect(calls == 1 && end["presses"] == (before["presses"] ?? 0) + 1, "\(name) one action and one press")
+                expect(action == .redirect ? slides == 1 : slides == 0, "\(name) programmatic slides: \(slides)")
+                expect(control.selectedSegment == (action == .redirect ? 1 : target) && other.selectedSegment == unchanged && end["active"] == 0,
+                       "\(name) settles on requested segment without changing sibling")
+                next()
+            }
+        }
+    }
+    next()
+}
+
+func checkSegmentMaterial(_ control: NSSegmentedControl, _ phase: String) {
+    guard let overlay = control.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }),
+          let lens = overlay.subviews.first(where: { !$0.isHidden }), let root = lens.layer else {
+        expect(false, "[\(phase)] visible selection lens"); return
+    }
+    var layers: [CALayer] = []
+    visibleLayers(root, &layers)
+    let filters = layers.flatMap { $0.filters as? [NSObject] ?? [] }
+    func filter(_ type: String) -> NSObject? { filters.first { $0.value(forKey: "type") as? String == type } }
+    func number(_ f: NSObject?, _ key: String) -> Double { (f?.value(forKey: key) as? NSNumber)?.doubleValue ?? .nan }
+    guard let shape = layers.first(where: { NSStringFromClass(type(of: $0)) == "CASDFElementLayer" }) else {
+        expect(false, "[\(phase)] control SDF shape missing"); return
+    }
+    let d = min(shape.bounds.width, shape.bounds.height)
+    if ProcessInfo.processInfo.environment["GG_SEGMENT_DUMP"] == "1",
+       let host = control.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") })?.layer {
+        for layer in [host] + (host.sublayers ?? []) {
+            print("LABEL", layer, layer.frame, layer.opacity, filterDesc(layer), layer.compositingFilter ?? "none", layer.mask ?? "none" as Any)
+        }
+    }
+    let bg = filter("glassBackground"), fg = filter("glassForeground")
+    let inner = number(bg, "inputInnerRefractionAmount")
+    let amount = number(fg, "inputAberrationAmount")
+    let backdrop = layers.first { layer in layer.filters?.contains { ($0 as? NSObject) === bg } == true }
+    expect(number(backdrop, "scale") == 1, "[\(phase)] lens captures the backdrop at full scale")
+    if ProcessInfo.processInfo.environment["GG_ABI_FAKE"] == "2" {
+        // GGGlass interprets an unmarked identity face as t=0 of a disappearing regular glass.
+        let code = (bg?.value(forKey: "inputClampPreserveHue") as? NSNumber)?.int32Value ?? 0
+        typealias Decode = @convention(c) (Int32, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Bool>,
+            UnsafeMutablePointer<Bool>, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Float>) -> Bool
+        var recipe: Int32 = -1, inactive = false, dark = false, flag: Int32 = 0, tint: Float = 0
+        let library = dlopen(ProcessInfo.processInfo.environment["GG_LEGIBILITY"], RTLD_NOW)
+        let decode = library.flatMap { dlsym($0, "gg_recipe_decode") }.map { unsafeBitCast($0, to: Decode.self) }
+        expect(decode?(code, &recipe, &inactive, &dark, &flag, &tint) == true && recipe == 1 && !inactive,
+               "[\(phase)] shader honors explicit control optics via the clear family (code=\(code))")
+        if let library { dlclose(library) }
+    }
+    if ProcessInfo.processInfo.environment["GG_SEGMENT_DUMP"] == "1" {
+        for layer in layers {
+            if layer.responds(to: NSSelectorFromString("effect")), let effect = layer.value(forKey: "effect") as? NSObject {
+                print("EFFECT", NSStringFromClass(type(of: effect)), effect, layer.bounds)
+            }
+            for case let f as NSObject in layer.filters ?? [] {
+                let keys = f.value(forKey: "inputKeys") as? [String] ?? []
+                print("LENS", layer, layer.bounds, f, keys.map { "\($0)=\(f.value(forKey: $0) ?? "nil")" })
+            }
+        }
+    }
+    expect(number(bg, "inputBlurRadius") == 0, "[\(phase)] control background has no blur")
+    let fill = bg?.value(forKey: "inputFaceColorMatrixFillColor")
+    expect(number(bg, "inputFaceColorMatrixWhite") == 1 && number(bg, "inputFaceColorMatrixBlack") == 0 &&
+           number(bg, "inputFaceColorMatrixSaturation") == 1 && (fill as! CGColor?)?.alpha == 0,
+           "[\(phase)] control face stays neutral even when the window is inactive")
+    expect(abs(number(fg, "inputAberrationAngle") + .pi / 12) < 0.001 &&
+           abs(number(fg, "inputEdgeStart") + 0.2 * d) < 0.01 && number(fg, "inputEdgeEnd") == 0 &&
+           number(fg, "inputEdgeOpacityStart") == 1 && number(fg, "inputEdgeOpacityEnd") == 0,
+           "[\(phase)] control aberration angle and edges follow the SDF shape")
+    expect(filters.filter { $0.value(forKey: "type") as? String == "displacementMap" }.count == 1,
+           "[\(phase)] one control content displacement map")
+    let displacement = layers.compactMap { layer -> NSObject? in
+        guard layer.responds(to: NSSelectorFromString("effect")), let effect = layer.value(forKey: "effect") as? NSObject,
+              NSStringFromClass(type(of: effect)) == "CASDFGlassDisplacementEffect" else { return nil }
+        return effect
+    }
+    let height = number(displacement.first, "height"), mapAmount = number(filter("displacementMap"), "inputAmount")
+    expect(displacement.count == 1 && abs(height - d * 0.16) < 0.01 && abs(mapAmount + d * 0.2) < 0.01,
+           "[\(phase)] V2 control displacement (height=\(height), amount=\(mapAmount), D=\(d))")
+    expect(number(bg, "inputOuterRefractionAmount") == 0 && number(bg, "inputOuterRefractionHeight") == 0,
+           "[\(phase)] no outer refraction or inherited regular material")
+    expect(!(lens is NSGlassEffectView), "[\(phase)] selection uses control material rather than a numbered AppKit variant")
+    expect(abs(inner + 0.15 * d) < 0.01 && abs(number(bg, "inputInnerRefractionHeight") - min(0.1 * d, 20)) < 0.01,
+           "[\(phase)] control inner refraction (D=\(d), amount=\(inner))")
+    expect(abs(amount - d / 19) < 0.01 && abs(number(fg, "inputAberrationOffset") - 5 * d / 9) < 0.01,
+           "[\(phase)] control foreground aberration (amount=\(amount))")
+}
+
+func segmentNativeFaces(_ control: NSSegmentedControl) -> [CALayer] {
+    guard let host = control.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }),
+          let pill = host.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("LiftPortalEffect") })?.layer else { return [] }
+    func faces(_ layer: CALayer) -> [CALayer] {
+        let own = layer.backgroundColor != nil && layer.bounds.width > 1 && layer.bounds.height > 1 ? [layer] : []
+        return own + (layer.sublayers ?? []).flatMap(faces)
+    }
+    return faces(pill)
+}
+
+// Calendar's inbox uses a rounded, accent-colored, inset two-segment track.
+// Do not mistake its shared background for a pressed-segment highlight.
+func runSegmentedInbox() {
+    let w = NSWindow(contentRect: NSRect(x: 160, y: 260, width: 400, height: 160), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    let control = NSSegmentedControl(labels: ["New", "Replied"], trackingMode: .selectOne, target: nil, action: nil)
+    control.segmentStyle = .automatic
+    control.controlSize = .large
+    control.segmentDistribution = .fillEqually
+    control.selectedSegmentBezelColor = .systemRed
+    control.selectedSegment = 0
+    control.frame = CGRect(x: 30, y: 60, width: 188, height: 28)
+    w.contentView?.addSubview(control)
+    w.makeKeyAndOrderFront(nil)
+    var appearances: [NSAppearance.Name] = [.aqua, .darkAqua]
+    func phase() {
+        guard !appearances.isEmpty else {
+            print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed"); exit(bad == 0 ? 0 : 1)
+        }
+        let name = appearances.removeFirst()
+        w.appearance = NSAppearance(named: name)
+        after(0.5) {
+            control.layoutSubtreeIfNeeded()
+            guard let host = control.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }), let layer = host.layer else {
+                expect(false, "inbox native host is present"); return phase()
+            }
+            let tracks = (layer.sublayers ?? []).filter { type(of: $0) == CALayer.self && $0.backgroundColor != nil && $0.bounds.width > control.bounds.width * 0.75 }
+            expect(!tracks.isEmpty, "[\(name.rawValue)] native shared inset track exists")
+            // CalUIEqualWidthsSegmentedControl (measured in Calendar): control 188x28,
+            // both shared tracks at x=4, width=181. The plain SDK class has no inset.
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            for track in tracks { track.frame = CGRect(x: 4, y: 0, width: 181, height: 28) }
+            CATransaction.commit()
+            let resting = tracks.map { ($0, $0.opacity, $0.bounds) }
+            _ = snap(w, "inbox-\(name.rawValue)-rest")
+            let target = control.selectedSegment == 0 ? 1 : 0
+            let p = control.convert(CGPoint(x: target == 0 ? 45 : 145, y: 15), to: nil)
+            RunLoop.main.add(Timer(timeInterval: 0.35, repeats: false) { _ in
+                _ = snap(w, "inbox-\(name.rawValue)-hold")
+                expect((segLensDebug()["lift"] ?? 0) > 0.9, "inbox lens lifts during hold")
+                expect(resting.allSatisfy { $0.0.opacity == $0.1 && $0.0.bounds == $0.2 }, "[\(name.rawValue)] shared track survives press")
+                if let overlay = control.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") })?.layer {
+                    let portals = (overlay.sublayers ?? []).flatMap { [$0] + ($0.sublayers ?? []) }.filter { NSStringFromClass(type(of: $0)) == "CAPortalLayer" }
+                    let labels = (layer.sublayers ?? []).filter { NSStringFromClass(type(of: $0)).hasSuffix("CGDrawingLayer") }
+                    expect(!portals.isEmpty && portals.allSatisfy { portal in
+                        guard let source = portal.value(forKey: "sourceLayer") as? CALayer else { return false }
+                        return labels.contains { $0 === source }
+                    }, "inbox portals reference native label drawing layers")
+                } else { expect(false, "inbox content overlay exists") }
+                if ProcessInfo.processInfo.environment["GG_SEGMENT_DUMP"] == "1" {
+                    for l in layer.sublayers ?? [] { print("INBOX", l, l.bounds, l.opacity, l.backgroundColor as Any) }
+                }
+                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+            }, forMode: .common)
+            mouse(w, .leftMouseDown, p)
+            after(0.8) {
+                _ = snap(w, "inbox-\(name.rawValue)-landed")
+                expect(control.selectedSegment == target && segLensDebug()["active"] == 0, "inbox selection commits and animation settles")
+                expect(resting.allSatisfy { $0.0.opacity == $0.1 }, "inbox release preserves shared track")
+                phase()
+            }
+        }
+    }
+    phase()
+}
+
 func runSegmented() {
-    let w = NSWindow(contentRect: NSRect(x: 150, y: 240, width: 640, height: 220), styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+    final class SegmentWindow: NSWindow {
+        override var canBecomeKey: Bool { ProcessInfo.processInfo.environment["GG_SEGMENT_INACTIVE"] != "1" }
+    }
+    let w = SegmentWindow(contentRect: NSRect(x: 150, y: 240, width: 640, height: 220), styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
     let bg = NSView(); bg.wantsLayer = true
     w.contentView = bg
     let tb = NSToolbar(identifier: "ggseg"); tb.delegate = segTestDelegate; tb.displayMode = .iconOnly; w.toolbar = tb
@@ -1881,7 +2226,16 @@ func runSegmented() {
     st.selectedSegment = 0
     st.frame = NSRect(x: 150, y: 70, width: 340, height: 32)
     bg.addSubview(st)
-    w.makeKeyAndOrderFront(nil)
+    if w.canBecomeKey { w.makeKeyAndOrderFront(nil) } else { w.orderFront(nil) }
+    func ready(_ test: @escaping () -> Void) {
+        if w.canBecomeKey { whenKey(w, test) }
+        else { expect(!w.isKeyWindow, "inactive segmented fixture"); test() }
+    }
+    if ProcessInfo.processInfo.environment["GG_SEGMENT_CALLBACKS"] == "1" {
+        w.appearance = NSAppearance(named: .darkAqua)
+        after(0.6) { ready { runSegmentCallbacks(w, st) } }
+        return
+    }
 
     var phases: [(String, NSAppearance.Name, NSColor)] = [
         ("light", .aqua, NSColor(red: 0.90, green: 0.92, blue: 0.95, alpha: 1)),
@@ -1892,19 +2246,79 @@ func runSegmented() {
         let (pname, ap, col) = phases.removeFirst()
         w.appearance = NSAppearance(named: ap)
         bg.layer?.backgroundColor = col.cgColor
-        after(0.6) { whenKey(w) {
+        after(0.6) { ready {
             let seg = segTestDelegate.seg!
             seg.selectedSegment = 0
             let r = seg.convert(seg.bounds, to: nil)
             let p0 = NSPoint(x: r.minX + 45, y: r.midY)
             let p2 = NSPoint(x: r.minX + r.width * 0.65, y: r.midY)
-            _ = snap(w, "\(pname)-rest")
+            let resting = snap(w, "\(pname)-rest")
+            // Measure the ink in the middle of a label, away from dividers and the glass rim.
+            func ink(_ image: CGImage?, at x: CGFloat) -> Set<Int> {
+                guard let image else { return [] }
+                let rep = NSBitmapImageRep(cgImage: image)
+                let scale = CGFloat(image.width) / w.frame.width
+                let cx = Int(x * scale), cy = Int((w.frame.height - r.midY) * scale)
+                let halfWidth = Int(17 * scale), halfHeight = Int(9 * scale)
+                // Inactive window labels are dimmer. Use local contrast so the same
+                // strokes are measured whether or not the window became key.
+                var samples = [Int: CGFloat]()
+                for y in (cy - halfHeight)..<(cy + halfHeight) {
+                    for x in (cx - halfWidth)..<(cx + halfWidth) {
+                        guard let red = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent else { continue }
+                        samples[y * image.width + x] = pname == "dark" ? red : 1 - red
+                    }
+                }
+                guard let low = samples.values.min(), let high = samples.values.max(), high - low > 0.1 else { return [] }
+                return Set(samples.compactMap { $0.value > (high + low) / 2 ? $0.key : nil })
+            }
 
             // 1. Click & hold on segment 2 ("Stopwatch"): verify outer platter stays at rest (no bounce/glow fighting SegmentedLens) + lens lifts
             RunLoop.main.add(Timer(timeInterval: 0.18, repeats: false) { _ in
                 let td = toolbarDebug()
                 let sd = segLensDebug()
-                _ = snap(w, "\(pname)-click-hold")
+                let held = snap(w, "\(pname)-click-hold")
+                let original = ink(resting, at: p2.x), zoomed = ink(held, at: p2.x)
+                let outside = r.maxX - 34
+                let unchanged = ink(resting, at: outside)
+                if !original.isEmpty {
+                    expect(!zoomed.isEmpty && original.symmetricDifference(zoomed).count > original.count / 4,
+                           "[\(pname)] held lens magnifies label ink (changed \(original.symmetricDifference(zoomed).count) of \(original.count))")
+                    // Portal compositing can change an antialiased edge by one 8-bit step.
+                    // Require the same ink geometry, within 2% of edge pixels, as well as
+                    // the exact identity transform checked on every outside layer below.
+                    let edgeChanges = unchanged.symmetricDifference(ink(held, at: outside)).count
+                    expect(!unchanged.isEmpty && edgeChanges <= max(1, unchanged.count / 50),
+                           "[\(pname)] label outside the lens is unchanged (\(edgeChanges) edge pixels)")
+                } else { expect(false, "[\(pname)] reference label is visible") }
+                checkSegmentMaterial(seg, pname)
+                let faces = segmentNativeFaces(seg)
+                expect(!faces.isEmpty && faces.allSatisfy { $0.opacity == 0 },
+                       "[\(pname)] native pill drawing faces are suppressed at the portal source")
+                let overlay = seg.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                let copies = (overlay?.layer?.sublayers ?? []).filter { $0.mask != nil }
+                let scales = copies.map { $0.affineTransform().a }
+                let expected = 1 + 0.10 * (sd["lift"] ?? 0)
+                expect(scales.count == 2 * seg.segmentCount && scales.filter { $0 == 1 }.count == seg.segmentCount &&
+                       scales.filter { abs($0 - expected) < 0.001 }.count == seg.segmentCount,
+                       "[\(pname)] each label has complementary masks, only the lens zooms (\(scales), expected \(expected))")
+                // The source must counter-travel inside the moving magnifier while the display link is blocked.
+                let zoom = copies.first { $0.affineTransform().a > 1 }
+                func travel(_ layer: CALayer?) -> Double? {
+                    guard let a = layer?.animation(forKey: "gg.segmentSlide") as? CASpringAnimation,
+                          let start = a.fromValue as? NSNumber, let end = a.toValue as? NSNumber else { return nil }
+                    return end.doubleValue - start.doubleValue
+                }
+                let forward = travel(zoom), back = travel(zoom?.sublayers?.first)
+                expect(abs(forward ?? 0) > 1 && abs((forward ?? 0) + (back ?? 0)) < 0.001,
+                       "[\(pname)] magnifier tracks compositor motion without dragging the underlying text")
+                let lens = overlay?.subviews.first { !$0.isHidden }
+                if let gl = lens?.layer, let z = zoom {
+                    let lensMid = (gl.presentation() ?? gl).frame.midX
+                    let magMid = (z.presentation() ?? z).position.x
+                    expect(abs(lensMid - magMid) < 1.5,
+                           "[\(pname)] compositor glass lens stays aligned with magnifier center (lens=\(lensMid), mag=\(magMid), diff=\(lensMid - magMid))")
+                } else { expect(false, "[\(pname)] glass lens and magnifier layers present") }
                 expect(abs((td["scale"] ?? 1) - 1) < 0.001 && (td["bigGlow"] ?? 1) < 0.01,
                        "[\(pname)] .selectOne toolbar segmented platter does not bounce/flash (scale \(td["scale"] ?? -1), bigGlow \(td["bigGlow"] ?? -1))")
                 expect((sd["presses"] ?? 0) >= 1 && (sd["lift"] ?? 0) > 0.35,
@@ -1916,6 +2330,14 @@ func runSegmented() {
 
             after(0.8) {
                 let sd1 = segLensDebug()
+                let overlay = seg.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                let host = seg.subviews.first { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }
+                var remaining: [CALayer] = []
+                if let layer = overlay?.layer { visibleLayers(layer, &remaining) }
+                expect(host?.layer != nil && host?.layer?.mask == nil && !remaining.contains { NSStringFromClass(type(of: $0)) == "CAPortalLayer" },
+                       "[\(pname)] handoff removes magnification and restores native labels")
+                let faces = segmentNativeFaces(seg)
+                expect(!faces.isEmpty && faces.allSatisfy { $0.opacity > 0 }, "[\(pname)] handoff restores native pill drawing faces")
                 expect(seg.selectedSegment == 2 && (sd1["active"] ?? 1) == 0 && (sd1["lift"] ?? 1) < 0.01,
                        "[\(pname)] release commits seg 2 and settles lens to rest (sel \(seg.selectedSegment), active \(sd1["active"] ?? -1), lift \(sd1["lift"] ?? -1))")
 
@@ -1951,7 +2373,64 @@ func runSegmented() {
                         after(0.8) {
                             let sdEnd = segLensDebug()
                             expect((sdEnd["active"] ?? 1) == 0, "[\(pname)] programmatic slide settles to rest (active \(sdEnd["active"] ?? -1))")
-                            phase()
+                            // Long jump back to the first tab, with synchronous work on release.
+                            RunLoop.main.add(Timer(timeInterval: 0.08, repeats: false) { _ in
+                                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p0, modifierFlags: [], timestamp: 0,
+                                    windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                            }, forMode: .common)
+                            mouse(w, .leftMouseDown, p0)
+                            func dumpSlide(_ phase: String) {
+                                guard ProcessInfo.processInfo.environment["GG_SEGMENT_DUMP"] == "1",
+                                      let overlay = seg.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }) else { return }
+                                print("SLIDE", phase, CACurrentMediaTime(), segLensDebug())
+                                for child in overlay.subviews where !child.isHidden {
+                                    guard let layer = child.layer else { continue }
+                                    let animation = layer.animation(forKey: "gg.segmentSlide") as? CASpringAnimation
+                                    print("SLIDE", phase, layer.position, layer.presentation()?.position as Any,
+                                          animation?.fromValue as Any, animation?.toValue as Any,
+                                          animation?.beginTime as Any, animation?.duration as Any)
+                                }
+                            }
+                            // sendEvent may return inside AppKit's open transaction. Submit
+                            // pending layers before intentionally stopping this test's run loop.
+                            CATransaction.flush()
+                            dumpSlide("before")
+                            let before = snap(w, "\(pname)-busy-start")
+                            Thread.sleep(forTimeInterval: 0.11)
+                            let during = snap(w, "\(pname)-busy-end")
+                            dumpSlide("during")
+                            // A single scanline can miss a one-pixel curved rim. Compare the band
+                            // below the labels, requiring contrast at both ends of the slide.
+                            func row(_ rep: NSBitmapImageRep?, offset: CGFloat = 10) -> [CGFloat] {
+                                guard let rep else { return [] }
+                                let scale = CGFloat(rep.pixelsWide) / w.frame.width
+                                let y = Int((w.frame.height - r.midY + offset) * scale)
+                                return (Int(r.minX * scale)..<Int(r.maxX * scale)).compactMap {
+                                    rep.colorAt(x: $0, y: y)?.usingColorSpace(.sRGB)?.redComponent
+                                }
+                            }
+                            let a = before.map(NSBitmapImageRep.init(cgImage:)), b = during.map(NSBitmapImageRep.init(cgImage:))
+                            var change: CGFloat = 0, left = Int.max, right = -1
+                            for dy in stride(from: CGFloat(8), through: 16, by: 1 / w.backingScaleFactor) {
+                                for (x, pair) in zip(row(a, offset: dy), row(b, offset: dy)).enumerated() {
+                                    let delta = abs(pair.0 - pair.1)
+                                    change = max(change, delta)
+                                    if delta > 0.04 { left = min(left, x); right = max(right, x) }
+                                }
+                            }
+                            let span = right < left ? 0 : CGFloat(right - left) / w.backingScaleFactor
+                            expect(change > 0.04 && span > r.width / CGFloat(seg.segmentCount),
+                                   "[\(pname)] lens moves while main thread is busy (delta \(change), span \(span) pt)")
+                            after(0.23) {
+                                let x = Int(45 * w.backingScaleFactor)
+                                let landing = row(snap(w, "\(pname)-landing").map(NSBitmapImageRep.init(cgImage:))).dropFirst(x).first ?? -1
+                                expect(segLensDebug()["active"] == 1, "[\(pname)] sampled before handoff completes")
+                                after(0.5) {
+                                    let rest = row(snap(w, "\(pname)-landed").map(NSBitmapImageRep.init(cgImage:))).dropFirst(x).first ?? -1
+                                    expect(landing >= 0 && abs(landing - rest) < 0.055, "[\(pname)] landing matches native fill (\(landing) vs \(rest))")
+                                    phase()
+                                }
+                            }
                         }
                     }
                 }
@@ -1963,6 +2442,7 @@ func runSegmented() {
 
 switch mode {
 case "segmented": runSegmented()
+case "segmentedInbox": runSegmentedInbox()
 case "searchfield": runSearchField()
 case "glassflip": runGlassFlip()
 case "settings": runSettings()

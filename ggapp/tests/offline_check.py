@@ -234,15 +234,15 @@ def resource(build, suffix):
 
 
 def checked_imports(manifest):
-    # Reviewed 453-symbol inventory plus the 41 SystemActivities.swift additions, not regenerated during tests.
+    # Reviewed 453 symbols + 41 SystemActivities + 4 segmented material imports.
     baseline = Path(__file__).with_name("swiftui-imports.txt").read_text().splitlines()
-    assert len(baseline) == 494 and baseline == sorted(set(baseline)), "invalid reviewed SwiftUI import baseline"
+    assert len(baseline) == 498 and baseline == sorted(set(baseline)), "invalid reviewed SwiftUI import baseline"
     expected = set(baseline)
     need = set()
     for line in manifest.read_text().splitlines():
         if '"$' in line:
             need.add("_" + line.split('"')[1])
-    assert need == expected, (f"SwiftUI import baseline mismatch: expected 494 imports, found {len(need)}; "
+    assert need == expected, (f"SwiftUI import baseline mismatch: expected {len(expected)} imports, found {len(need)}; "
                               f"missing={sorted(expected - need)}; unexpected={sorted(need - expected)}")
     return need
 
@@ -265,7 +265,7 @@ def main():
     for build in builds:
         buildid = build.name.rsplit("-", 1)[1]
         images = {}
-        names = ("SwiftUI", "SwiftUICore") if "--imports-only" in sys.argv else ("SwiftUI", "SwiftUICore", "DesignLibrary", "AppKit", "QuartzCore", "UIKitCore", "ExtensionFoundation", "RunningBoardServices", "AuthKit", "HIServices", "SkyLight", "libswiftCore.dylib")
+        names = ("SwiftUI", "SwiftUICore", "DesignLibrary") if "--imports-only" in sys.argv else ("SwiftUI", "SwiftUICore", "DesignLibrary", "AppKit", "QuartzCore", "UIKitCore", "ExtensionFoundation", "RunningBoardServices", "AuthKit", "HIServices", "SkyLight", "libswiftCore.dylib")
         for name in names:
             matches = [p for p in (build / "dyld-extract").glob(f"{name}/{name}") if p.is_file()]
             if not matches:
@@ -276,6 +276,15 @@ def main():
             images[name] = Image(matches[0])
         exports = images["SwiftUI"].exports() | images["SwiftUICore"].exports()
         assert need <= exports.keys(), (buildid, sorted(need - exports.keys())[:5])
+        # SegmentedMaterial.m resolves these resilient entry points at runtime.
+        control = {"_$s13DesignLibrary21GlassMaterialProviderV" + suffix for suffix in (
+            "Ma", "13ConfigurationVMa", "13ContentEffectVMa", "7OptionsVMa",
+            "13ConfigurationV7controlAEvgZ", "13ContentEffectV5lenseAEvgZ",
+            "7OptionsV26excludeControlDisplacementAEvgZ", "13ConfigurationV7optionsAC7OptionsVvg",
+            "13ConfigurationV7optionsAC7OptionsVvs", "13ConfigurationV13contentEffectyAeC07ContentH0VF",
+            "13configurationA2C13ConfigurationV_tcfC", "7SwiftUI0dE0AAMc")}
+        missing = control - images["DesignLibrary"].exports().keys()
+        assert not missing, (buildid, "segmented control provider", sorted(missing))
         if "--imports-only" in sys.argv:
             print(f"OK  {buildid} all {len(need)} SwiftUI-related imports exported")
             total += 1

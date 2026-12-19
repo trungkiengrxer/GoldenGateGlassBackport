@@ -40,6 +40,8 @@ faultCase() {
     grep -q ' feature sidebar=on (checks passed)' $faultLog 2>/dev/null && ok "$label leaves unrelated sidebar on" || bad "$label disabled unrelated sidebar"
 }
 faultCase missing-class toolbarPress GG_FAIL_CLASS=NSToolbarPlatterView
+faultCase missing-segment-material segmentedLens GG_FAIL_SYMBOL='$s13DesignLibrary21GlassMaterialProviderV13ConfigurationV7controlAEvgZ'
+faultCase missing-segment-portal segmentedLens GG_FAIL_CLASS=CAPortalLayer
 faultCase wrong-encoding windowCorners GG_FAIL_ENCODING_CLASS=NSThemeFrame GG_FAIL_ENCODING_SELECTOR=_getCachedWindowCornerRadius
 faultCase missing-symbol flex GG_FAIL_SYMBOL='$s7SwiftUI34PlatformGlassInteractionDefinitionCMa'
 grep -q ' feature flexGlassButton=off (flex checks failed)' $t/missing-symbol/Library/Logs/GoldenGate/ggapp.log 2>/dev/null \

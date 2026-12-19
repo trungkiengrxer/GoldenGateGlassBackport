@@ -5,6 +5,8 @@ import AppKit
 let ggTrace = false
 enum GGFlexDriver { static let synthetic = true }
 func ggLog(_ s: String) {}
+func ggMakeSegmentLens() -> NSView? { nil }
+func ggSegmentMaterialSupported() -> Bool { true }
 func ggFeatureLog(_ name: String, _ on: Bool, _ reason: String) {}
 func ggCheckMethod(_ feature: String, _ cls: String, _ sel: String, _ enc: String, _ cm: Bool) -> Bool { true }
 
@@ -114,13 +116,144 @@ do {
     _ = stepModel(&m, for: 0.03)
     m.endPress(target: seg2)
     _ = stepModel(&m, for: 0.10)   // t = 0.13s, mid-glide
-    expect(m.lift.value > 0.55 && m.lensOpacity > 0.75,
+    // Release retargets the 0.25/1 spring to zero, not to a second full lift.
+    var expected = GGSpring(value: 0, velocity: 0)
+    for _ in 0..<4 { expected.step(to: 1, response: 0.25, damping: 1, dt: 1.0 / 120) }
+    for _ in 0..<12 { expected.step(to: 0, response: 0.25, damping: 1, dt: 1.0 / 120) }
+    expect(abs(m.lift.value - expected.value) < 1e-9 && m.lift.value > 0 && m.lensOpacity == 1,
            "fast 30ms click still shows lifted glass lens mid-glide (lift \(m.lift.value), op \(m.lensOpacity))")
     expect(m.liftedFrame.minX >= 0 && m.liftedFrame.maxX <= 320,
            "lifted lens stays clamped inside track bounds [0..320] (frame \(m.liftedFrame))")
     let settledFast = stepModel(&m, for: 0.45)
     expect(settledFast && !m.active && m.lift.value == 0,
            "fast click settles cleanly within ~0.55s without stuck tail (settled=\(settledFast))")
+}
+
+// DesignLibrary 26C5047e: both presentation gates test progress > 0, not a fade threshold.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg2, cornerRadius: 14)
+    _ = m.step(dt: 1.0 / 240, allowLens: true)
+    expect(m.lift.value > 0 && m.lensOpacity > 0 && m.restingOpacity == 0,
+           "first positive lift presents glass without a duplicate fill")
+    m.endPress(target: seg2)
+    _ = stepModel(&m, for: 0.09)
+    expect(m.lensOpacity > 0 && m.restingOpacity == 0, "quick release keeps a single moving face")
+}
+
+// 26C5047e SwiftUICore movementFlexRange: cursor travel is measured in points per axis.
+for (w, h, points, maximum) in [(94.0, 28.0, 2.5, 1.10), (12, 28, 2.5, 1.10), (194, 64, 2.5 + 22.5 * 27 / 33, 1.10 + 0.05 * 27 / 33), (194, 70, 25, 1.15)] {
+    var m = GGSegmentedLensModel()
+    m.snap(to: CGRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2)
+    m.lift.value = 1
+    // Composer supplies the unexpanded frame to FlexInteraction.
+    let width = m.restingFrame.width
+    let range = GGSegmentFlex.range(width, progress: min(max((min(width, h) - 37) / 33, 0), 1))
+    expect(abs(range.upperBound - min(maximum, (width + points) / width)) < 1e-9,
+           "cursor movement range uses lens width \(width), got \(range.upperBound)")
+    let over = GGSegmentFlex.softened(1, in: range)
+    expect(over > range.upperBound - 1 && over <= range.upperBound - 1 + (range.upperBound - range.lowerBound) / 3 + 1e-9,
+           "soft clamp preserves a bounded overshoot at width \(width)")
+}
+
+// A delayed callback after tab reload must not rewind the compositor's slide.
+do {
+    var delayed = GGSegmentedLensModel()
+    delayed.beginPress(from: seg0, target: seg2, cornerRadius: 14)
+    _ = stepModel(&delayed, for: 0.05)
+    delayed.endPress(target: seg2)
+    var continuous = delayed
+    _ = stepModel(&continuous, for: 0.20)
+    _ = delayed.step(dt: 0.20, allowLens: true)
+    expect(abs(delayed.centerX.value - continuous.centerX.value) < 1 && abs(delayed.lift.value - continuous.lift.value) < 0.05,
+           "200ms tab reload preserves slide and lift progress")
+}
+
+// A quick release changes the lift target even if the slide has far to go.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg2, cornerRadius: 14)
+    _ = stepModel(&m, for: 4.0 / 120)
+    let released = m.lift.value
+    m.endPress(target: seg2)
+    _ = stepModel(&m, for: 0.10)
+    expect(m.lift.value < released && m.lensOpacity == 1, "release lowers the lens while it is still sliding")
+}
+
+// 26C5047e uses signed changes in speed, so braking must be able to squeeze X and expand Y.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14)
+    _ = stepModel(&m, for: 0.10)
+    m.updateDrag(centerX: seg2.midX, width: seg2.width)
+    _ = stepModel(&m, for: 8.0 / 120)
+    m.updateDrag(centerX: seg0.midX, width: seg0.width)
+    var squeezed = false
+    for _ in 0..<90 {
+        _ = m.step(dt: 1.0 / 120, allowLens: true)
+        if m.scaleX < 1 && m.scaleY > 1 { squeezed = true }
+    }
+    expect(squeezed, "direction reversal produces horizontal compression and vertical expansion")
+}
+
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14)
+    _ = stepModel(&m, for: 1)
+    expect(abs(m.liftedFrame.width - 110) < 0.01 && abs(m.liftedFrame.height - 42) < 0.01,
+           "28pt reference height expands frame by 16 x 14 before track clipping")
+}
+
+// Reference heights include compatibility sizes. The expansion is applied once,
+// independently of how much padding the native pill already has.
+for (height, dw, dh) in [(13.0, 8.0, 6.0), (16, 10, 8), (20, 12, 10), (24, 14, 12), (36, 20, 16)] {
+    var m = GGSegmentedLensModel()
+    let rect = CGRect(x: 24, y: 12, width: 80, height: height)
+    m.beginPress(from: rect, target: rect, cornerRadius: height / 2)
+    _ = stepModel(&m, for: 1)
+    expect(abs(m.liftedFrame.width - rect.width - dw) < 0.01 && abs(m.liftedFrame.height - height - dh) < 0.01 &&
+           m.liftedFrame.midX == rect.midX && m.liftedFrame.midY == rect.midY,
+           "centered expansion at \(height) pt is \(dw) x \(dh)")
+}
+
+// Equal movement in opposite directions must have equal scale and opposite drift.
+do {
+    let size = CGSize(width: 90, height: 28)
+    var right = GGSegmentFlex(), left = GGSegmentFlex(), down = GGSegmentFlex()
+    for i in 0...6 {
+        let x = CGFloat(i * i)
+        right.step(center: CGPoint(x: x, y: 0), size: size, tracking: true, dt: 1.0 / 120)
+        left.step(center: CGPoint(x: -x, y: 0), size: size, tracking: true, dt: 1.0 / 120)
+        down.step(center: CGPoint(x: 0, y: x), size: size, tracking: true, dt: 1.0 / 120)
+    }
+    expect(right.value.x == left.value.x && right.value.y == left.value.y && right.value.z < 0 &&
+           right.value.z == -left.value.z && right.value.w == 0, "mirrored motion reverses drift but not stretch")
+    expect(down.value.x < 0 && down.value.y > 0 && down.value.z == 0 && down.value.w < 0,
+           "vertical movement drives its own scale and drift")
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg2, cornerRadius: 14)
+    _ = stepModel(&m, for: 1)
+    expect(abs(m.contentScale - 1.10) < 1e-6, "held content magnification is 1.10 independent of stretch")
+    m.reset()
+    expect(m.contentScale == 1 && m.scaleX == 1 && m.scaleY == 1, "cancellation clears magnification and flex")
+}
+
+// A fast click over a long span must fade the resting pill in smoothly on landing instead of popping 0 -> 1 in one frame.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: CGRect(x: 300, y: 4, width: 72, height: 28), cornerRadius: 14, trackWidth: 385)
+    _ = stepModel(&m, for: 0.03)
+    m.endPress(target: CGRect(x: 300, y: 4, width: 72, height: 28))
+    var prev = m.restingOpacity
+    var maxStep = 0.0
+    for _ in 0..<120 {
+        let done = m.step(dt: 1.0 / 60.0, allowLens: true)
+        let cur = done ? 1.0 : m.restingOpacity
+        maxStep = max(maxStep, abs(cur - prev))
+        prev = cur
+        if done { break }
+    }
+    expect(maxStep < 0.35, "fast click landing fades resting pill without a single-frame pop (maxStep \(maxStep))")
 }
 
 print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")
