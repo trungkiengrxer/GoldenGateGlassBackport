@@ -42,6 +42,7 @@ static const char kFilteredArrayKeys[64] = {0};
 @interface GGFilteredArrayCache : NSObject {
 @public
     xpc_object_t filtered;
+    pid_t hostPID;
     uint64_t rxMeta;
     uint64_t rxSlots[GG_AIRDROP_RX_SLOT_COUNT];
     GGFilteredArrayCache *next;
@@ -61,6 +62,13 @@ typedef struct {
     uint64_t meta;
     uint64_t slots[GG_AIRDROP_RX_SLOT_COUNT];
 } GGAirDropRxSnapshot;
+
+typedef struct {
+    pid_t hostPID;
+    uint32_t mask;
+    GGAirDropRxSnapshot rx;
+    GGAirDropRxCorrMode rxMode;
+} GGReplacementSnapshot;
 
 typedef struct {
     BOOL ambiguous;
@@ -344,24 +352,9 @@ static uint32_t liveReplacementState(pid_t *outPID) {
     return mask;
 }
 
-static uint32_t airDropReceiveBitForIdentifier(NSString *ident) {
-    pid_t ccPID = 0;
-    uint32_t mask = liveReplacementState(&ccPID);
-    if ((mask & 32) == 0 || ccPID <= 0) return 0;
-    GGAirDropRxSnapshot snap = readAirDropRxSnapshot();
-    GGAirDropRxCorrMode mode = airDropRxModeForHostPID(ccPID, &snap);
-    if (mode == GGAirDropRxCorrLegacy) return 32;
-    if (mode == GGAirDropRxCorrPreserveAll) return 0;
-    uint64_t tag = ggAirDropTransferTag(ident);
-    if (tag == 0) return 0;
-    uint32_t count = (uint32_t)(snap.meta & 0xFFFFULL);
-    for (uint32_t i = 0; i < count && i < GG_AIRDROP_RX_SLOT_COUNT; i++) {
-        if (snap.slots[i] != 0 && snap.slots[i] == tag) return 32;
-    }
-    return 0;
-}
-
-static uint32_t rawReplacementMask(void) {
+static GGReplacementSnapshot captureReplacementSnapshot(void) {
+    GGReplacementSnapshot snap;
+    memset(&snap, 0, sizeof snap);
     pid_t pid = 0;
     uint32_t mask = liveReplacementState(&pid);
     if (!mask) {
@@ -369,12 +362,15 @@ static uint32_t rawReplacementMask(void) {
         gLastHostPID = 0;
         memset(gAmbiguousState, 0, sizeof gAmbiguousState);
         os_unfair_lock_unlock(&gLock);
-        return 0;
+        return snap;
     }
+    snap.hostPID = pid;
+    snap.mask = mask;
     BOOL clearAirDropRxAmbiguity = NO;
     if (mask & 32) {
-        GGAirDropRxSnapshot snap = readAirDropRxSnapshot();
-        if (airDropRxModeForHostPID(pid, &snap) == GGAirDropRxCorrAuthoritative) {
+        snap.rx = readAirDropRxSnapshot();
+        snap.rxMode = airDropRxModeForHostPID(pid, &snap.rx);
+        if (snap.rxMode == GGAirDropRxCorrAuthoritative) {
             clearAirDropRxAmbiguity = YES;
         }
     }
@@ -393,7 +389,39 @@ static uint32_t rawReplacementMask(void) {
         memset(&gAmbiguousState[5], 0, sizeof gAmbiguousState[5]);
     }
     os_unfair_lock_unlock(&gLock);
-    return mask;
+    return snap;
+}
+
+static uint32_t airDropReceiveBitForIdentifierInSnapshot(NSString *ident, const GGReplacementSnapshot *snap) {
+    if (!snap || (snap->mask & 32) == 0 || snap->hostPID <= 0) return 0;
+    if (snap->rxMode == GGAirDropRxCorrLegacy) return 32;
+    if (snap->rxMode == GGAirDropRxCorrPreserveAll) return 0;
+    uint64_t tag = ggAirDropTransferTag(ident);
+    if (tag == 0) return 0;
+    uint32_t count = (uint32_t)(snap->rx.meta & 0xFFFFULL);
+    for (uint32_t i = 0; i < count && i < GG_AIRDROP_RX_SLOT_COUNT; i++) {
+        if (snap->rx.slots[i] != 0 && snap->rx.slots[i] == tag) return 32;
+    }
+    return 0;
+}
+
+static uint32_t airDropReceiveBitForIdentifier(NSString *ident) {
+    GGReplacementSnapshot snap = captureReplacementSnapshot();
+    return airDropReceiveBitForIdentifierInSnapshot(ident, &snap);
+}
+
+static uint32_t rawReplacementMask(void) {
+    return captureReplacementSnapshot().mask;
+}
+
+static BOOL hasReplacementInSnapshot(uint32_t bit, const GGReplacementSnapshot *snap) {
+    if (!bit || !snap || (snap->mask & bit) == 0) return NO;
+    int idx = bitIndexForSingleBit(bit);
+    if (idx < 0) return NO;
+    os_unfair_lock_lock(&gLock);
+    BOOL ambiguous = gAmbiguousState[idx].ambiguous;
+    os_unfair_lock_unlock(&gLock);
+    return !ambiguous;
 }
 
 static uint32_t replacementMask(void) {
@@ -415,10 +443,9 @@ static BOOL hasReplacement(uint32_t bit) {
 // Returns YES when bit is unambiguously replaced by a live Island host.
 // When bit is currently ambiguous, records uuid into gAmbiguousState so removing
 // an earlier UUID cannot prematurely clear ambiguity while this alert remains active.
-static BOOL hasUnambiguousReplacementForLiveUUID(uint32_t bit, const uint8_t uuid[16]) {
-    if (!bit) return NO;
-    uint32_t rawMask = rawReplacementMask();
-    if ((rawMask & bit) == 0) return NO;
+static BOOL hasUnambiguousReplacementForLiveUUID(uint32_t bit, const uint8_t uuid[16],
+                                                 const GGReplacementSnapshot *snap) {
+    if (!bit || !snap || (snap->mask & bit) == 0) return NO;
     int idx = bitIndexForSingleBit(bit);
     if (idx < 0) return NO;
     BOOL allowed = YES;
@@ -522,7 +549,9 @@ static NSString *xpcSoundName(void *reqDict, GGXpcDictGetValueFn origFn) {
     return nil;
 }
 
-static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetValueFn origFn) {
+static uint32_t xpcReplacementBit(void *recordDict, void *reqDict,
+                                  const GGReplacementSnapshot *snap,
+                                  GGXpcDictGetValueFn origFn) {
     NSString *category = xpcString(reqDict, "cate", origFn);
     NSString *app = xpcString(recordDict, "app", origFn);
     if (isMobileTimerCategory(category)) return app.length ? clockBit(category, app) : 0;
@@ -540,7 +569,7 @@ static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetV
     NSString *title = xpcString(reqDict, "titl", origFn);
     if (safeBool(info[@"__airdrop__"]) || [title isEqualToString:@"AirDrop"] ||
         isAirDropSoundName(xpcSoundName(reqDict, origFn))) {
-        return airDropReceiveBitForIdentifier(ident);
+        return airDropReceiveBitForIdentifierInSnapshot(ident, snap);
     }
     return 0;
 }
@@ -579,8 +608,11 @@ typedef struct {
     uint8_t uuids[GG_AMBIGUOUS_UUID_CAP][16];
 } GGArrayBitScan;
 
-static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count, uint32_t mask,
-                                               BOOL airDropRxAuthoritative, GGXpcDictGetValueFn origFn) {
+static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count,
+                                               const GGReplacementSnapshot *snap,
+                                               GGXpcDictGetValueFn origFn) {
+    uint32_t mask = snap->mask;
+    BOOL airDropRxAuthoritative = (snap->rxMode == GGAirDropRxCorrAuthoritative);
     GGArrayBitScan scan[GG_REPLACEMENT_BIT_COUNT];
     memset(scan, 0, sizeof scan);
     NSMutableSet<NSString *> *scanIdens[GG_REPLACEMENT_BIT_COUNT] = {nil};
@@ -594,7 +626,7 @@ static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count, u
         if (!req || xpc_get_type((__bridge xpc_object_t)req) != XPC_TYPE_DICTIONARY) continue;
         hasRecord = YES;
 
-        uint32_t bit = xpcReplacementBit(elemPtr, req, origFn);
+        uint32_t bit = xpcReplacementBit(elemPtr, req, snap, origFn);
         if ((mask & bit) == 0) continue;
         int idx = bitIndexForSingleBit(bit);
         if (idx < 0) continue;
@@ -671,11 +703,12 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         NSNumber *bit = objc_getAssociatedObject((__bridge id)xdict, &kHideAlertContentKey);
         if (bit) {
             uint32_t b = bit.unsignedIntValue;
-            if (hasReplacement(b)) {
+            GGReplacementSnapshot snap = captureReplacementSnapshot();
+            if (hasReplacementInSnapshot(b, &snap)) {
                 if (b != 32) return NULL;
                 BOOL match = NO;
                 @autoreleasepool {
-                    match = (airDropReceiveBitForIdentifier(xpcString(xdict, "iden", origFn)) == 32);
+                    match = (airDropReceiveBitForIdentifierInSnapshot(xpcString(xdict, "iden", origFn), &snap) == 32);
                 }
                 if (match) return NULL;
             }
@@ -693,11 +726,13 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         }
         const uint8_t *uuidBytes = (const uint8_t *)xpc_data_get_bytes_ptr((__bridge xpc_object_t)uuidVal);
         if (!uuidBytes) return val;
+        GGReplacementSnapshot snap = captureReplacementSnapshot();
+        if (!snap.mask) return val;
         uint32_t bit;
         @autoreleasepool {
-            bit = xpcReplacementBit(xdict, val, origFn);
+            bit = xpcReplacementBit(xdict, val, &snap, origFn);
         }
-        if (!hasUnambiguousReplacementForLiveUUID(bit, uuidBytes)) return val;
+        if (!hasUnambiguousReplacementForLiveUUID(bit, uuidBytes, &snap)) return val;
 
         void *sound = origFn(val, "soun");
         if (!sound) return NULL; // A silent update must not consume the first audible delivery.
@@ -712,37 +747,32 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         xpc_object_t arr = (__bridge xpc_object_t)val;
         size_t count = xpc_array_get_count(arr);
         if (count == 0) return val;
-        uint32_t mask = rawReplacementMask();
-        if (!mask) return val;
+        GGReplacementSnapshot snap = captureReplacementSnapshot();
+        if (!snap.mask) return val;
         if (strcmp(key, "uuids") == 0) {
             reconcileRemovedUUIDsArray(arr, count);
             return val;
         }
-        const void *cacheKey = &kFilteredArrayKeys[mask];
-        uint64_t rxCacheMeta = 0;
+        const void *cacheKey = &kFilteredArrayKeys[snap.mask];
+        pid_t cacheHostPID = (snap.mask & 32) ? snap.hostPID : 0;
+        uint64_t rxCacheMeta = ((snap.mask & 32) && snap.rx.valid) ? snap.rx.meta : 0;
         uint64_t rxCacheSlots[GG_AIRDROP_RX_SLOT_COUNT] = {0};
-        BOOL airDropRxAuthoritative = NO;
-        if (mask & 32) {
-            pid_t ccPID = 0;
-            (void)liveReplacementState(&ccPID);
-            GGAirDropRxSnapshot rxSnap = readAirDropRxSnapshot();
-            if (rxSnap.valid) {
-                rxCacheMeta = rxSnap.meta;
-                memcpy(rxCacheSlots, rxSnap.slots, sizeof rxCacheSlots);
-                airDropRxAuthoritative = (airDropRxModeForHostPID(ccPID, &rxSnap) == GGAirDropRxCorrAuthoritative);
-            }
+        if ((snap.mask & 32) && snap.rx.valid) {
+            memcpy(rxCacheSlots, snap.rx.slots, sizeof rxCacheSlots);
         }
         @synchronized ((id)arr) {
             for (GGFilteredArrayCache *node = objc_getAssociatedObject((id)arr, cacheKey); node; node = node->next) {
-                if (node->rxMeta == rxCacheMeta && memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
+                if (node->hostPID == cacheHostPID &&
+                    node->rxMeta == rxCacheMeta &&
+                    memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
                     return (__bridge void *)node->filtered;
                 }
             }
         }
 
         @autoreleasepool {
-            uint32_t ambiguousInArr = scanAndReconcileArrayAmbiguity(arr, count, mask, airDropRxAuthoritative, origFn);
-            uint32_t filterMask = mask & ~ambiguousInArr;
+            uint32_t ambiguousInArr = scanAndReconcileArrayAmbiguity(arr, count, &snap, origFn);
+            uint32_t filterMask = snap.mask & ~ambiguousInArr;
             if (!filterMask) return val;
 
             xpc_object_t filtered = nil;
@@ -751,7 +781,7 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
                 void *elemPtr = (__bridge void *)elem;
                 void *req = elem && xpc_get_type(elem) == XPC_TYPE_DICTIONARY ? origFn(elemPtr, "req") : NULL;
                 if (req && xpc_get_type((__bridge xpc_object_t)req) == XPC_TYPE_DICTIONARY &&
-                    (filterMask & xpcReplacementBit(elemPtr, req, origFn))) {
+                    (filterMask & xpcReplacementBit(elemPtr, req, &snap, origFn))) {
                     if (!filtered) {
                         filtered = xpc_array_create(NULL, 0);
                         for (size_t j = 0; j < i; j++) xpc_array_append_value(filtered, xpc_array_get_value(arr, j));
@@ -765,12 +795,15 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
             @synchronized ((id)arr) {
                 GGFilteredArrayCache *head = objc_getAssociatedObject((id)arr, cacheKey);
                 for (GGFilteredArrayCache *node = head; node; node = node->next) {
-                    if (node->rxMeta == rxCacheMeta && memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
+                    if (node->hostPID == cacheHostPID &&
+                        node->rxMeta == rxCacheMeta &&
+                        memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
                         return (__bridge void *)node->filtered;
                     }
                 }
                 GGFilteredArrayCache *entry = [GGFilteredArrayCache new];
                 entry->filtered = filtered;
+                entry->hostPID = cacheHostPID;
                 entry->rxMeta = rxCacheMeta;
                 memcpy(entry->rxSlots, rxCacheSlots, sizeof rxCacheSlots);
                 entry->next = head;

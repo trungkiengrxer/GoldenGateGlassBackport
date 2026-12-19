@@ -92,6 +92,46 @@ static void *rawXpcGetValue(void *xdict, const char *key) {
     return (__bridge void *)xpc_dictionary_get_value((__bridge xpc_object_t)xdict, key);
 }
 
+typedef struct {
+    BOOL armed;
+    BOOL fired;
+    int triggerOnReqCall;
+    int reqCallCount;
+    BOOL mutateNotifyToken;
+    int notifyToken;
+    uint64_t nextNotifyState;
+    int metaToken;
+    uint64_t nextMetaState;
+    int slot0Token;
+    uint64_t nextSlot0State;
+    int slot1Token;
+    uint64_t nextSlot1State;
+} GGArrayMutationHook;
+
+static GGArrayMutationHook gArrayMutationHook;
+
+static void *mutatingArrayOrigFn(void *xdict, const char *key) {
+    if (gArrayMutationHook.armed && !gArrayMutationHook.fired && key && strcmp(key, "req") == 0) {
+        gArrayMutationHook.reqCallCount++;
+        if (gArrayMutationHook.reqCallCount == gArrayMutationHook.triggerOnReqCall) {
+            gArrayMutationHook.fired = YES;
+            if (gArrayMutationHook.mutateNotifyToken && gArrayMutationHook.notifyToken != NOTIFY_TOKEN_INVALID) {
+                notify_set_state(gArrayMutationHook.notifyToken, gArrayMutationHook.nextNotifyState);
+            }
+            if (gArrayMutationHook.slot0Token != NOTIFY_TOKEN_INVALID) {
+                notify_set_state(gArrayMutationHook.slot0Token, gArrayMutationHook.nextSlot0State);
+            }
+            if (gArrayMutationHook.slot1Token != NOTIFY_TOKEN_INVALID) {
+                notify_set_state(gArrayMutationHook.slot1Token, gArrayMutationHook.nextSlot1State);
+            }
+            if (gArrayMutationHook.metaToken != NOTIFY_TOKEN_INVALID) {
+                notify_set_state(gArrayMutationHook.metaToken, gArrayMutationHook.nextMetaState);
+            }
+        }
+    }
+    return rawXpcGetValue(xdict, key);
+}
+
 static xpc_object_t makeXPCRecord(uint8_t uuidTag, const char *app, const char *cate, const char *iden,
                                   const char *title, const char *body, NSDictionary *userInfo,
                                   const char *soundName, BOOL includeSoundDict) {
@@ -993,6 +1033,109 @@ int main(int argc, const char **argv) {
                xpc_array_get_value(corrArrOut2, 0) == corrMatchSilent &&
                xpc_array_get_value(corrArrOut2, 1) == corrOther,
                @"xpc.airDropRxRestoreArrayCacheTracksSlotChanges");
+
+        // Single-snapshot array filtering (TOCTOU regression): mutating rx slots mid-array-scan must not
+        // produce torn filter decisions or poison GGFilteredArrayCache for the initial snapshot.
+        notify_set_state(token, owner | 32);
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxSlotToks[1], 0);
+        notify_set_state(rxMetaTok, owner | 1);
+        xpc_object_t toctouMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t toctouArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(toctouArr, corrMatchSilent);
+        xpc_array_append_value(toctouArr, corrOther);
+        xpc_array_append_value(toctouArr, corrUnmatched3);
+        xpc_dictionary_set_value(toctouMsg, "n", toctouArr);
+        memset(&gArrayMutationHook, 0, sizeof gArrayMutationHook);
+        gArrayMutationHook.armed = YES;
+        gArrayMutationHook.triggerOnReqCall = 2; // Fire mid-scan before filter loop runs.
+        gArrayMutationHook.metaToken = rxMetaTok;
+        gArrayMutationHook.nextMetaState = owner | 1;
+        gArrayMutationHook.slot0Token = rxSlotToks[0];
+        gArrayMutationHook.nextSlot0State = rxTag2;
+        gArrayMutationHook.slot1Token = rxSlotToks[1];
+        gArrayMutationHook.nextSlot1State = 0;
+        xpc_object_t toctouOut1 = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouMsg, "n", mutatingArrayOrigFn);
+        gArrayMutationHook.armed = NO;
+        // Now state is rxTag2: subsequent call must miss the rxTag1 cache and filter corrOther instead.
+        xpc_object_t toctouOut2 = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouMsg, "n", rawXpcGetValue);
+        // Restore rxTag1: cache hit must still return the unpoisoned [corrOther, corrUnmatched3] result.
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, owner | 1);
+        xpc_object_t toctouOut1Cached = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouMsg, "n", rawXpcGetValue);
+        expect(gArrayMutationHook.fired &&
+               toctouOut1 != NULL && xpc_array_get_count(toctouOut1) == 2 &&
+               xpc_array_get_value(toctouOut1, 0) == corrOther &&
+               xpc_array_get_value(toctouOut1, 1) == corrUnmatched3 &&
+               toctouOut2 != NULL && xpc_array_get_count(toctouOut2) == 2 &&
+               xpc_array_get_value(toctouOut2, 0) == corrMatchSilent &&
+               xpc_array_get_value(toctouOut2, 1) == corrUnmatched3 &&
+               toctouOut1Cached == toctouOut1,
+               @"xpc.airDropRxArraySingleSnapshotPreventsMidScanTOCTOU");
+
+        // Mid-scan transition from Legacy (ambiguous 2 AirDrops) to Authoritative (rxTag1) must complete
+        // the in-flight call consistently under the initial Legacy snapshot (preserving both), then filter
+        // authoritatively on the next call.
+        notify_set_state(token, owner | 32);
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, 0);
+        xpc_object_t toctouModeMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t toctouModeArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(toctouModeArr, corrMatchSilent);
+        xpc_array_append_value(toctouModeArr, corrOther);
+        xpc_dictionary_set_value(toctouModeMsg, "n", toctouModeArr);
+        memset(&gArrayMutationHook, 0, sizeof gArrayMutationHook);
+        gArrayMutationHook.armed = YES;
+        gArrayMutationHook.triggerOnReqCall = 2;
+        gArrayMutationHook.metaToken = rxMetaTok;
+        gArrayMutationHook.nextMetaState = owner | 1;
+        gArrayMutationHook.slot0Token = rxSlotToks[0];
+        gArrayMutationHook.nextSlot0State = rxTag1;
+        gArrayMutationHook.slot1Token = NOTIFY_TOKEN_INVALID;
+        void *toctouModeOut1 = gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouModeMsg, "n", mutatingArrayOrigFn);
+        gArrayMutationHook.armed = NO;
+        xpc_object_t toctouModeOut2 = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouModeMsg, "n", rawXpcGetValue);
+        expect(gArrayMutationHook.fired &&
+               toctouModeOut1 == (__bridge void *)toctouModeArr &&
+               toctouModeOut2 != NULL && xpc_array_get_count(toctouModeOut2) == 1 &&
+               xpc_array_get_value(toctouModeOut2, 0) == corrOther,
+               @"xpc.airDropRxArraySingleSnapshotPreventsModeFlipTOCTOU");
+
+        // Mid-scan host replacement drop (token -> 0) must still finish the in-flight array under its
+        // captured snapshot, while the next call observes token == 0 and returns the original array.
+        notify_set_state(token, owner | 32);
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, owner | 1);
+        xpc_object_t toctouDropMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t toctouDropArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(toctouDropArr, corrMatchSilent);
+        xpc_array_append_value(toctouDropArr, corrOther);
+        xpc_dictionary_set_value(toctouDropMsg, "n", toctouDropArr);
+        memset(&gArrayMutationHook, 0, sizeof gArrayMutationHook);
+        gArrayMutationHook.armed = YES;
+        gArrayMutationHook.triggerOnReqCall = 2;
+        gArrayMutationHook.mutateNotifyToken = YES;
+        gArrayMutationHook.notifyToken = token;
+        gArrayMutationHook.nextNotifyState = 0;
+        gArrayMutationHook.metaToken = NOTIFY_TOKEN_INVALID;
+        gArrayMutationHook.slot0Token = NOTIFY_TOKEN_INVALID;
+        gArrayMutationHook.slot1Token = NOTIFY_TOKEN_INVALID;
+        xpc_object_t toctouDropOut1 = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouDropMsg, "n", mutatingArrayOrigFn);
+        gArrayMutationHook.armed = NO;
+        void *toctouDropOut2 = gg_notification_suppression_filter_xpc(
+            (__bridge void *)toctouDropMsg, "n", rawXpcGetValue);
+        expect(gArrayMutationHook.fired &&
+               toctouDropOut1 != NULL && xpc_array_get_count(toctouDropOut1) == 1 &&
+               xpc_array_get_value(toctouDropOut1, 0) == corrOther &&
+               toctouDropOut2 == (__bridge void *)toctouDropArr,
+               @"xpc.airDropRxArraySingleSnapshotPreventsHostDropTOCTOU");
+        notify_set_state(token, owner | 32);
 
         // overflow == 1 -> FAILS OPEN (preserved even if slot 0 still holds a matching tag).
         notify_set_state(rxSlotToks[0], rxTag1);
