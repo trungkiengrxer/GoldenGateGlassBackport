@@ -383,5 +383,42 @@ do {
     expect(!done && m.active, "step(canSettle: false) never resets or clears active while external compositor lift owns settlement (done=\(done), active=\(m.active))")
 }
 
+// Regression (27.3 0x19612f41c & 0x196130204): restingOpacity + lensOpacity stays 1.0 continuously from t=0
+// across far-segment press, fast 30ms click release, and mid-flight press interruption (pill never disappears).
+do {
+    let segFar = CGRect(x: 309, y: 4, width: 72, height: 28)
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    var maxErr = abs(m.restingOpacity + m.lensOpacity - 1.0)
+    var minSum = m.restingOpacity + m.lensOpacity
+    for _ in 0..<42 { // 0.35s press at 120 Hz
+        _ = m.step(dt: 1.0 / 120.0, allowLens: true)
+        let s = m.restingOpacity + m.lensOpacity
+        maxErr = max(maxErr, abs(s - 1.0))
+        minSum = min(minSum, s)
+    }
+    expect(maxErr < 1e-9 && minSum > 0.999999,
+           "far-segment press maintains continuous restingOpacity+lensOpacity==1 (maxErr=\(maxErr))")
+
+    // Fast 30ms click release + mid-flight re-press interruption.
+    var fast = GGSegmentedLensModel()
+    fast.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    for _ in 0..<4 {
+        _ = fast.step(dt: 1.0 / 120.0, allowLens: true)
+        maxErr = max(maxErr, abs(fast.restingOpacity + fast.lensOpacity - 1.0))
+    }
+    fast.endPress(target: segFar)
+    for _ in 0..<10 {
+        _ = fast.step(dt: 1.0 / 120.0, allowLens: true)
+        maxErr = max(maxErr, abs(fast.restingOpacity + fast.lensOpacity - 1.0))
+    }
+    fast.beginPress(from: segFar, target: seg0, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    for _ in 0..<60 {
+        _ = fast.step(dt: 1.0 / 120.0, allowLens: true)
+        maxErr = max(maxErr, abs(fast.restingOpacity + fast.lensOpacity - 1.0))
+    }
+    expect(maxErr < 1e-9, "fast 30ms release and mid-flight re-press preserve restingOpacity+lensOpacity==1 (maxErr=\(maxErr))")
+}
+
 print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")
 exit(bad == 0 ? 0 : 1)

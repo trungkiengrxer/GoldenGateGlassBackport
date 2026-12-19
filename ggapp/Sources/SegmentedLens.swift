@@ -338,44 +338,75 @@ private struct GGActiveSlide {
         return exp(-Self.omega * dt) * (v0 - Self.omega * (v0 + Self.omega * d0) * dt)
     }
 
-    func animation(inverted: Bool = false) -> CASpringAnimation {
+    func width(at now: CFTimeInterval) -> Double {
+        let dt = now - beginTime
+        let dw0 = fromW - toW
+        guard dt > 0 else { return fromW }
+        guard dt < duration else { return toW }
+        return max(1, toW + exp(-Self.omega * dt) * (dw0 + (vw0 + Self.omega * dw0) * dt))
+    }
+
+    func widthVelocity(at now: CFTimeInterval) -> Double {
+        let dt = now - beginTime
+        let dw0 = fromW - toW
+        guard dt > 0 else { return vw0 }
+        guard dt < duration else { return 0 }
+        return exp(-Self.omega * dt) * (vw0 - Self.omega * (vw0 + Self.omega * dw0) * dt)
+    }
+
+    func animation(inverted: Bool = false, anchorOffsetFactor: Double = 0) -> CASpringAnimation? {
+        let dw0 = fromW - toW
+        let d0Adj = d0 - anchorOffsetFactor * dw0
+        let v0Adj = v0 - anchorOffsetFactor * vw0
+        let safeD0: Double
+        if abs(d0Adj) >= 1e-3 {
+            safeD0 = d0Adj
+        } else if abs(v0Adj) >= 0.5 {
+            safeD0 = v0Adj > 0 ? -1e-3 : 1e-3
+        } else {
+            return nil
+        }
         let spring = CASpringAnimation(keyPath: "position.x")
         spring.isAdditive = true
         spring.mass = 1
         spring.stiffness = Self.omega * Self.omega
         spring.damping = 2 * Self.omega * GGSegmentedLensParams.slideDamping
-        spring.fromValue = inverted ? -d0 : d0
+        spring.fromValue = inverted ? -safeD0 : safeD0
         spring.toValue = 0
-        spring.initialVelocity = v0 / (-d0)
-        spring.duration = duration
+        spring.initialVelocity = v0Adj / (-safeD0)
+        spring.duration = anchorOffsetFactor == 0 ? duration : max(duration, spring.settlingDuration)
         spring.beginTime = beginTime
         spring.fillMode = .backwards
         return spring
     }
 
-    func scaleXAnimation(destWidth: Double) -> CASpringAnimation? {
-        guard destWidth > 1 else { return nil }
-        let dScale = (fromW - toW) / destWidth
-        guard abs(dScale) > 0.01 else { return nil }
-        let vScale = vw0 / destWidth
+    func scaleXAnimation(nativeWidth: Double) -> CASpringAnimation? {
+        guard nativeWidth > 1 else { return nil }
+        let scaleFrom = fromW / nativeWidth
+        let scaleTo = toW / nativeWidth
+        let delta = scaleTo - scaleFrom
+        guard abs(delta) > 0.01 else { return nil }
         let spring = CASpringAnimation(keyPath: "transform.scale.x")
-        spring.isAdditive = true
+        spring.isAdditive = false
         spring.mass = 1
         spring.stiffness = Self.omega * Self.omega
         spring.damping = 2 * Self.omega * GGSegmentedLensParams.slideDamping
-        spring.fromValue = dScale
-        spring.toValue = 0
-        spring.initialVelocity = vScale / (-dScale)
+        spring.fromValue = scaleFrom
+        spring.toValue = scaleTo
+        spring.initialVelocity = (vw0 / nativeWidth) / delta
         spring.duration = max(duration, spring.settlingDuration)
         spring.beginTime = beginTime
-        spring.fillMode = .backwards
+        spring.fillMode = .both
+        spring.isRemovedOnCompletion = false
         return spring
     }
 }
 
-// Additive compositor spring matching GGSegmentedLensParams.liftResponse / liftDamping (0.25 / 1.0).
-// Runs lens opacity fade-out on WindowServer across synchronous app tab-reload blocks on mouse-up.
+// Bidirectional additive compositor spring matching GGSegmentedLensParams.liftResponse / liftDamping (0.25 / 1.0).
+// Runs glass-lens / resting-pill opacity crossfade on WindowServer across both press (0 -> 1) and release (lift -> 0),
+// so the pill never disappears at t=0 or stalls across synchronous app tab-reload blocks.
 private struct GGActiveLift {
+    let to: Double
     let d0: Double
     let v0: Double
     let beginTime: CFTimeInterval
@@ -383,21 +414,26 @@ private struct GGActiveLift {
 
     static let omega = 2 * Double.pi / GGSegmentedLensParams.liftResponse
 
-    static func make(from value: Double, velocity: Double, beginTime: CFTimeInterval) -> GGActiveLift? {
-        guard value > 0.008 else { return nil }
+    static func make(from value: Double, to target: Double, velocity: Double, beginTime: CFTimeInterval) -> GGActiveLift? {
+        let d0 = value - target
+        guard abs(d0) > 0.008 || (abs(d0) >= 1e-4 && abs(velocity) >= 0.10) else { return nil }
         let probe = CASpringAnimation(keyPath: "opacity")
         probe.mass = 1
         probe.stiffness = omega * omega
         probe.damping = 2 * omega * GGSegmentedLensParams.liftDamping
-        probe.initialVelocity = velocity / (-value)
-        return GGActiveLift(d0: value, v0: velocity, beginTime: beginTime, duration: probe.settlingDuration)
+        probe.initialVelocity = velocity / (-d0)
+        return GGActiveLift(to: target, d0: d0, v0: velocity, beginTime: beginTime, duration: probe.settlingDuration)
     }
 
-    func value(at now: CFTimeInterval) -> Double {
+    func offset(at now: CFTimeInterval) -> Double {
         let dt = now - beginTime
         guard dt > 0 else { return d0 }
         guard dt < duration else { return 0 }
-        return max(0, min(1, exp(-Self.omega * dt) * (d0 + (v0 + Self.omega * d0) * dt)))
+        return exp(-Self.omega * dt) * (d0 + (v0 + Self.omega * d0) * dt)
+    }
+
+    func value(at now: CFTimeInterval) -> Double {
+        max(0, min(1, to + offset(at: now)))
     }
 
     func velocity(at now: CFTimeInterval) -> Double {
@@ -495,8 +531,8 @@ private final class GGSegmentContent {
     func slide(_ active: GGActiveSlide?) {
         for layer in [cutout, capsule] {
             layer.removeAnimation(forKey: "gg.segmentSlide")
-            if let active {
-                layer.add(active.animation(), forKey: "gg.segmentSlide")
+            if let anim = active?.animation() {
+                layer.add(anim, forKey: "gg.segmentSlide")
             }
         }
     }
@@ -816,42 +852,102 @@ final class GGSegmentedLensOverlay: NSView {
         }
     }
 
-    // Slide and crossfade ONLY the native LiftPortalEffect pill already positioned at the committed destination,
-    // keeping it directly underneath the dissolving glass lens (no early destination ghost, exact native blend).
-    private func applyLandingInTransaction(_ rOp: Float, rf: CGRect) {
-        guard !model.pressed, let ctrlLayer = control?.layer else { return }
-        for face in allNativePillFaces() {
-            let center = CGPoint(x: face.bounds.midX, y: face.bounds.midY)
-            let faceMidX = Double(face.convert(center, to: ctrlLayer).x)
-            guard abs(faceMidX - model.targetCenterX) < 12 else {
-                face.removeAnimation(forKey: "gg.segmentSlide")
-                face.removeAnimation(forKey: "gg.segmentScaleX")
-                face.removeAnimation(forKey: "gg.segmentLift")
-                face.transform = CATransform3DIdentity
-                face.opacity = 0
-                continue
-            }
-            let baseOp = hiddenNativeLayers.object(forKey: face)?.floatValue ?? 1
-            if let liftAnim = activeLift {
-                face.opacity = baseOp
-                if face.animation(forKey: "gg.segmentLift") == nil {
-                    face.add(liftAnim.animation(scale: -Double(baseOp)), forKey: "gg.segmentLift")
+    private func nativeFaceMidX(_ face: CALayer, in ctrlLayer: CALayer) -> Double {
+        let ap = face.anchorPoint
+        let ox = face.bounds.midX - (face.bounds.minX + face.bounds.width * ap.x)
+        let oy = face.bounds.midY - (face.bounds.minY + face.bounds.height * ap.y)
+        let center = CGPoint(x: face.position.x + ox, y: face.position.y + oy)
+        return Double((face.superlayer?.convert(center, to: ctrlLayer) ?? center).x)
+    }
+
+    // 26C5047e 0x196130204..218 & 0x19612f41c..430: slide and crossfade ONE active native LiftPortalEffect
+    // pill across both press (1 -> 0) and release (0 -> 1) inside its native toolbar backdrop group so
+    // restingOpacity + lensOpacity stays continuous from t=0 with zero disappearance or early destination ghost.
+    private func applyNativePillInTransaction(_ rOp: Float, rf: CGRect) {
+        guard let ctrlLayer = control?.layer else { return }
+        let hosts = findNativePillHosts()
+        let targets = hosts.isEmpty ? [nativeHost].compactMap { $0 } : hosts
+        let destHost: NSView? = !model.pressed ? targets.first { h in
+            guard let l = h.layer else { return false }
+            return leafPillLayers(in: l).contains { abs(nativeFaceMidX($0, in: ctrlLayer) - model.targetCenterX) < 12 }
+        } : nil
+        let chosenHost = destHost ?? targets.first
+        let destCenterX = model.dragging ? Double(rf.midX) : model.targetCenterX
+        let destWidth = model.dragging ? Double(rf.width) : model.targetWidth
+
+        for h in targets {
+            guard let hl = h.layer else { continue }
+            let isChosen = (h === chosenHost)
+            for face in leafPillLayers(in: hl) {
+                guard isChosen else {
+                    face.removeAnimation(forKey: "gg.segmentSlide")
+                    face.removeAnimation(forKey: "gg.segmentScaleX")
+                    face.removeAnimation(forKey: "gg.segmentLift")
+                    face.transform = CATransform3DIdentity
+                    face.opacity = 0
+                    continue
                 }
-            } else {
-                face.removeAnimation(forKey: "gg.segmentLift")
-                face.opacity = baseOp * rOp
-            }
-            if let slide = activeSlide {
-                if face.animation(forKey: "gg.segmentSlide") == nil {
-                    face.add(slide.animation(), forKey: "gg.segmentSlide")
+                let nativeMidX = nativeFaceMidX(face, in: ctrlLayer)
+                let nativeW = Double(face.bounds.width)
+                let anchorOx = Double(face.bounds.midX - (face.bounds.minX + face.bounds.width * face.anchorPoint.x))
+                let anchorFactor = nativeW > 1 ? anchorOx / nativeW : 0
+                let baseOp = hiddenNativeLayers.object(forKey: face)?.floatValue ?? 1
+
+                if let liftAnim = activeLift {
+                    face.opacity = baseOp * Float(1 - liftAnim.to)
+                    if face.animation(forKey: "gg.segmentLift") == nil {
+                        face.add(liftAnim.animation(scale: -Double(baseOp)), forKey: "gg.segmentLift")
+                    }
+                } else {
+                    face.removeAnimation(forKey: "gg.segmentLift")
+                    face.opacity = baseOp * rOp
                 }
-                if face.animation(forKey: "gg.segmentScaleX") == nil,
-                   let scaleAnim = slide.scaleXAnimation(destWidth: Double(face.bounds.width)) {
-                    face.add(scaleAnim, forKey: "gg.segmentScaleX")
+
+                if let slide = activeSlide {
+                    let scaleAnim = slide.scaleXAnimation(nativeWidth: nativeW)
+                    let targetScaleX = nativeW > 1 ? destWidth / nativeW : 1.0
+                    let shiftX = destCenterX - nativeMidX - (targetScaleX - 1.0) * anchorOx
+                    if scaleAnim == nil && abs(targetScaleX - 1.0) > 0.005 {
+                        face.transform = CATransform3DConcat(
+                            CATransform3DMakeScale(targetScaleX, 1, 1),
+                            CATransform3DMakeTranslation(shiftX, 0, 0)
+                        )
+                    } else if abs(shiftX) > 0.01 {
+                        face.transform = CATransform3DMakeTranslation(shiftX, 0, 0)
+                    } else {
+                        face.transform = CATransform3DIdentity
+                    }
+                    if let faceSlideAnim = slide.animation(anchorOffsetFactor: scaleAnim != nil ? anchorFactor : 0) {
+                        if face.animation(forKey: "gg.segmentSlide") == nil {
+                            face.add(faceSlideAnim, forKey: "gg.segmentSlide")
+                        }
+                    } else {
+                        face.removeAnimation(forKey: "gg.segmentSlide")
+                    }
+                    if let scaleAnim {
+                        let curTo = (face.animation(forKey: "gg.segmentScaleX") as? CASpringAnimation)?.toValue as? Double
+                        let wantTo = scaleAnim.toValue as? Double ?? 0
+                        if curTo == nil || abs(curTo! - wantTo) > 0.005 {
+                            face.removeAnimation(forKey: "gg.segmentScaleX")
+                            face.add(scaleAnim, forKey: "gg.segmentScaleX")
+                        }
+                    } else {
+                        face.removeAnimation(forKey: "gg.segmentScaleX")
+                    }
+                } else {
+                    face.removeAnimation(forKey: "gg.segmentSlide")
+                    face.removeAnimation(forKey: "gg.segmentScaleX")
+                    let scaleX = nativeW > 1 ? destWidth / nativeW : 1.0
+                    let shiftX = destCenterX - nativeMidX - (scaleX - 1.0) * anchorOx
+                    if abs(scaleX - 1.0) > 0.005 || abs(shiftX) > 0.01 {
+                        face.transform = CATransform3DConcat(
+                            CATransform3DMakeScale(scaleX, 1, 1),
+                            CATransform3DMakeTranslation(shiftX, 0, 0)
+                        )
+                    } else {
+                        face.transform = CATransform3DIdentity
+                    }
                 }
-            } else {
-                face.removeAnimation(forKey: "gg.segmentSlide")
-                face.removeAnimation(forKey: "gg.segmentScaleX")
             }
         }
     }
@@ -859,14 +955,17 @@ final class GGSegmentedLensOverlay: NSView {
     func beginPress(at point: NSPoint, originSegment: Int) {
         guard let control, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               hostingView() != nil else { return }
+        let hitIdx = segmentIndex(atX: point.x) ?? originSegment
+        guard hitIdx >= 0, control.isEnabled(forSegment: hitIdx), segmentRect(hitIdx) != nil else { return }
+        let preNow = layerNow()
+        syncSlide(now: preNow)
+        syncLift(now: preNow)
         clearLiftAnimations()
         activeLift = nil
         CATransaction.begin(); CATransaction.setDisableActions(true)
         clearNativeLandingStateInTransaction()
         CATransaction.commit()
         sampleNativePillStyle()
-        let hitIdx = segmentIndex(atX: point.x) ?? originSegment
-        guard hitIdx >= 0, control.isEnabled(forSegment: hitIdx) else { return }
         guard let targetRect = pillRect(for: hitIdx) else { return }
         let startRect = (originSegment >= 0 ? pillRect(for: originSegment) : nil) ?? targetRect
         buttonUpSince = nil
@@ -878,9 +977,16 @@ final class GGSegmentedLensOverlay: NSView {
         guard !model.allowsLens || ensureLensView(initialSize: startRect.size) else { return }
         let (tMin, tMax) = trackBounds(for: control)
         model.beginPress(from: startRect, target: targetRect, cornerRadius: Double(pillLayer.cornerRadius), trackMinX: tMin, trackMaxX: tMax)
+        if model.allowsLens {
+            let startNow = layerNow()
+            if let liftAnim = GGActiveLift.make(from: model.lift.value, to: 1.0, velocity: model.lift.velocity, beginTime: startNow) {
+                activeLift = liftAnim
+                attachLiftAnimations(liftAnim)
+            }
+        }
         applyVisuals()
-        // Submit the additive compositor slide immediately so a fast click or back-to-back
-        // click whose mouseUp action blocks the main thread still animates on WindowServer.
+        // Submit the additive compositor slide and lift crossfade immediately so the resting pill
+        // glides out and morphs into the glass lens from t=0 even if the main thread or display link stalls.
         CATransaction.flush()
         startTicking()
     }
@@ -888,12 +994,12 @@ final class GGSegmentedLensOverlay: NSView {
     override func layout() {
         super.layout()
         // AppKit inserts pressed highlights and recreated selection pills during layout,
-        // potentially before the next display-link tick. Combine suppression + landing in one transaction.
+        // potentially before the next display-link tick. Combine suppression + crossfade in one transaction.
         if model.active {
             CATransaction.begin(); CATransaction.setDisableActions(true)
             suppressNativeLayersInTransaction()
-            if usesNativeLandingCrossfade() && !model.pressed {
-                applyLandingInTransaction(Float(model.restingOpacity), rf: model.restingFrame)
+            if usesNativeLandingCrossfade() {
+                applyNativePillInTransaction(Float(model.restingOpacity), rf: model.restingFrame)
             }
             CATransaction.commit()
         }
@@ -912,6 +1018,9 @@ final class GGSegmentedLensOverlay: NSView {
     // (Calendar Year, Activity Monitor CPU/Network) still fade the lens smoothly on WindowServer.
     func prepareRelease(at point: NSPoint) {
         guard model.pressed, let control else { return }
+        let now = layerNow()
+        syncSlide(now: now)
+        syncLift(now: now)
         if model.dragging,
            control.bounds.insetBy(dx: -16, dy: -16).contains(point),
            let idx = segmentIndex(atX: point.x),
@@ -924,9 +1033,10 @@ final class GGSegmentedLensOverlay: NSView {
             model.targetCenterX = Double(rect.midX)
             model.targetWidth = Double(rect.width)
         }
-        if model.allowsLens && model.lift.value > 0.008 && activeLift == nil {
-            let now = layerNow()
-            if let liftAnim = GGActiveLift.make(from: model.lift.value, velocity: model.lift.velocity, beginTime: now) {
+        if model.allowsLens {
+            clearLiftAnimations()
+            activeLift = nil
+            if let liftAnim = GGActiveLift.make(from: model.lift.value, to: 0.0, velocity: model.lift.velocity, beginTime: now) {
                 activeLift = liftAnim
                 attachLiftAnimations(liftAnim)
             }
@@ -939,28 +1049,32 @@ final class GGSegmentedLensOverlay: NSView {
         guard model.pressed else { return }
         if let control, let endRect = pillRect(for: finalSegment) {
             let now = layerNow()
+            let hadActiveLift = (activeLift != nil)
+            let wasDescending = (activeLift?.to == 0.0)
             syncSlide(now: now)
+            syncLift(now: now)
             let (tMin, tMax) = trackBounds(for: control)
             model.trackMinX = tMin
             model.trackMaxX = tMax
-            if activeLift != nil {
-                syncLift(now: now)
-                model.endPress(target: endRect)
-            } else {
+            if !wasDescending && activeLift != nil {
+                clearLiftAnimations()
+                activeLift = nil
+            }
+            if !hadActiveLift {
                 // Cap pre-release catch-up so a starved press never blooms late right on mouse-up.
                 if lastTick > 0 && releasedAt > lastTick {
                     let preDt = min(releasedAt - lastTick, 1.0 / 30.0)
                     _ = model.step(dt: preDt, allowLens: model.allowsLens)
                     lastTick = releasedAt
                 }
-                model.endPress(target: endRect)
-                if model.allowsLens && model.lift.value > 0.008,
-                   let liftAnim = GGActiveLift.make(from: model.lift.value, velocity: model.lift.velocity, beginTime: now) {
-                    activeLift = liftAnim
-                    attachLiftAnimations(liftAnim)
-                }
             }
-            // Ensure SwiftUI has moved LiftPortalEffect to finalSegment before we attach the landing slide/lift.
+            model.endPress(target: endRect)
+            if !wasDescending && model.allowsLens,
+               let liftAnim = GGActiveLift.make(from: model.lift.value, to: 0.0, velocity: model.lift.velocity, beginTime: now) {
+                activeLift = liftAnim
+                attachLiftAnimations(liftAnim)
+            }
+            // Ensure SwiftUI has moved LiftPortalEffect to finalSegment before re-attaching landing transforms/animations.
             control.layoutSubtreeIfNeeded()
             lastTick = CACurrentMediaTime()
             let done = !model.pressed && !model.dragging && model.dragTranslation == 0
@@ -969,7 +1083,10 @@ final class GGSegmentedLensOverlay: NSView {
                 && model.lift.value < 0.008 && abs(model.lift.velocity) < 0.10
             if done { finishImmediately(); return }
             needsLayout = true
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            clearNativeLandingStateInTransaction()
             applyVisuals()
+            CATransaction.commit()
             CATransaction.flush()
             startTicking()
         } else {
@@ -980,9 +1097,14 @@ final class GGSegmentedLensOverlay: NSView {
     func beginProgrammaticSlide(from oldIndex: Int, to newIndex: Int) {
         guard !model.pressed, oldIndex != newIndex, oldIndex >= 0, newIndex >= 0,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              hostingView() != nil, let control else { return }
+              hostingView() != nil, let control,
+              segmentRect(oldIndex) != nil, segmentRect(newIndex) != nil else { return }
+        let preNow = layerNow()
+        syncSlide(now: preNow)
+        syncLift(now: preNow)
         clearLiftAnimations()
         activeLift = nil
+        control.layoutSubtreeIfNeeded()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         clearNativeLandingStateInTransaction()
         CATransaction.commit()
@@ -992,7 +1114,13 @@ final class GGSegmentedLensOverlay: NSView {
         let (tMin, tMax) = trackBounds(for: control)
         model.allowsLens = shouldAllowLens(control)
         model.beginSlide(from: startRect, to: endRect, cornerRadius: Double(pillLayer.cornerRadius), trackMinX: tMin, trackMaxX: tMax)
+        if model.allowsLens,
+           let liftAnim = GGActiveLift.make(from: model.lift.value, to: 0.0, velocity: model.lift.velocity, beginTime: layerNow()) {
+            activeLift = liftAnim
+            attachLiftAnimations(liftAnim)
+        }
         applyVisuals()
+        CATransaction.flush()
         startTicking()
     }
 
@@ -1026,7 +1154,7 @@ final class GGSegmentedLensOverlay: NSView {
         let rawDt = lastTick > 0 ? max(1.0 / 240, now - lastTick) : (1.0 / 60)
         // When no compositor lift animation is running, cap dt during descent so deferred
         // main-thread work cannot skip crossfade frames into a 1-frame hard pop-off.
-        let dt = (activeLift == nil && !model.pressed && model.allowsLens && model.lift.value > 0.008)
+        let dt = (activeLift == nil && !model.pressed && model.allowsLens && (model.lift.value > 0.008 || abs(model.lift.velocity) >= 0.10))
             ? min(rawDt, 1.0 / 30.0) : rawDt
         lastTick = now
 
@@ -1037,9 +1165,11 @@ final class GGSegmentedLensOverlay: NSView {
         // Do not double-integrate springs owned by active compositor animations across main-thread stalls,
         // and never settle/reset until both compositor animations complete.
         let syncedX = activeSlide != nil ? model.centerX : nil
+        let syncedW = activeSlide != nil ? model.width : nil
         let syncedLift = activeLift != nil ? model.lift : nil
         let settled = model.step(dt: dt, allowLens: allowLens, canSettle: activeLift == nil && activeSlide == nil)
         if let syncedX { model.centerX = syncedX }
+        if let syncedW { model.width = syncedW }
         if let syncedLift { model.lift = syncedLift }
         if settled {
             finishImmediately()
@@ -1099,7 +1229,9 @@ final class GGSegmentedLensOverlay: NSView {
         guard let liftAnim = activeLift else { return }
         model.lift.value = liftAnim.value(at: now)
         model.lift.velocity = liftAnim.velocity(at: now)
-        if now >= liftAnim.beginTime + liftAnim.duration || model.lift.value < 0.008 {
+        if now >= liftAnim.beginTime + liftAnim.duration ||
+            (abs(model.lift.value - liftAnim.to) < 0.008 && abs(model.lift.velocity) < 0.10) {
+            model.lift = GGSpring(value: liftAnim.to, velocity: 0)
             activeLift = nil
             clearLiftAnimations()
         }
@@ -1108,20 +1240,24 @@ final class GGSegmentedLensOverlay: NSView {
         if let slide = activeSlide {
             model.centerX.value = slide.toX + slide.offset(at: now)
             model.centerX.velocity = slide.velocity(at: now)
+            model.width.value = slide.width(at: now)
+            model.width.velocity = slide.widthVelocity(at: now)
             if now >= slide.beginTime + slide.duration {
                 activeSlide = nil
                 clearSlideAnimations()
             }
         }
         let target = (!model.active || model.dragging) ? nil : model.targetCenterX
-        if activeSlide?.toX == target { return }
+        if let cur = activeSlide, cur.toX == target, abs(cur.toW - model.targetWidth) < 0.01 { return }
         clearSlideAnimations()
         activeSlide = nil
         guard let target, let slide = GGActiveSlide.make(fromX: model.centerX.value, toX: target, velocity: model.centerX.velocity, fromW: model.width.value, toW: model.targetWidth, widthVelocity: model.width.velocity, beginTime: now) else { return }
         activeSlide = slide
         let key = "gg.segmentSlide"
-        pillLayer.add(slide.animation(), forKey: key)
-        lensView?.layer?.add(slide.animation(), forKey: key)
+        if let anim = slide.animation() {
+            pillLayer.add(anim, forKey: key)
+            lensView?.layer?.add(anim, forKey: key)
+        }
         labels.forEach { $0.slide(slide) }
     }
 
@@ -1132,22 +1268,18 @@ final class GGSegmentedLensOverlay: NSView {
         syncSlide(now: now)
         syncLift(now: now)
         let slideOffset = activeSlide?.offset(at: now) ?? 0
-        let liftOffset = activeLift?.value(at: now) ?? 0
         let rf = model.restingFrame
         let lf = model.liftedFrame
         let rOp = Float(model.restingOpacity)
         let lOp = CGFloat(model.lensOpacity)
 
-        // When landing on a neutral control whose LiftPortalEffect uses plusL/plusD against the
-        // native toolbar backdrop, slide and crossfade the destination LiftPortalEffect directly
-        // underneath the glass lens so blend mode matches pixel-for-pixel with zero early destination ghost.
-        let useNativeLanding = usesNativeLandingCrossfade()
-        let landing = useNativeLanding && !model.pressed && (!findNativePillHosts().isEmpty || nativeHost?.layer != nil)
-        if landing { applyLandingInTransaction(rOp, rf: rf) }
-        // A plusL copy outside its native toolbar group renders dark while lensing; blend=none and accented pills slide directly.
-        let lensingActive = model.allowsLens && (model.pressed || model.lift.value > 0)
-        let pillModelOp: Float = (activeLift != nil && !useNativeLanding) ? 1.0 : rOp
-        pillLayer.isHidden = landing || (useNativeLanding && lensingActive) || (activeLift == nil && rOp <= 0.001)
+        // Slide and crossfade the native LiftPortalEffect directly underneath the glass lens
+        // across both press (1 -> 0) and release (0 -> 1) so blend mode matches pixel-for-pixel
+        // with zero disappearance at t=0 and zero early destination ghost.
+        let useNative = usesNativeLandingCrossfade() && (!findNativePillHosts().isEmpty || nativeHost?.layer != nil)
+        if useNative { applyNativePillInTransaction(rOp, rf: rf) }
+        let pillModelOp: Float = (activeLift != nil && !useNative) ? Float(1 - activeLift!.to) : rOp
+        pillLayer.isHidden = useNative || (activeLift == nil && rOp <= 0.001)
         pillLayer.frame = rf.offsetBy(dx: -slideOffset, dy: 0)
         pillLayer.opacity = 1
         for (fill, baseOp) in zip(pillFills, pillFillBaseOpacities) {
@@ -1155,14 +1287,16 @@ final class GGSegmentedLensOverlay: NSView {
             fill.opacity = baseOp * pillModelOp
         }
 
-        if lOp <= 0 { clearLabels() }
+        let showLens = model.allowsLens && (lOp > 0 || activeLift != nil)
+        if !showLens { clearLabels() }
         if let g = lensView {
-            if lOp <= 0 {
+            if !showLens {
                 g.isHidden = true
                 g.layer?.opacity = 0
                 g.layer?.transform = CATransform3DIdentity
             } else {
                 let shiftedLF = lf.offsetBy(dx: -slideOffset, dy: 0)
+                let wasHidden = g.isHidden
                 g.isHidden = false
                 g.alphaValue = 1
                 if abs(g.frame.width - shiftedLF.width) > 0.01 || abs(g.frame.height - shiftedLF.height) > 0.01 {
@@ -1170,9 +1304,18 @@ final class GGSegmentedLensOverlay: NSView {
                 } else if abs(g.frame.minX - shiftedLF.minX) > 0.001 || abs(g.frame.minY - shiftedLF.minY) > 0.001 {
                     g.setFrameOrigin(shiftedLF.origin)
                 }
+                if wasHidden { g.layoutSubtreeIfNeeded() }
                 if let gl = g.layer {
                     gl.allowsGroupOpacity = false
-                    gl.opacity = Float(max(0, Double(lOp) - liftOffset))
+                    if let liftAnim = activeLift {
+                        gl.opacity = Float(liftAnim.to)
+                        if gl.animation(forKey: "gg.segmentLift") == nil {
+                            gl.add(liftAnim.animation(scale: 1.0), forKey: "gg.segmentLift")
+                        }
+                    } else {
+                        gl.removeAnimation(forKey: "gg.segmentLift")
+                        gl.opacity = Float(lOp)
+                    }
                     let sx = model.scaleX, sy = model.scaleY
                     updateLabels(below: gl, frame: shiftedLF.insetBy(dx: lf.width * (1 - sx) / 2, dy: lf.height * (1 - sy) / 2))
                     if abs(sx - 1) > 0.001 || abs(sy - 1) > 0.001 {

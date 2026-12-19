@@ -2280,6 +2280,29 @@ func runSegmented() {
             }
 
             // 1. Click & hold on segment 2 ("Stopwatch"): verify outer platter stays at rest (no bounce/glow fighting SegmentedLens) + lens lifts
+            let restFaceBaseOp = Double(segmentNativeFaces(seg).map(\.opacity).max() ?? 1)
+            RunLoop.main.add(Timer(timeInterval: 0.025, repeats: false) { _ in
+                // Regression (27.3 0x19612f41c & 0x196130204): on far-segment press, resting pill must NOT disappear
+                // at t=0; it glides out in lockstep underneath the rising glass lens with continuous opacity sum ~1.0.
+                let faces = segmentNativeFaces(seg)
+                let overlay = seg.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                let lens = overlay?.subviews.first { !$0.isHidden }
+                let activeFace = faces.first { $0.animation(forKey: "gg.segmentLift") != nil } ?? faces.first
+                let facePresOp = Double((activeFace?.presentation() ?? activeFace)?.opacity ?? 0) / max(0.01, restFaceBaseOp)
+                let lensPresOp = Double((lens?.layer?.presentation() ?? lens?.layer)?.opacity ?? 0)
+                expect(facePresOp > 0.35 && facePresOp + lensPresOp > 0.85,
+                       "[\(pname)] early far-segment press crossfades resting pill into lens without vanishing (face=\(facePresOp), lens=\(lensPresOp))")
+                if let af = activeFace, let gl = lens?.layer, let ctrlLayer = seg.layer {
+                    let fp = af.presentation() ?? af
+                    let lp = gl.presentation() ?? gl
+                    let faceMidX = fp.convert(CGPoint(x: fp.bounds.midX, y: fp.bounds.midY), to: ctrlLayer).x
+                    let lensMidX = lp.frame.midX
+                    expect(abs(faceMidX - lensMidX) < 4.0,
+                           "[\(pname)] early far-segment press slides native pill in lockstep with glass lens (faceMidX=\(faceMidX), lensMidX=\(lensMidX))")
+                } else {
+                    expect(false, "[\(pname)] early press native face and glass lens present")
+                }
+            }, forMode: .common)
             RunLoop.main.add(Timer(timeInterval: 0.18, repeats: false) { _ in
                 let td = toolbarDebug()
                 let sd = segLensDebug()
@@ -2385,7 +2408,19 @@ func runSegmented() {
                     expect(seg.selectedSegment == 0, "[\(pname)] drag release selects seg 0 (got \(seg.selectedSegment))")
                     // 3. Programmatic selection change (like Cmd+4): slides resting pill without lifting glass lens
                     let slidesBefore = segLensDebug()["slides"] ?? 0
+                    let progOriginMidX: CGFloat? = {
+                        guard let f = segmentNativeFaces(seg).first, let cl = seg.layer else { return nil }
+                        return f.convert(CGPoint(x: f.bounds.midX, y: f.bounds.midY), to: cl).x
+                    }()
                     seg.selectedSegment = 3
+                    if let origMid = progOriginMidX, let f = segmentNativeFaces(seg).first, let cl = seg.layer {
+                        let fp = f.presentation() ?? f
+                        let startMid = fp.convert(CGPoint(x: fp.bounds.midX, y: fp.bounds.midY), to: cl).x
+                        // Regression: anchorPoint=(0,0) scale.x must stay center-compensated so unequal-width
+                        // programmatic slides (World Clock -> Timers) start at origin without jumping off-track.
+                        expect(abs(startMid - origMid) < 4.0,
+                               "[\(pname)] unequal-width programmatic slide starts at origin center without anchor jump (orig=\(origMid), start=\(startMid))")
+                    }
                     after(0.1) {
                         let sdProg = segLensDebug()
                         expect((sdProg["slides"] ?? 0) > slidesBefore && (sdProg["lift"] ?? 1) < 0.01,
@@ -2403,6 +2438,17 @@ func runSegmented() {
                                 }
                                 expect(!checkedDividers.isEmpty && checkedDividers.allSatisfy { $0.opacity == 0 },
                                        "[\(pname)] visible native dividers are suppressed during lensing (\(checkedDividers.count) checked)")
+                                if let ov = seg.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }),
+                                   let gl = ov.subviews.first(where: { !$0.isHidden })?.layer,
+                                   let af = segmentNativeFaces(seg).first(where: { $0.animation(forKey: "gg.segmentLift") != nil }) ?? segmentNativeFaces(seg).first,
+                                   let cl = seg.layer {
+                                    let fp = af.presentation() ?? af
+                                    let lp = gl.presentation() ?? gl
+                                    let faceMid = fp.convert(CGPoint(x: fp.bounds.midX, y: fp.bounds.midY), to: cl).x
+                                    let lensMid = lp.frame.midX
+                                    expect(abs(faceMid - lensMid) < 3.5,
+                                           "[\(pname)] unequal-width mid-slide press keeps native pill centered under glass lens (faceMid=\(faceMid), lensMid=\(lensMid))")
+                                }
                                 NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p0, modifierFlags: [], timestamp: 0,
                                     windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
                             }, forMode: .common)
