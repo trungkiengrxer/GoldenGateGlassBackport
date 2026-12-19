@@ -57,6 +57,8 @@ private final class GGSegmentMaterialHost: NSHostingView<GGSegmentedGlass> {
         let d = min(bounds.width, bounds.height)
         guard d > 0, let root = layer else { return }
         func apply(_ layer: CALayer) {
+            // Keep CABackdropLayer/CASDFLayer un-isolated when parent opacity animates < 1.0.
+            layer.allowsGroupOpacity = false
             if layer.responds(to: NSSelectorFromString("effect")),
                let effect = layer.value(forKey: "effect") as? NSObject,
                NSStringFromClass(type(of: effect)) == "CASDFGlassDisplacementEffect",
@@ -99,10 +101,12 @@ private final class GGSegmentMaterialHost: NSHostingView<GGSegmentedGlass> {
     guard let material = GGSegmentedGlass.material else { return nil }
     let lens = GGSegmentMaterialView(frame: .zero)
     lens.wantsLayer = true
+    lens.layer?.allowsGroupOpacity = false
     let host = GGSegmentMaterialHost(rootView: GGSegmentedGlass(material: material))
     host.frame = lens.bounds
     host.autoresizingMask = [.width, .height]
     host.wantsLayer = true
+    host.layer?.allowsGroupOpacity = false
     lens.addSubview(host)
     return lens
 }

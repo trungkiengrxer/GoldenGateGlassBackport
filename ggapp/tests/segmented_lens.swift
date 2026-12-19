@@ -116,29 +116,32 @@ do {
     _ = stepModel(&m, for: 0.03)
     m.endPress(target: seg2)
     _ = stepModel(&m, for: 0.10)   // t = 0.13s, mid-glide
-    // Release retargets the 0.25/1 spring to zero, not to a second full lift.
+    // Release retargets the 0.25/1 spring to zero; 27.3 0x19612f41c..430 fades glass opacity with lift (0..1).
     var expected = GGSpring(value: 0, velocity: 0)
     for _ in 0..<4 { expected.step(to: 1, response: 0.25, damping: 1, dt: 1.0 / 120) }
     for _ in 0..<12 { expected.step(to: 0, response: 0.25, damping: 1, dt: 1.0 / 120) }
-    expect(abs(m.lift.value - expected.value) < 1e-9 && m.lift.value > 0 && m.lensOpacity == 1,
-           "fast 30ms click still shows lifted glass lens mid-glide (lift \(m.lift.value), op \(m.lensOpacity))")
-    expect(m.liftedFrame.minX >= 0 && m.liftedFrame.maxX <= 320,
-           "lifted lens stays clamped inside track bounds [0..320] (frame \(m.liftedFrame))")
+    expect(abs(m.lift.value - expected.value) < 1e-9 && m.lift.value > 0 && abs(m.lensOpacity - m.lift.value) < 1e-9,
+           "fast 30ms click smoothly fades glass lens opacity with lift mid-glide (lift \(m.lift.value), op \(m.lensOpacity))")
+    // 27.3 0x196132f4c clamps the unexpanded resting rect inside track bounds, not the expanded glass capsule.
+    expect(m.restingFrame.minX >= 0 && m.restingFrame.maxX <= 320,
+           "unexpanded resting frame stays clamped inside track bounds [0..320] (frame \(m.restingFrame))")
     let settledFast = stepModel(&m, for: 0.45)
     expect(settledFast && !m.active && m.lift.value == 0,
            "fast click settles cleanly within ~0.55s without stuck tail (settled=\(settledFast))")
 }
 
-// DesignLibrary 26C5047e: both presentation gates test progress > 0, not a fade threshold.
+// DesignLibrary 26C5047e: glass opacity (0x19612f41c..430) and resting pill opacity (0x196130204..218)
+// crossfade smoothly with the 0.25/1.0 lift spring (no binary 1.0 plateau or dist<8 delay).
 do {
     var m = GGSegmentedLensModel()
     m.beginPress(from: seg0, target: seg2, cornerRadius: 14)
     _ = m.step(dt: 1.0 / 240, allowLens: true)
-    expect(m.lift.value > 0 && m.lensOpacity > 0 && m.restingOpacity == 0,
-           "first positive lift presents glass without a duplicate fill")
+    expect(m.lift.value > 0 && abs(m.lensOpacity - m.lift.value) < 1e-9 && abs(m.restingOpacity - (1 - m.lift.value)) < 1e-9,
+           "rising lift crossfades glass and resting pill smoothly (lift \(m.lift.value), lensOp \(m.lensOpacity), restOp \(m.restingOpacity))")
     m.endPress(target: seg2)
     _ = stepModel(&m, for: 0.09)
-    expect(m.lensOpacity > 0 && m.restingOpacity == 0, "quick release keeps a single moving face")
+    expect(abs(m.lensOpacity - m.lift.value) < 1e-9 && abs(m.restingOpacity - (1 - m.lift.value)) < 1e-9,
+           "release crossfades glass out and resting pill in continuously (lift \(m.lift.value), lensOp \(m.lensOpacity), restOp \(m.restingOpacity))")
 }
 
 // 26C5047e SwiftUICore movementFlexRange: cursor travel is measured in points per axis.
@@ -177,7 +180,8 @@ do {
     let released = m.lift.value
     m.endPress(target: seg2)
     _ = stepModel(&m, for: 0.10)
-    expect(m.lift.value < released && m.lensOpacity == 1, "release lowers the lens while it is still sliding")
+    expect(m.lift.value < released && abs(m.lensOpacity - m.lift.value) < 1e-9,
+           "release lowers lens lift and opacity together while still sliding (lift \(m.lift.value), op \(m.lensOpacity))")
 }
 
 // 26C5047e uses signed changes in speed, so braking must be able to squeeze X and expand Y.
@@ -254,6 +258,129 @@ do {
         if done { break }
     }
     expect(maxStep < 0.35, "fast click landing fades resting pill without a single-frame pop (maxStep \(maxStep))")
+}
+
+// Regression (Defect #2): Release from full lift must fade glass lens opacity smoothly to 0 with no 1.0 plateau or hard pop-off.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14, trackWidth: 385)
+    _ = stepModel(&m, for: 0.35)
+    expect(m.lensOpacity > 0.98, "full hold reaches full glass opacity (\(m.lensOpacity))")
+    m.endPress(target: seg0)
+    var prev = m.lensOpacity
+    var maxDrop = 0.0
+    var belowHalf = false
+    for _ in 0..<120 {
+        let done = m.step(dt: 1.0 / 60.0, allowLens: true)
+        let cur = done ? 0.0 : m.lensOpacity
+        maxDrop = max(maxDrop, abs(cur - prev))
+        if !done && cur < 0.5 && cur > 0.02 { belowHalf = true }
+        prev = cur
+        if done { break }
+    }
+    expect(belowHalf && maxDrop < 0.25, "release fades lensOpacity smoothly without 1->0 pop-off (belowHalf=\(belowHalf), maxDrop=\(maxDrop))")
+}
+
+// Regression (Defect #7): 27.3 0x196132f4c clamps unexpanded rect to track, so edge-segment liftedFrame stays centered on restingFrame.
+do {
+    let leftEdge = CGRect(x: 4, y: 4, width: 72, height: 28)
+    let rightEdge = CGRect(x: 309, y: 4, width: 72, height: 28)
+    for (label, edge) in [("left", leftEdge), ("right", rightEdge)] {
+        var m = GGSegmentedLensModel()
+        m.beginPress(from: edge, target: edge, cornerRadius: 14, trackWidth: 385)
+        _ = stepModel(&m, for: 0.5)
+        expect(abs(m.liftedFrame.midX - m.restingFrame.midX) < 0.01,
+               "\(label) edge segment lifted lens stays centered on label (liftedMidX \(m.liftedFrame.midX) vs restingMidX \(m.restingFrame.midX))")
+    }
+}
+
+// Regression (Defect #8): 27.3 0x196132f4c drag tracks pointer 1:1 with zero lag, fixed initial width until release, and zero post-stop overshoot.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14, trackWidth: 385)
+    _ = stepModel(&m, for: 0.35)
+    var maxLag = 0.0
+    var widthChanged = false
+    for i in 1...15 {
+        let targetX = Double(seg0.midX) + Double(i) * 12.0   // 180pt fast drag
+        m.updateDrag(centerX: targetX, width: seg0.width)
+        _ = m.step(dt: 1.0 / 60.0, allowLens: true)
+        maxLag = max(maxLag, abs(m.restingFrame.midX - targetX))
+        if abs(m.restingFrame.width - seg0.width) > 0.01 { widthChanged = true }
+    }
+    let stoppedAt = Double(seg0.midX) + 15.0 * 12.0
+    var maxOvershoot = 0.0
+    for _ in 0..<20 {
+        _ = m.step(dt: 1.0 / 60.0, allowLens: true)
+        maxOvershoot = max(maxOvershoot, abs(m.restingFrame.midX - stoppedAt))
+    }
+    expect(maxLag < 0.5, "continuous drag tracks pointer 1:1 without spring lag (maxLag \(maxLag))")
+    expect(!widthChanged, "drag preserves initial segment width until release")
+    expect(maxOvershoot < 0.5, "stopping drag does not overshoot or creep past cursor (maxOvershoot \(maxOvershoot))")
+}
+
+// Regression (#5): Production updateDrag(translation:) 1:1 tracking, unequal segment widths, track clamping + symmetric overhang, and out-of-bounds reversal/cancel.
+do {
+    let narrow = CGRect(x: 4, y: 4, width: 60, height: 28)    // midX = 34
+    let wide = CGRect(x: 200, y: 4, width: 110, height: 28)   // midX = 255
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: narrow, target: narrow, cornerRadius: 14, trackMinX: 4, trackMaxX: 310)
+    _ = stepModel(&m, for: 0.35)
+    // 1:1 translation with unequal target segment: width stays initial (60) during drag.
+    m.updateDrag(translation: 150)
+    expect(abs(m.restingFrame.midX - (Double(narrow.midX) + 150)) < 1e-9, "updateDrag(translation:) tracks 1:1 with zero lag")
+    expect(abs(m.restingFrame.width - 60) < 1e-9, "updateDrag(translation:) preserves initial width across unequal segments")
+    // Over-drag far past right track end clamps unexpanded rect to [4, 310] while liftedFrame stays centered on restingFrame.
+    m.updateDrag(translation: 500)
+    expect(abs(m.restingFrame.maxX - 310) < 1e-9 && abs(m.liftedFrame.midX - m.restingFrame.midX) < 0.01 && m.liftedFrame.maxX > 310,
+           "over-drag right clamps unexpanded rect to trackMaxX and overhangs liftedFrame symmetrically")
+    // Over-drag far past left track end clamps unexpanded rect to trackMinX and overhangs symmetrically.
+    m.updateDrag(translation: -500)
+    expect(abs(m.restingFrame.minX - 4) < 1e-9 && abs(m.liftedFrame.midX - m.restingFrame.midX) < 0.01 && m.liftedFrame.minX < 4,
+           "over-drag left clamps unexpanded rect to trackMinX and overhangs liftedFrame symmetrically")
+    // Release onto wide segment: width animates smoothly from 60 -> 110 and settles even if trackMaxX shifted slightly.
+    m.endPress(target: wide)
+    _ = stepModel(&m, for: 0.08)
+    expect(m.restingFrame.width > 65 && m.restingFrame.width < 108, "release animates width smoothly to wider target (\(m.restingFrame.width))")
+    let done = stepModel(&m, for: 1.5)
+    expect(done && !m.active && abs(m.restingFrame.width - 110) < 0.01, "unequal-width release settles cleanly to wide target")
+}
+
+// Regression (#4): Stale trackMinX/trackMaxX slightly narrower than targetCenterX must not deadlock done.
+do {
+    var m = GGSegmentedLensModel()
+    let seg = CGRect(x: 4, y: 4, width: 60, height: 28)
+    m.beginPress(from: seg, target: seg, cornerRadius: 14, trackMinX: 6, trackMaxX: 300)
+    _ = stepModel(&m, for: 0.3)
+    m.endPress(target: seg)
+    let done = stepModel(&m, for: 1.5)
+    expect(done && !m.active, "release settles without deadlocking when trackMinX shifts by 2pt")
+}
+
+// Regression (#2/#3): Capped per-tick dt (1/30s) during descent fades lensOpacity across multiple frames without 1-frame snap.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    _ = stepModel(&m, for: 0.35)
+    m.endPress(target: seg0)
+    var midFrames = 0
+    for _ in 0..<40 {
+        let done = m.step(dt: 1.0 / 30.0, allowLens: true)
+        if !done && m.lensOpacity > 0.05 && m.lensOpacity < 0.90 { midFrames += 1 }
+        if done { break }
+    }
+    expect(midFrames >= 4, "capped 1/30s descent produces multi-frame crossfade without 1-frame pop-off (midFrames=\(midFrames))")
+}
+
+// Regression (reviewer #25): stepping with canSettle=false while an external compositor lift animation is active must not call reset() or clear active.
+do {
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: seg0, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    _ = stepModel(&m, for: 0.35)
+    m.endPress(target: seg0)
+    // Simulate a long main-thread tick while activeLift is still driving lift on WindowServer.
+    let done = m.step(dt: 0.5, allowLens: true, canSettle: false)
+    expect(!done && m.active, "step(canSettle: false) never resets or clears active while external compositor lift owns settlement (done=\(done), active=\(m.active))")
 }
 
 print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")

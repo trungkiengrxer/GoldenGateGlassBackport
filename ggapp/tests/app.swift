@@ -1925,6 +1925,7 @@ final class SegTestDelegate: NSObject, NSToolbarDelegate {
         guard id.rawValue == "tabs" else { return nil }
         let i = NSToolbarItem(itemIdentifier: id)
         seg = NSSegmentedControl(labels: ["World Clock", "Alarms", "Stopwatch", "Timers"], trackingMode: .selectOne, target: self, action: #selector(act))
+        seg.segmentStyle = .capsule
         seg.selectedSegment = 0
         i.view = seg
         return i
@@ -2041,12 +2042,20 @@ func runSegmentCallbacks(_ w: NSWindow, _ inline: NSSegmentedControl) {
                 expect(contrast > 0.1, "\(name) toolbar label stays readable while moving (contrast \(contrast))")
             }
             if action != .redirect {
-                // 26C5047e keeps opacity at 1 for any positive progress. A 5 ms tap
-                // already has a small lift at 100 ms; check actual presentation, not a 10% floor.
-                let overlay = control.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
-                let lens = overlay?.subviews.first { !$0.isHidden && $0.alphaValue == 1 && $0.layer?.opacity == 1 }
-                expect(mid["active"] == 1 && (mid["lift"] ?? 0) > 0 && lens?.window === w,
-                       "\(name) click keeps lens lifted and fully visible (\(mid["lift"] ?? -1))")
+                // 26C5047e 0x19612f41c..430 (lensing toolbar) & 0x18b3c501c / 0x19612bb40 (non-lensing accented inline).
+                let lift = mid["lift"] ?? -1
+                if control === toolbar || !w.isKeyWindow {
+                    let overlay = control.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                    let lens = overlay?.subviews.first { !$0.isHidden }
+                    let alpha = Double(lens?.layer?.presentation()?.opacity ?? lens?.layer?.opacity ?? -1)
+                    expect(mid["active"] == 1 && lift > 0 && lens?.window === w && alpha > 0 && alpha < 0.95 && abs(alpha - lift) < 0.18,
+                           "\(name) click smoothly fades lens alpha with lift (lift=\(lift), alpha=\(alpha))")
+                } else {
+                    let pillView = control.subviews.first { NSStringFromClass(type(of: $0)).contains("GGSegmentedPillView") }
+                    let visibleFill = pillView?.layer?.sublayers?.first { !$0.isHidden && $0.opacity > 0.9 }
+                    expect(mid["active"] == 1 && lift == 0 && visibleFill != nil,
+                           "\(name) accented inline control slides resting pill without clear glass lift (lift=\(lift))")
+                }
             }
             after(0.65) {
                 let end = segLensDebug()
@@ -2186,16 +2195,13 @@ func runSegmentedInbox() {
             let p = control.convert(CGPoint(x: target == 0 ? 45 : 145, y: 15), to: nil)
             RunLoop.main.add(Timer(timeInterval: 0.35, repeats: false) { _ in
                 _ = snap(w, "inbox-\(name.rawValue)-hold")
-                expect((segLensDebug()["lift"] ?? 0) > 0.9, "inbox lens lifts during hold")
+                // 26C5047e 0x18b3c501c, 0x19612bb40, 0x1960c2884: accented bezel controls slide their tinted resting pill without lifting untinted clear glass over white text.
+                expect((segLensDebug()["lift"] ?? 1) == 0 && (segLensDebug()["active"] ?? 0) == 1,
+                       "[\(name.rawValue)] accented inbox slides without clear glass lift (lift \(segLensDebug()["lift"] ?? -1))")
                 expect(resting.allSatisfy { $0.0.opacity == $0.1 && $0.0.bounds == $0.2 }, "[\(name.rawValue)] shared track survives press")
-                if let overlay = control.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") })?.layer {
-                    let portals = (overlay.sublayers ?? []).flatMap { [$0] + ($0.sublayers ?? []) }.filter { NSStringFromClass(type(of: $0)) == "CAPortalLayer" }
-                    let labels = (layer.sublayers ?? []).filter { NSStringFromClass(type(of: $0)).hasSuffix("CGDrawingLayer") }
-                    expect(!portals.isEmpty && portals.allSatisfy { portal in
-                        guard let source = portal.value(forKey: "sourceLayer") as? CALayer else { return false }
-                        return labels.contains { $0 === source }
-                    }, "inbox portals reference native label drawing layers")
-                } else { expect(false, "inbox content overlay exists") }
+                let pillView = control.subviews.first { NSStringFromClass(type(of: $0)).contains("GGSegmentedPillView") }
+                let visibleFill = pillView?.layer?.sublayers?.first { !$0.isHidden && $0.opacity > 0.9 }
+                expect(visibleFill != nil, "[\(name.rawValue)] accented inbox renders readable tinted sliding pill behind labels")
                 if ProcessInfo.processInfo.environment["GG_SEGMENT_DUMP"] == "1" {
                     for l in layer.sublayers ?? [] { print("INBOX", l, l.bounds, l.opacity, l.backgroundColor as Any) }
                 }
@@ -2296,29 +2302,37 @@ func runSegmented() {
                 expect(!faces.isEmpty && faces.allSatisfy { $0.opacity == 0 },
                        "[\(pname)] native pill drawing faces are suppressed at the portal source")
                 let overlay = seg.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }
+                // 26C5047e 0x19612f848..88c: each segment scales around its own center inside a moving capsule mask (no rim dead zone).
                 let copies = (overlay?.layer?.sublayers ?? []).filter { $0.mask != nil }
-                let scales = copies.map { $0.affineTransform().a }
+                let outsideLayers = copies.filter { NSStringFromClass(type(of: $0)) == "CAPortalLayer" }
+                let magLayers = copies.filter { NSStringFromClass(type(of: $0)) != "CAPortalLayer" }
+                let insidePortals = magLayers.compactMap { $0.sublayers?.first }
                 let expected = 1 + 0.10 * (sd["lift"] ?? 0)
-                expect(scales.count == 2 * seg.segmentCount && scales.filter { $0 == 1 }.count == seg.segmentCount &&
-                       scales.filter { abs($0 - expected) < 0.001 }.count == seg.segmentCount,
-                       "[\(pname)] each label has complementary masks, only the lens zooms (\(scales), expected \(expected))")
-                // The source must counter-travel inside the moving magnifier while the display link is blocked.
-                let zoom = copies.first { $0.affineTransform().a > 1 }
+                expect(outsideLayers.count == seg.segmentCount && insidePortals.count == seg.segmentCount &&
+                       outsideLayers.allSatisfy { $0.affineTransform().a == 1 } &&
+                       insidePortals.allSatisfy { abs($0.affineTransform().a - expected) < 0.001 },
+                       "[\(pname)] each label has complementary masks and scales around its own center (expected \(expected))")
+                let centered = zip(outsideLayers, insidePortals).allSatisfy {
+                    abs($0.0.position.x - $0.1.position.x) < 0.5 && abs($0.0.position.y - $0.1.position.y) < 0.5
+                }
+                expect(centered, "[\(pname)] magnified label portals stay anchored at each segment center without rim drift")
                 func travel(_ layer: CALayer?) -> Double? {
                     guard let a = layer?.animation(forKey: "gg.segmentSlide") as? CASpringAnimation,
                           let start = a.fromValue as? NSNumber, let end = a.toValue as? NSNumber else { return nil }
                     return end.doubleValue - start.doubleValue
                 }
-                let forward = travel(zoom), back = travel(zoom?.sublayers?.first)
-                expect(abs(forward ?? 0) > 1 && abs((forward ?? 0) + (back ?? 0)) < 0.001,
-                       "[\(pname)] magnifier tracks compositor motion without dragging the underlying text")
+                let capsuleMask = magLayers.first?.mask
+                let cutoutMask = outsideLayers.first?.mask
+                let capTravel = travel(capsuleMask), cutTravel = travel(cutoutMask)
+                expect(abs(capTravel ?? 0) > 1 && abs((capTravel ?? 0) - (cutTravel ?? 0)) < 0.001,
+                       "[\(pname)] capsule and cutout masks track compositor motion in lockstep")
                 let lens = overlay?.subviews.first { !$0.isHidden }
-                if let gl = lens?.layer, let z = zoom {
+                if let gl = lens?.layer, let cap = capsuleMask {
                     let lensMid = (gl.presentation() ?? gl).frame.midX
-                    let magMid = (z.presentation() ?? z).position.x
-                    expect(abs(lensMid - magMid) < 1.5,
-                           "[\(pname)] compositor glass lens stays aligned with magnifier center (lens=\(lensMid), mag=\(magMid), diff=\(lensMid - magMid))")
-                } else { expect(false, "[\(pname)] glass lens and magnifier layers present") }
+                    let capMid = (cap.presentation() ?? cap).position.x
+                    expect(abs(lensMid - capMid) < 1.5,
+                           "[\(pname)] compositor glass lens stays aligned with capsule mask center (lens=\(lensMid), cap=\(capMid), diff=\(lensMid - capMid))")
+                } else { expect(false, "[\(pname)] glass lens and capsule mask layers present") }
                 expect(abs((td["scale"] ?? 1) - 1) < 0.001 && (td["bigGlow"] ?? 1) < 0.01,
                        "[\(pname)] .selectOne toolbar segmented platter does not bounce/flash (scale \(td["scale"] ?? -1), bigGlow \(td["bigGlow"] ?? -1))")
                 expect((sd["presses"] ?? 0) >= 1 && (sd["lift"] ?? 0) > 0.35,
@@ -2341,8 +2355,14 @@ func runSegmented() {
                 expect(seg.selectedSegment == 2 && (sd1["active"] ?? 1) == 0 && (sd1["lift"] ?? 1) < 0.01,
                        "[\(pname)] release commits seg 2 and settles lens to rest (sel \(seg.selectedSegment), active \(sd1["active"] ?? -1), lift \(sd1["lift"] ?? -1))")
 
-                // 2. Press on seg 2 and drag smoothly left to seg 0: verify continuous drag + velocity stretch + commit seg 0
-                RunLoop.main.add(Timer(timeInterval: 0.06, repeats: false) { _ in
+                // 2. Press on seg 2 and drag smoothly left to seg 0: verify zero-deadzone 1:1 drag + velocity stretch + commit seg 0
+                RunLoop.main.add(Timer(timeInterval: 0.04, repeats: false) { _ in
+                    // 4pt movement (below old 6pt deadzone) must already activate 1:1 drag per 27.3 0x1960c6fb0.
+                    let pSmall = NSPoint(x: p2.x - 4, y: r.midY)
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: pSmall, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                }, forMode: .common)
+                RunLoop.main.add(Timer(timeInterval: 0.08, repeats: false) { _ in
                     let pMid = NSPoint(x: r.minX + r.width * 0.38, y: r.midY)
                     NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: pMid, modifierFlags: [], timestamp: 0,
                                                        windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
@@ -2374,7 +2394,15 @@ func runSegmented() {
                             let sdEnd = segLensDebug()
                             expect((sdEnd["active"] ?? 1) == 0, "[\(pname)] programmatic slide settles to rest (active \(sdEnd["active"] ?? -1))")
                             // Long jump back to the first tab, with synchronous work on release.
+                            // With seg 3 selected and seg 0 pressed, the middle divider (1|2) stays in the layer tree and must be suppressed.
+                            var checkedDividers: [CALayer] = []
                             RunLoop.main.add(Timer(timeInterval: 0.08, repeats: false) { _ in
+                                let host = seg.subviews.first { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }
+                                checkedDividers = (host?.layer?.sublayers ?? []).filter {
+                                    type(of: $0) == CALayer.self && $0.backgroundColor != nil && $0.bounds.width <= 2 && $0.bounds.height > 4
+                                }
+                                expect(!checkedDividers.isEmpty && checkedDividers.allSatisfy { $0.opacity == 0 },
+                                       "[\(pname)] visible native dividers are suppressed during lensing (\(checkedDividers.count) checked)")
                                 NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: p0, modifierFlags: [], timestamp: 0,
                                     windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
                             }, forMode: .common)
@@ -2396,11 +2424,28 @@ func runSegmented() {
                             CATransaction.flush()
                             dumpSlide("before")
                             let before = snap(w, "\(pname)-busy-start")
+                            if let overlay = seg.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }),
+                               let gl = overlay.subviews.first(where: { !$0.isHidden })?.layer,
+                               let segLayer = seg.layer {
+                                let lensMid = (gl.presentation() ?? gl).frame.midX
+                                let refLayer = segLayer.presentation() ?? segLayer
+                                let faces = segmentNativeFaces(seg)
+                                let stray = faces.first { face in
+                                    let p = face.presentation() ?? face
+                                    guard p.opacity > 0.05 else { return false }
+                                    let faceMid = p.convert(p.bounds, to: refLayer).midX
+                                    return abs(faceMid - lensMid) > 20
+                                }
+                                expect(stray == nil, "[\(pname)] crossfading native pill tracks glass lens during release without early destination ghost (lensMid=\(lensMid))")
+                            }
                             Thread.sleep(forTimeInterval: 0.11)
                             let during = snap(w, "\(pname)-busy-end")
                             dumpSlide("during")
                             // A single scanline can miss a one-pixel curved rim. Compare the band
                             // below the labels, requiring contrast at both ends of the slide.
+                            // 26C5047e 0x19612f41c..430 & 0x196130204..218: smooth 0.25/1.0 crossfade puts
+                            // restingOpacity ~0.42 at busy-start (0.42 * 0.0835 = 0.035 on inactive Light vs
+                            // 0.003 noise floor) and ~0.89 at busy-end (0.074), so keep peak > 0.04 and span > 0.025.
                             func row(_ rep: NSBitmapImageRep?, offset: CGFloat = 10) -> [CGFloat] {
                                 guard let rep else { return [] }
                                 let scale = CGFloat(rep.pixelsWide) / w.frame.width
@@ -2415,7 +2460,7 @@ func runSegmented() {
                                 for (x, pair) in zip(row(a, offset: dy), row(b, offset: dy)).enumerated() {
                                     let delta = abs(pair.0 - pair.1)
                                     change = max(change, delta)
-                                    if delta > 0.04 { left = min(left, x); right = max(right, x) }
+                                    if delta > 0.025 { left = min(left, x); right = max(right, x) }
                                 }
                             }
                             let span = right < left ? 0 : CGFloat(right - left) / w.backingScaleFactor
@@ -2428,6 +2473,7 @@ func runSegmented() {
                                 after(0.5) {
                                     let rest = row(snap(w, "\(pname)-landed").map(NSBitmapImageRep.init(cgImage:))).dropFirst(x).first ?? -1
                                     expect(landing >= 0 && abs(landing - rest) < 0.055, "[\(pname)] landing matches native fill (\(landing) vs \(rest))")
+                                    expect(checkedDividers.allSatisfy { $0.opacity > 0 }, "[\(pname)] handoff restores suppressed dividers")
                                     phase()
                                 }
                             }
