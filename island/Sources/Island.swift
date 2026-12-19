@@ -1752,15 +1752,25 @@ final class IslandPanel: NSPanel {
     private func place(_ views: [(NSView, Anchor)], _ f: CGRect, alpha: Double, followShape: Bool, extraBlur: Double) {
         let blur = (1 - alpha) * contentBlurRadius + extraBlur
         for (v, a) in views {
-            if followShape, case .center = a, v.frame.size != f.size { v.setFrameSize(f.size) }
+            if followShape, case .center = a {
+                let targetSize = CGSize(width: geometry.roundPx(f.width), height: geometry.roundPx(f.height))
+                if v.frame.size != targetSize { v.setFrameSize(targetSize) }
+            }
             let s = v.frame.size
             let x: CGFloat
+            let y: CGFloat
             switch a {
-            case .leading(let o): x = f.minX + o
-            case .trailing(let o): x = f.maxX - o   // o = distance from the right edge to the view's left edge
-            case .center: x = f.midX - s.width / 2
+            case .leading(let o):
+                x = f.minX + o
+                y = f.midY - s.height / 2
+            case .trailing(let o):
+                x = f.maxX - o   // o = distance from the right edge to the view's left edge
+                y = f.midY - s.height / 2
+            case .center:
+                x = f.midX - s.width / 2
+                y = followShape ? (f.maxY - s.height) : (f.midY - s.height / 2)
             }
-            v.setFrameOrigin(CGPoint(x: x, y: f.midY - s.height / 2))
+            v.setFrameOrigin(CGPoint(x: x, y: y))
             v.alphaValue = alpha
             v.wantsLayer = true
             v.layer?.filters = blur > 0.05 ? [CIFilter(name: "CIGaussianBlur", parameters: ["inputRadius": blur])!] : nil

@@ -603,6 +603,11 @@ struct ScreenRecordingProcessInfo: Equatable {
 enum ScreenRecordingStopOutcome: Equatable {
     case signaled([pid_t])
     case fallback
+
+    var signaledPIDs: [pid_t] {
+        if case let .signaled(pids) = self { return pids }
+        return []
+    }
 }
 
 /// Stops Control Center screen recording by sending SIGINT to any same-UID `/usr/sbin/screencapture`
@@ -697,6 +702,229 @@ struct ScreenRecordingStopper {
             e?.flags = [.maskCommand, .maskControl]
             e?.post(tap: .cghidEventTap)
         }
+    }
+}
+
+/// Reloads `com.apple.controls.screenshot` via `CHSControlService` (already linked in `ControlCenter.app`)
+/// once signaled `/usr/sbin/screencapture` processes exit or screen recording transitions active -> inactive,
+/// coalescing overlapping triggers after a short delay so `SystemUIServer` finishes `waitpid` + `setVideoCapturePID:0`.
+final class ScreenRecordingControlReloader {
+    static let serviceClassName = "CHSControlService"
+    static let sharedInstanceSelectorName = "sharedInstance"
+    static let reloadSelectorName = "reloadControlsForExtension:kind:reason:"
+    static let extensionBundleID = "com.apple.controls.screenshot"
+    static let reloadReason = "GGIslandScreenRecordingStopped"
+    static let defaultReloadDelay: TimeInterval = 0.18
+    static let defaultExitWatchTimeout: TimeInterval = 5.0
+
+    typealias CancelHandle = () -> Void
+    typealias ExitObserverFactory = (_ pid: pid_t, _ onExit: @escaping () -> Void) -> CancelHandle?
+    typealias DelayedScheduler = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> CancelHandle
+
+    private let reloadDelay: TimeInterval
+    private let exitWatchTimeout: TimeInterval
+    private let reloadAction: () -> Bool
+    private let isProcessExited: (pid_t) -> Bool
+    private let watchProcessExit: ExitObserverFactory
+    private let scheduleAfter: DelayedScheduler
+
+    private var watchGeneration: UInt64 = 0
+    private var reloadGeneration: UInt64 = 0
+    private var pendingExitPIDs: Set<pid_t> = []
+    private var exitCancelHandles: [pid_t: CancelHandle] = [:]
+    private var exitTimeoutCancel: CancelHandle?
+    private var pendingReloadCancel: CancelHandle?
+    private var mediaEndedDuringWatch = false
+    private var hasReloadedForCurrentRecording = false
+
+    init(
+        reloadDelay: TimeInterval = defaultReloadDelay,
+        exitWatchTimeout: TimeInterval = defaultExitWatchTimeout,
+        reloadAction: @escaping () -> Bool = { ScreenRecordingControlReloader.reloadScreenshotControls() },
+        isProcessExited: @escaping (pid_t) -> Bool = ScreenRecordingControlReloader.darwinIsProcessExited,
+        watchProcessExit: @escaping ExitObserverFactory = ScreenRecordingControlReloader.darwinWatchProcessExit,
+        scheduleAfter: @escaping DelayedScheduler = ScreenRecordingControlReloader.mainQueueScheduleAfter
+    ) {
+        self.reloadDelay = reloadDelay
+        self.exitWatchTimeout = exitWatchTimeout
+        self.reloadAction = reloadAction
+        self.isProcessExited = isProcessExited
+        self.watchProcessExit = watchProcessExit
+        self.scheduleAfter = scheduleAfter
+    }
+
+    deinit {
+        cancelAll()
+    }
+
+    @discardableResult
+    static func reloadScreenshotControls(classLookup: GGClassLookup = NSClassFromString) -> Bool {
+        guard let cls = classLookup(serviceClassName) as? NSObject.Type else { return false }
+        let sharedSel = NSSelectorFromString(sharedInstanceSelectorName)
+        guard cls.responds(to: sharedSel),
+              class_getClassMethod(cls, sharedSel) != nil,
+              let service = cls.perform(sharedSel)?.takeUnretainedValue() as? NSObject else { return false }
+        let reloadSel = NSSelectorFromString(reloadSelectorName)
+        guard service.responds(to: reloadSel),
+              let serviceClass: AnyClass = object_getClass(service),
+              let method = class_getInstanceMethod(serviceClass, reloadSel) else { return false }
+        typealias ReloadFn = @convention(c) (NSObject, Selector, NSString, NSString?, NSString) -> Void
+        let fn = unsafeBitCast(method_getImplementation(method), to: ReloadFn.self)
+        fn(service, reloadSel, extensionBundleID as NSString, nil, reloadReason as NSString)
+        return true
+    }
+
+    static func darwinIsProcessExited(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return true }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    static func darwinWatchProcessExit(pid: pid_t, onExit: @escaping () -> Void) -> CancelHandle? {
+        guard pid > 0 else { return nil }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        var cancelled = false
+        source.setEventHandler {
+            guard !cancelled else { return }
+            cancelled = true
+            source.cancel()
+            onExit()
+        }
+        source.resume()
+        return {
+            guard !cancelled else { return }
+            cancelled = true
+            source.cancel()
+        }
+    }
+
+    static func mainQueueScheduleAfter(delay: TimeInterval, work: @escaping () -> Void) -> CancelHandle {
+        let item = DispatchWorkItem(block: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: item)
+        return { item.cancel() }
+    }
+
+    func watchSignaledPIDs(_ pids: [pid_t]) {
+        let unique = Array(Set(pids.filter { $0 > 0 })).sorted()
+        guard !unique.isEmpty else { return }
+        cancelExitWatch()
+        cancelPendingReload()
+        hasReloadedForCurrentRecording = false
+        mediaEndedDuringWatch = false
+        watchGeneration &+= 1
+        let gen = watchGeneration
+        pendingExitPIDs = Set(unique)
+
+        var settingUp = true
+        for pid in unique {
+            if isProcessExited(pid) {
+                pendingExitPIDs.remove(pid)
+                continue
+            }
+            var exitedSynchronously = false
+            let handle = watchProcessExit(pid) { [weak self] in
+                if settingUp {
+                    exitedSynchronously = true
+                } else {
+                    self?.handleObservedProcessExit(pid: pid, generation: gen)
+                }
+            }
+            if exitedSynchronously {
+                handle?()
+                pendingExitPIDs.remove(pid)
+            } else if let handle {
+                if isProcessExited(pid) {
+                    handle()
+                    pendingExitPIDs.remove(pid)
+                } else {
+                    exitCancelHandles[pid] = handle
+                }
+            } else {
+                pendingExitPIDs.remove(pid)
+            }
+        }
+        settingUp = false
+
+        if pendingExitPIDs.isEmpty {
+            scheduleCoalescedReload()
+            return
+        }
+
+        exitTimeoutCancel = scheduleAfter(exitWatchTimeout) { [weak self] in
+            self?.handleExitWatchTimeout(generation: gen)
+        }
+    }
+
+    func handleMediaChanged(wasRecording: Bool, activities: [MediaActivity]) {
+        let isRecording = activities.contains(.screenRecording)
+        if !wasRecording && isRecording {
+            cancelAll()
+            hasReloadedForCurrentRecording = false
+        } else if wasRecording && !isRecording {
+            if !pendingExitPIDs.isEmpty {
+                mediaEndedDuringWatch = true
+                return
+            }
+            guard !hasReloadedForCurrentRecording else { return }
+            scheduleCoalescedReload()
+        }
+    }
+
+    func cancelAll() {
+        cancelExitWatch()
+        cancelPendingReload()
+    }
+
+    private func handleObservedProcessExit(pid: pid_t, generation: UInt64) {
+        guard generation == watchGeneration else { return }
+        if let cancel = exitCancelHandles.removeValue(forKey: pid) {
+            cancel()
+        }
+        guard pendingExitPIDs.remove(pid) != nil else { return }
+        guard pendingExitPIDs.isEmpty else { return }
+        exitTimeoutCancel?()
+        exitTimeoutCancel = nil
+        mediaEndedDuringWatch = false
+        scheduleCoalescedReload()
+    }
+
+    private func handleExitWatchTimeout(generation: UInt64) {
+        guard generation == watchGeneration else { return }
+        let remaining = pendingExitPIDs
+        let allExitedNow = !remaining.isEmpty && remaining.allSatisfy(isProcessExited)
+        let shouldReload = allExitedNow || mediaEndedDuringWatch
+        cancelExitWatch()
+        if shouldReload {
+            scheduleCoalescedReload()
+        }
+    }
+
+    private func scheduleCoalescedReload() {
+        guard pendingReloadCancel == nil else { return }
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        pendingReloadCancel = scheduleAfter(reloadDelay) { [weak self] in
+            guard let self, self.reloadGeneration == gen else { return }
+            self.pendingReloadCancel = nil
+            self.hasReloadedForCurrentRecording = true
+            _ = self.reloadAction()
+        }
+    }
+
+    private func cancelExitWatch() {
+        watchGeneration &+= 1
+        let handles = exitCancelHandles.values
+        exitCancelHandles.removeAll()
+        for cancel in handles { cancel() }
+        exitTimeoutCancel?()
+        exitTimeoutCancel = nil
+        pendingExitPIDs.removeAll()
+        mediaEndedDuringWatch = false
+    }
+
+    private func cancelPendingReload() {
+        reloadGeneration &+= 1
+        pendingReloadCancel?()
+        pendingReloadCancel = nil
     }
 }
 
@@ -1097,6 +1325,15 @@ final class IslandHost {
     private var recordingStoppingLatch = ScreenRecordingStoppingLatch()
     private var recordingStoppingClear: DispatchWorkItem?
     private let screenRecordingStopper = ScreenRecordingStopper()
+    private let screenRecordingReloader = ScreenRecordingControlReloader(reloadAction: {
+        let ok = ScreenRecordingControlReloader.reloadScreenshotControls()
+        if ok {
+            log.notice("reloaded com.apple.controls.screenshot via CHSControlService")
+        } else {
+            log.error("CHSControlService reload unavailable for com.apple.controls.screenshot")
+        }
+        return ok
+    })
     private var recordingStopping: Bool { recordingStoppingLatch.isActive(now: now) }
     private var avExpandedView: NSHostingView<AVModuleExpanded>?
     private let nativeAV = NativeAVSource()
@@ -1463,6 +1700,8 @@ final class IslandHost {
         }
         AirDropReceiveCorrelation.clear()
         pressHoldWork?.cancel()
+        recordingStoppingClear?.cancel()
+        screenRecordingReloader.cancelAll()
         removeOutsideClickMonitors()
         removeCampoPullUpMonitor()
     }
@@ -1742,6 +1981,7 @@ final class IslandHost {
         case let .signaled(pids):
             let list = pids.map(String.init).joined(separator: ",")
             log.notice("screen recording stop signaled SIGINT to screencapture pids=\(list, privacy: .public)")
+            screenRecordingReloader.watchSignaledPIDs(pids)
         case .fallback:
             log.notice("screen recording stop fell back to Cmd+Ctrl+Esc")
         }
@@ -2328,6 +2568,7 @@ final class IslandHost {
 
     private func mediaChanged(_ m: [MediaActivity]) {
         mediaExpanded = mediaExpansionAfterUpdate(mediaExpanded, activities: m)
+        let wasRecording = recordingStart != nil
         if !m.contains(.screenRecording) {
             recordingStart = nil
             screenRecordingArrivalOrder = nil
@@ -2336,6 +2577,7 @@ final class IslandHost {
             if recordingStart == nil { recordingStart = Date() }
             if screenRecordingArrivalOrder == nil { screenRecordingArrivalOrder = nextArrival() }
         }
+        screenRecordingReloader.handleMediaChanged(wasRecording: wasRecording, activities: m)
         let hasAV = m.contains { if case .av = $0 { return true }; return false }
         if !hasAV {
             avArrivalOrder = nil

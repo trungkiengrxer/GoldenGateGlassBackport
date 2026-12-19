@@ -30,6 +30,121 @@ private final class StopRecorder {
     var fallbackCount = 0
 }
 
+private final class FakeReloaderHarness {
+    final class ScheduledWork {
+        let id: Int
+        let delay: TimeInterval
+        let work: () -> Void
+        var cancelled = false
+        var executed = false
+
+        init(id: Int, delay: TimeInterval, work: @escaping () -> Void) {
+            self.id = id
+            self.delay = delay
+            self.work = work
+        }
+    }
+
+    var exitedPIDs: Set<pid_t> = []
+    var flipExitedOnWatchAttach: Set<pid_t> = []
+    var exitCallbacks: [pid_t: () -> Void] = [:]
+    var cancelledExitPIDs: [pid_t] = []
+    var watchedPIDs: [pid_t] = []
+    var scheduled: [ScheduledWork] = []
+    var reloadCount = 0
+
+    func makeReloader(
+        reloadDelay: TimeInterval = ScreenRecordingControlReloader.defaultReloadDelay,
+        exitWatchTimeout: TimeInterval = ScreenRecordingControlReloader.defaultExitWatchTimeout
+    ) -> ScreenRecordingControlReloader {
+        ScreenRecordingControlReloader(
+            reloadDelay: reloadDelay,
+            exitWatchTimeout: exitWatchTimeout,
+            reloadAction: { [weak self] in
+                self?.reloadCount += 1
+                return true
+            },
+            isProcessExited: { [weak self] pid in
+                self?.exitedPIDs.contains(pid) ?? true
+            },
+            watchProcessExit: { [weak self] pid, onExit in
+                guard let self else { return nil }
+                self.watchedPIDs.append(pid)
+                self.exitCallbacks[pid] = onExit
+                if self.flipExitedOnWatchAttach.remove(pid) != nil {
+                    self.exitedPIDs.insert(pid)
+                }
+                return { [weak self] in
+                    self?.cancelledExitPIDs.append(pid)
+                    self?.exitCallbacks.removeValue(forKey: pid)
+                }
+            },
+            scheduleAfter: { [weak self] delay, work in
+                guard let self else { return {} }
+                let item = ScheduledWork(id: self.scheduled.count + 1, delay: delay, work: work)
+                self.scheduled.append(item)
+                return { item.cancelled = true }
+            }
+        )
+    }
+
+    func simulateExit(_ pid: pid_t) {
+        exitedPIDs.insert(pid)
+        let cb = exitCallbacks.removeValue(forKey: pid)
+        cb?()
+    }
+
+    var pendingTimers: [ScheduledWork] {
+        scheduled.filter { !$0.cancelled && !$0.executed }
+    }
+
+    func fireNextPendingTimer(matchingDelay expectedDelay: TimeInterval? = nil) -> Bool {
+        guard let item = pendingTimers.first(where: { item in
+            guard let expectedDelay else { return true }
+            return abs(item.delay - expectedDelay) < 0.001
+        }) else { return false }
+        item.executed = true
+        item.work()
+        return true
+    }
+}
+
+private final class MockCHSNoReloadService: NSObject {
+    @objc class func sharedInstance() -> AnyObject? {
+        MockCHSNoReloadService()
+    }
+}
+
+private final class MockCHSNilSharedInstance: NSObject {
+    @objc class func sharedInstance() -> AnyObject? {
+        nil
+    }
+}
+
+private final class MockCHSValidService: NSObject {
+    struct Call {
+        let extensionBundleID: String
+        let kind: String?
+        let reason: String
+    }
+
+    static let shared = MockCHSValidService()
+    var calls: [Call] = []
+
+    @objc class func sharedInstance() -> AnyObject? {
+        shared
+    }
+
+    @objc(reloadControlsForExtension:kind:reason:)
+    func reloadControls(forExtension extensionBundleID: NSString, kind: NSString?, reason: NSString) {
+        calls.append(Call(
+            extensionBundleID: extensionBundleID as String,
+            kind: kind as String?,
+            reason: reason as String
+        ))
+    }
+}
+
 private func makeStopper(
     uid: uid_t = 501,
     processes: [FakeProcess],
@@ -72,6 +187,12 @@ enum ScreenRecordingStopTests {
         testLiveDarwinLibprocHelpers()
         testStoppingLatchDeduplicationAndExpiry()
         testStoppingLatchClearsOnRecordingEnd()
+        testReloaderWaitsUntilAllSignaledPIDsExit()
+        testReloaderImmediateESRCHAndAttachRace()
+        testReloaderCoalescesPIDExitAndMediaChanged()
+        testReloaderFiresOnMediaChangedActiveToInactive()
+        testReloaderCancellationAndSafetyTimeout()
+        testDynamicCHSControlServiceLookup()
         print("ScreenRecordingStop tests: \(passed)/\(passed + failures) passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -89,6 +210,7 @@ enum ScreenRecordingStopTests {
         check(stopper.matchingPIDs() == [200], "exactMatch.matchingPIDs")
         let outcome = stopper.stop()
         check(outcome == .signaled([200]), "exactMatch.outcomeSignaled")
+        check(outcome.signaledPIDs == [200], "exactMatch.signaledPIDsExposed")
         check(rec.signals.count == 1 && rec.signals[0].0 == 200 && rec.signals[0].1 == SIGINT,
               "exactMatch.sendsSIGINT")
         check(rec.fallbackCount == 0, "exactMatch.noFallback")
@@ -214,6 +336,7 @@ enum ScreenRecordingStopTests {
         check(stopper.matchingPIDs().isEmpty, "empty.matchingPIDsEmpty")
         let outcome = stopper.stop()
         check(outcome == .fallback, "empty.outcomeFallback")
+        check(outcome.signaledPIDs.isEmpty, "empty.signaledPIDsEmpty")
         check(rec.signals.isEmpty && rec.fallbackCount == 1, "empty.invokesFallbackOnce")
     }
 
@@ -309,5 +432,227 @@ enum ScreenRecordingStopTests {
               "clearOnEnd.secondRecordingCommitsImmediately")
         check(!latch.expire(generation: gen1), "clearOnEnd.staleGenerationDoesNotClearNewLatch")
         check(latch.isActive(now: 300.4), "clearOnEnd.newLatchStillActive")
+    }
+
+    static func testReloaderWaitsUntilAllSignaledPIDsExit() {
+        let h = FakeReloaderHarness()
+        let reloader = h.makeReloader()
+
+        reloader.watchSignaledPIDs([201, 202, 201])
+        check(h.watchedPIDs == [201, 202], "reloader.watchesUniqueSignaledPIDs")
+        check(h.reloadCount == 0, "reloader.doesNotFireImmediatelyAfterSignal")
+        check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 5.0) < 0.001,
+              "reloader.onlySafetyTimeoutPendingBeforeExit")
+
+        // First PID exits, second still alive -> reload must NOT be scheduled or fired.
+        h.simulateExit(201)
+        check(h.reloadCount == 0, "reloader.doesNotFireWhenOnlyOnePIDExited")
+        check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 5.0) < 0.001,
+              "reloader.noReloadTimerWhileSecondPIDAlive")
+
+        // Second PID exits -> safety timeout cancelled, 0.18 s reload scheduled, still not fired until delay elapses.
+        h.simulateExit(202)
+        check(h.reloadCount == 0, "reloader.waitsForCoalesceDelayAfterAllPIDsExit")
+        check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+              "reloader.schedulesReloadAfterAllPIDsExit")
+
+        // After 0.18 s elapses -> reload fires exactly once.
+        check(h.fireNextPendingTimer(matchingDelay: 0.18), "reloader.firesScheduledReload")
+        check(h.reloadCount == 1, "reloader.firedOnceAfterAllPIDsExit")
+        check(h.pendingTimers.isEmpty, "reloader.noRemainingTimersAfterReload")
+    }
+
+    static func testReloaderImmediateESRCHAndAttachRace() {
+        let h = FakeReloaderHarness()
+        let reloader = h.makeReloader()
+
+        // Already exited (ESRCH) before attach -> schedules reload without allocating exit watcher.
+        h.exitedPIDs.insert(250)
+        reloader.watchSignaledPIDs([250])
+        check(h.watchedPIDs.isEmpty, "reloader.esrchSkipsWatcherAttach")
+        check(h.reloadCount == 0 && h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+              "reloader.esrchSchedulesCoalescedReload")
+        check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 1,
+              "reloader.esrchFiresReloadOnce")
+
+        // Exits right between watch attach and post-attach ESRCH re-check -> cancels watcher and schedules reload.
+        h.flipExitedOnWatchAttach.insert(251)
+        reloader.watchSignaledPIDs([251])
+        check(h.watchedPIDs == [251] && h.cancelledExitPIDs.contains(251),
+              "reloader.postAttachESRCHCancelsWatcher")
+        check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+              "reloader.postAttachESRCHSchedulesReload")
+        check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 2,
+              "reloader.postAttachESRCHFiresReloadOnce")
+    }
+
+    static func testReloaderCoalescesPIDExitAndMediaChanged() {
+        // Case A: PID exits first, mediaChanged ends within the 0.18 s coalescing window -> single reload.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            reloader.watchSignaledPIDs([300])
+            h.simulateExit(300)
+            reloader.handleMediaChanged(wasRecording: true, activities: [])
+            check(h.reloadCount == 0, "coalesce.notFiredBeforeDelay")
+            check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+                  "coalesce.singlePendingTimerWhenBothOccur")
+            check(h.fireNextPendingTimer(matchingDelay: 0.18), "coalesce.firesSingleTimer")
+            check(h.reloadCount == 1, "coalesce.onlyFiredOnceWithinWindow")
+        }
+
+        // Case B: PID exits and 0.18 s reload fires before late mediaChanged end -> still only one reload.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            reloader.watchSignaledPIDs([301])
+            h.simulateExit(301)
+            check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 1,
+                  "coalesce.lateMediaChangedFirstReloadFires")
+            reloader.handleMediaChanged(wasRecording: true, activities: [])
+            check(h.pendingTimers.isEmpty && h.reloadCount == 1,
+                  "coalesce.lateMediaChangedDoesNotDuplicateReload")
+        }
+
+        // Case C: mediaChanged ends BEFORE signaled PID exits -> waits for PID exit, then fires once.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            reloader.watchSignaledPIDs([302])
+            reloader.handleMediaChanged(wasRecording: true, activities: [])
+            check(h.reloadCount == 0, "coalesce.mediaBeforeExitDoesNotFireEarly")
+            check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 5.0) < 0.001,
+                  "coalesce.mediaBeforeExitStillWaitsForPIDExit")
+            h.simulateExit(302)
+            check(h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+                  "coalesce.mediaBeforeExitSchedulesAfterPIDExit")
+            check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 1,
+                  "coalesce.mediaBeforeExitFiresOnceTotal")
+        }
+    }
+
+    static func testReloaderFiresOnMediaChangedActiveToInactive() {
+        let h = FakeReloaderHarness()
+        let reloader = h.makeReloader()
+
+        // Inactive -> inactive (unrelated media updates) does not schedule reload.
+        reloader.handleMediaChanged(wasRecording: false, activities: [])
+        reloader.handleMediaChanged(wasRecording: false, activities: [.av(.mic)])
+        check(h.pendingTimers.isEmpty && h.reloadCount == 0, "mediaChanged.inactiveToInactiveNoOp")
+
+        // Inactive -> active starts recording without reloading.
+        reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+        check(h.pendingTimers.isEmpty && h.reloadCount == 0, "mediaChanged.inactiveToActiveNoOp")
+
+        // Active -> active (mic toggled while recording) does not reload.
+        reloader.handleMediaChanged(wasRecording: true, activities: [.screenRecording, .av(.mic)])
+        check(h.pendingTimers.isEmpty && h.reloadCount == 0, "mediaChanged.activeToActiveNoOp")
+
+        // Active -> inactive (e.g. Cmd+Ctrl+Esc or menu bar stop) schedules coalesced reload and fires once.
+        reloader.handleMediaChanged(wasRecording: true, activities: [.av(.mic)])
+        check(h.reloadCount == 0 && h.pendingTimers.count == 1 && abs(h.pendingTimers[0].delay - 0.18) < 0.001,
+              "mediaChanged.activeToInactiveSchedulesReload")
+        check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 1,
+              "mediaChanged.activeToInactiveFiresOnce")
+
+        // Second recording session reloads again on its own active -> inactive transition.
+        reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+        reloader.handleMediaChanged(wasRecording: true, activities: [])
+        check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 2,
+              "mediaChanged.secondSessionReloadsAgain")
+    }
+
+    static func testReloaderCancellationAndSafetyTimeout() {
+        // New recording starting cancels both active exit sources and pending reload work.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.watchSignaledPIDs([400])
+            check(h.exitCallbacks[400] != nil, "cancel.exitWatcherActive")
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            check(h.cancelledExitPIDs.contains(400) && h.pendingTimers.isEmpty,
+                  "cancel.newRecordingCancelsActiveExitWatcher")
+
+            reloader.handleMediaChanged(wasRecording: true, activities: [])
+            check(h.pendingTimers.count == 1, "cancel.pendingReloadBeforeNewRecording")
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            check(h.pendingTimers.isEmpty && h.reloadCount == 0,
+                  "cancel.newRecordingCancelsPendingReload")
+        }
+
+        // deinit cancels active exit sources and pending timers.
+        do {
+            let h = FakeReloaderHarness()
+            var reloader: ScreenRecordingControlReloader? = h.makeReloader()
+            reloader?.watchSignaledPIDs([401])
+            check(h.exitCallbacks[401] != nil && h.pendingTimers.count == 1, "deinit.watcherArmed")
+            reloader = nil
+            check(h.cancelledExitPIDs.contains(401) && h.pendingTimers.isEmpty && h.reloadCount == 0,
+                  "deinit.cancelsExitWatchAndTimers")
+        }
+
+        // Safety timeout cancels stuck watcher without firing reload when recording hasn't ended.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.watchSignaledPIDs([402])
+            check(h.fireNextPendingTimer(matchingDelay: 5.0), "timeout.firesSafetyTimeout")
+            check(h.cancelledExitPIDs.contains(402) && h.pendingTimers.isEmpty && h.reloadCount == 0,
+                  "timeout.cancelsStuckWatcherWithoutSpuriousReload")
+        }
+
+        // Safety timeout schedules reload if mediaChanged already observed recording end while watching.
+        do {
+            let h = FakeReloaderHarness()
+            let reloader = h.makeReloader()
+            reloader.handleMediaChanged(wasRecording: false, activities: [.screenRecording])
+            reloader.watchSignaledPIDs([403])
+            reloader.handleMediaChanged(wasRecording: true, activities: [])
+            check(h.fireNextPendingTimer(matchingDelay: 5.0), "timeout.firesSafetyTimeoutWithMediaEnd")
+            check(h.cancelledExitPIDs.contains(403), "timeout.cancelsWatcherOnMediaEndTimeout")
+            check(h.fireNextPendingTimer(matchingDelay: 0.18) && h.reloadCount == 1,
+                  "timeout.schedulesReloadWhenMediaEndedDuringWatch")
+        }
+    }
+
+    static func testDynamicCHSControlServiceLookup() {
+        // Missing class safely no-ops.
+        check(!ScreenRecordingControlReloader.reloadScreenshotControls(classLookup: { _ in nil }),
+              "chsLookup.missingClassNoOps")
+
+        // Class missing sharedInstance safely no-ops.
+        check(!ScreenRecordingControlReloader.reloadScreenshotControls(classLookup: { _ in NSObject.self }),
+              "chsLookup.missingSharedInstanceNoOps")
+
+        // sharedInstance returning nil safely no-ops.
+        check(!ScreenRecordingControlReloader.reloadScreenshotControls(classLookup: { _ in MockCHSNilSharedInstance.self }),
+              "chsLookup.nilSharedInstanceNoOps")
+
+        // Service missing reloadControlsForExtension:kind:reason: safely no-ops.
+        check(!ScreenRecordingControlReloader.reloadScreenshotControls(classLookup: { _ in MockCHSNoReloadService.self }),
+              "chsLookup.missingReloadSelectorNoOps")
+
+        // Default NSClassFromString lookup in test binary (ChronoServices not linked) safely no-ops.
+        check(!ScreenRecordingControlReloader.reloadScreenshotControls(),
+              "chsLookup.defaultLookupWithoutChronoServicesNoOps")
+
+        // Valid mock CHSControlService receives exact extension, nil kind, and reason arguments.
+        MockCHSValidService.shared.calls.removeAll()
+        var lookedUpName: String?
+        let ok = ScreenRecordingControlReloader.reloadScreenshotControls(classLookup: { name in
+            lookedUpName = name
+            return MockCHSValidService.self
+        })
+        check(ok, "chsLookup.validMockReturnsTrue")
+        check(lookedUpName == "CHSControlService", "chsLookup.queriesCHSControlService")
+        check(MockCHSValidService.shared.calls.count == 1, "chsLookup.invokesReloadOnce")
+        if let call = MockCHSValidService.shared.calls.first {
+            check(call.extensionBundleID == "com.apple.controls.screenshot", "chsLookup.exactExtensionBundleID")
+            check(call.kind == nil, "chsLookup.kindIsNil")
+            check(call.reason == "GGIslandScreenRecordingStopped", "chsLookup.exactReason")
+        }
     }
 }

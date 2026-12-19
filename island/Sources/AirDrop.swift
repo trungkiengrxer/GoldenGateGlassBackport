@@ -516,9 +516,11 @@ private func isOnlyExchangeRequest(_ sendRequest: Any?) -> Bool {
 }
 
 private func parseReceiveTransfer(keyID: String?, dict: [String: Any]) -> AirDropTransferRecord? {
-    guard let id = parseTransferID(dict["receiveID"]) ?? parseTransferID(dict["id"]) ?? keyID,
-          let state = dict["state"] as? [String: Any] else { return nil }
     let ask = dict["askRequest"] as? [String: Any]
+    // sharingd sets NSUserNotification.identifier (XPC req["iden"]) and resolves SFAirDropInvocations.Cancel
+    // using Transfer.id.id (askRequest.id.id == map keyID), whereas dict["receiveID"] is a separate random UUID.
+    guard let id = parseTransferID(keyID) ?? parseTransferID(ask?["id"]) ?? parseTransferID(dict["id"]) ?? parseTransferID(dict["receiveID"]),
+          let state = dict["state"] as? [String: Any] else { return nil }
     let sender = airDropSenderName(
         composite: ask?["senderCompositeName"] as? String,
         computer: ask?["senderComputerName"] as? String,

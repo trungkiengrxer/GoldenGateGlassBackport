@@ -4,6 +4,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 import SwiftUI
 
 private var failures = 0
@@ -25,6 +26,7 @@ private func expect(_ condition: Bool, _ name: String) {
         disabledAndLockedOSD()
         keyboardBrightnessChiclets()
         muteClearLogic()
+        inflateTrackStability60fps()
         print("OSD HUD tests: \(checks - failures)/\(checks) passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -442,5 +444,180 @@ private func expect(_ condition: Bool, _ name: String) {
             )
         }
         expect(!deviceMuted && wroteCount == 1, "muteClear.dragWritesOnlyOnceWhileMuted")
+    }
+
+    @MainActor static func inflateTrackStability60fps() {
+        // 1x display metrics (1920x1080 @ 1x, sensorHeight = 34 -> 79 -> 93 pt expanded slider).
+        let desc = DisplayDescriptor(
+            displayID: 777,
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            scale: 1,
+            millimeters: CGSize(width: 527, height: 296),
+            isMain: true,
+            hasHardwareAperture: false
+        )
+        let metrics = DisplayComponent.displayMetrics(emulate: true, descriptor: desc)!
+        let geometry = metrics.geometry
+        let dt = 1.0 / 60.0
+        let c = Springs.contentInteraction
+
+        // Part A: Production IslandPanel.place pixel-rounding & top-anchor contract during reshape(79 -> 93).
+        let panel = IslandPanel(displayMetrics: metrics)
+        let panelModel = SliderModel(kind: .displayBrightness, value: 0.5)
+        let panelHost = hosted(SliderView(model: panelModel), size: SliderMetrics.size(inflated: false))
+        panel.show(.expanded(panelHost, size: SliderMetrics.size(inflated: false), type: nil, shape: .systemBanner))
+        for _ in 0..<180 where !panel.isIdle { panel.advance(dt: dt) }
+        let settledTopY = panelHost.frame.maxY
+
+        panelModel.inflated = true
+        panel.reshape(expanded: SliderMetrics.size(inflated: true))
+        var panelH: [Double] = []
+        var panelHostFrames: [CGRect] = []
+        var panelTopDriftMax: CGFloat = 0
+        var panelAllIntegerSizes = true
+        for f in 1...55 {
+            panel.advance(dt: dt)
+            let h = Double(panel.currentShape.frame.height)
+            let hf = panelHost.frame
+            panelH.append(h)
+            panelHostFrames.append(hf)
+            panelTopDriftMax = max(panelTopDriftMax, abs(hf.maxY - settledTopY))
+            if hf.width != hf.width.rounded() || hf.height != hf.height.rounded() {
+                panelAllIntegerSizes = false
+            }
+            if f >= 50 && panel.isIdle { break }
+        }
+        panel.retireDisplay()
+
+        // IslandAnimator.step checks settled() after stepping all 5 springs, so the frame before settlement
+        // holds ~92.999 (< 93.0) and the settlement frame (t = 49/60 = 0.817 s) snaps to exact 93.0.
+        let settleIndex = panelH.firstIndex(where: { abs($0 - 93.0) < 1e-9 }) ?? -1
+        let hasSettle = settleIndex >= 48 && settleIndex < panelH.count
+        expect(hasSettle
+               && abs(panelH[0] - 78.5122) < 0.02
+               && abs(panelH[1] - 79.0017) < 0.02
+               && panelH[settleIndex - 1] > 92.99 && panelH[settleIndex - 1] < 93.0
+               && abs(panelH[settleIndex] - 93.0) < 1e-9,
+               "inflate60fps.panelSpringMilestones fr1=\(panelH.first ?? -1) fr2=\(panelH.dropFirst().first ?? -1) settleFrame=\(settleIndex + 1) preSettle=\(hasSettle ? panelH[settleIndex - 1] : -1)")
+        let preSettleFrame = hasSettle ? panelHostFrames[settleIndex - 1] : .zero
+        let settleFrame = hasSettle ? panelHostFrames[settleIndex] : .zero
+        let settleDX = abs(settleFrame.origin.x - preSettleFrame.origin.x)
+        let settleDY = abs(settleFrame.origin.y - preSettleFrame.origin.y)
+        expect(hasSettle
+               && panelAllIntegerSizes
+               && panelTopDriftMax < 1e-9
+               && panelHostFrames[0].size == CGSize(width: 309, height: 79)
+               && panelHostFrames[1].size == CGSize(width: 309, height: 79)
+               && preSettleFrame.size == settleFrame.size
+               && settleDX < 1e-9 && settleDY < 1e-9,
+               "inflate60fps.panelPlacePixelRoundedTopAnchoredNoSettlementSnap dx=\(settleDX) dy=\(settleDY) size=\(settleFrame.size)")
+
+        // Part B: 1x-scale 60 fps NSHostingView + SliderView + FluidSpring rendered track centroid test.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let canvasW = 520, canvasH = 480
+        let midX: CGFloat = 260, topY: CGFloat = 473
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+        container.wantsLayer = true
+        let front = NSView(frame: container.bounds)
+        front.wantsLayer = true
+        front.layer?.contentsScale = 1
+        container.addSubview(front)
+
+        let model = SliderModel(kind: .displayBrightness, value: 0.5)
+        let host = NSHostingView(rootView: SliderView(model: model).environment(\.displayScale, 1))
+        host.wantsLayer = true
+        host.layer?.contentsScale = 1
+        host.frame = CGRect(x: midX - 309.0 / 2, y: topY - 79, width: 309, height: 79)
+        front.addSubview(host)
+
+        let win = NSWindow(contentRect: container.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        win.contentView = container
+        host.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+
+        func measureTrackCentroid() -> Double {
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            let cs = CGColorSpaceCreateDeviceRGB()
+            var buf = [UInt8](repeating: 0, count: canvasW * canvasH * 4)
+            buf.withUnsafeMutableBytes { ptr in
+                guard let ctx = CGContext(data: ptr.baseAddress, width: canvasW, height: canvasH,
+                                          bitsPerComponent: 8, bytesPerRow: canvasW * 4, space: cs,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                      let layer = front.layer else { return }
+                layer.render(in: ctx)
+            }
+            var wsum = 0.0, ysum = 0.0
+            for yScreen in 40...60 {
+                let off = (yScreen * canvasW + 186) * 4
+                let l = Int(buf[off])
+                if l > 0 { wsum += Double(l); ysum += Double(yScreen * l) }
+            }
+            return wsum > 0 ? ysum / wsum : -1
+        }
+
+        let preCent = measureTrackCentroid()
+        model.inflated = true
+        var sh = FluidSpring(value: 79.0, velocity: 0)
+        var sw = FluidSpring(value: 309.0, velocity: 0)
+        var heights: [Double] = []
+        var centroids: [Double] = []
+        var minStepDelta = Double.greatestFiniteMagnitude
+        var prevCent = preCent
+
+        for f in 1...55 {
+            if f > 1 { RunLoop.current.run(until: Date(timeIntervalSinceNow: dt)) }
+            if sh.settled(target: 93.0) && sw.settled(target: 321.0) {
+                sh = FluidSpring(value: 93.0, velocity: 0)
+                sw = FluidSpring(value: 321.0, velocity: 0)
+            } else {
+                sh.step(to: 93.0, response: c.response, damping: c.damping, dt: dt, impulse: c.retargetImpulse)
+                sw.step(to: 321.0, response: c.response, damping: c.damping, dt: dt, impulse: c.retargetImpulse)
+            }
+            let rw = geometry.roundPx(CGFloat(sw.value))
+            let rh = geometry.roundPx(CGFloat(sh.value))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            host.setFrameSize(CGSize(width: rw, height: rh))
+            host.setFrameOrigin(CGPoint(x: midX - rw / 2, y: topY - rh))
+            CATransaction.commit()
+
+            let cent = measureTrackCentroid()
+            heights.append(sh.value)
+            centroids.append(cent)
+            minStepDelta = min(minStepDelta, cent - prevCent)
+            prevCent = cent
+            if sh.value == 93.0 { break }
+        }
+        win.orderOut(nil)
+
+        let has50Frames = heights.count >= 50 && centroids.count >= 50
+        let fr1DipOK = has50Frames && abs(heights[0] - 78.5122) < 0.02
+        let fr2RecoverOK = has50Frames && abs(heights[1] - 79.0017) < 0.02
+        let fr49To50SettleOK = has50Frames && heights[48] > 92.99 && heights[48] < 93.0 && abs(heights[49] - 93.0) < 1e-9
+        expect(fr1DipOK && fr2RecoverOK && fr49To50SettleOK,
+               "inflate60fps.springTrajectory fr1=\(heights.first ?? -1) fr2=\(heights.dropFirst().first ?? -1) count=\(heights.count)")
+
+        // 1. Zero hover-start downward jump before growth (fr1 & fr2 stay at pre centroid).
+        let noHoverStartJump = has50Frames
+            && preCent > 0
+            && abs(centroids[0] - preCent) < 1e-6
+            && abs(centroids[1] - preCent) < 1e-6
+        expect(noHoverStartJump,
+               "inflate60fps.zeroHoverStartDownwardJump pre=\(preCent) fr1=\(centroids.first ?? -1) fr2=\(centroids.dropFirst().first ?? -1)")
+
+        // 2. Monotonic non-decreasing track centroid (zero mid-growth upward reversal) and full +7 px travel.
+        let monotonicOK = has50Frames
+            && minStepDelta >= -1e-6
+            && abs((centroids.last! - preCent) - 7.0) < 0.05
+        expect(monotonicOK,
+               "inflate60fps.monotonicTrackCentroid minDelta=\(minStepDelta) travel=\((centroids.last ?? 0) - preCent)")
+
+        // 3. Zero late settlement snap (delta == 0 at fr49 -> fr50, t = 0.817 s).
+        let settleDelta = has50Frames ? abs(centroids[49] - centroids[48]) : -1
+        expect(has50Frames && settleDelta == 0,
+               "inflate60fps.zeroLateSettlementSnap fr49=\(has50Frames ? centroids[48] : -1) fr50=\(has50Frames ? centroids[49] : -1) delta=\(settleDelta)")
     }
 }

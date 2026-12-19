@@ -769,6 +769,123 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         cancelMonitor.cancel()
         ok(cancelledIDs == ["RX-10", "TX-20"], "monitor.cancelAllStillCancelsEveryActiveTransfer (\(cancelledIDs))")
 
+        // Real sharingd wire contract: Transfer.id.id (keyID / askRequest.id.id) != dict["receiveID"] (random UUID).
+        // receiveTransferIDs (NotificationCenter correlation) and cancelTransfer must both use TransferIdentifier, never receiveID.
+        let transferUUID = "550E8400-E29B-41D4-A716-446655440000"
+        let separateReceiveUUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        let keyVsReceiveActive = snap([
+            "receiveTransfers": [
+                ["id": transferUUID],
+                [
+                    "receiveID": separateReceiveUUID,
+                    "askRequest": [
+                        "id": ["id": transferUUID],
+                        "senderCompositeName": "Minh Nguyen",
+                    ],
+                    "state": [
+                        "transferring": [
+                            "progress": ["transferring": ["totalBytes": 1000, "bytesCopied": 500]],
+                        ]
+                    ],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let keyVsReceiveOpen = snap([
+            "receiveTransfers": [
+                ["id": transferUUID],
+                [
+                    "receiveID": separateReceiveUUID,
+                    "askRequest": [
+                        "id": ["id": transferUUID],
+                        "senderCompositeName": "Minh Nguyen",
+                    ],
+                    "state": ["waitingForOpenResponse": ["importedURLs": ["file:///Users/test/Downloads/photo.heic"]]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        var idMismatchTracker = AirDropSnapshotTracker()
+        _ = idMismatchTracker.apply(emptySnap!)
+        let idActiveOut = idMismatchTracker.apply(keyVsReceiveActive)
+        let idOpenOut = idMismatchTracker.apply(keyVsReceiveOpen)
+        ok(keyVsReceiveActive.records.first?.id == transferUUID
+           && idActiveOut.activeTransferIDs == [transferUUID]
+           && idActiveOut.progress?.receiveTransferIDs == [transferUUID]
+           && idOpenOut.progress?.receiveTransferIDs == [transferUUID],
+           "wire.receivePrefersKeyIDOverReceiveID")
+
+        let idCancelMonitor = AirDropMonitor(observeSystem: false)!
+        var idCancelled: [String] = []
+        idCancelMonitor.onCancelTransferID = { idCancelled.append($0) }
+        idCancelMonitor.receive(keyVsReceiveActive)
+        _ = idCancelMonitor.cancel(at: 0)
+        idCancelMonitor.cancel()
+        ok(idCancelled == [transferUUID, transferUUID],
+           "monitor.cancelTargetsTransferIDNotReceiveID (\(idCancelled))")
+
+        // When keyID is nil or malformed/whitespace, fall through to askRequest["id"] before receiveID.
+        let askTransferUUID = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB"
+        let askPlainUUID = "11111111-2222-3333-4444-555555555555"
+        let otherReceiveUUID = "99999999-8888-7777-6666-555555555555"
+        let blankKeyAskWrapped = snap([
+            "receiveTransfers": [
+                ["id": "   \t\n "],
+                [
+                    "receiveID": otherReceiveUUID,
+                    "askRequest": [
+                        "id": ["id": askTransferUUID],
+                        "senderCompositeName": "Alice",
+                    ],
+                    "state": ["autoAccepted": [:]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let blankKeyAskString = snap([
+            "receiveTransfers": [
+                "   ": [
+                    "receiveID": otherReceiveUUID,
+                    "askRequest": [
+                        "id": askPlainUUID,
+                        "senderCompositeName": "Bob",
+                    ],
+                    "state": ["autoAccepted": [:]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        let fallbackOnlyReceive = snap([
+            "receiveTransfers": [
+                ["id": "   "],
+                [
+                    "receiveID": otherReceiveUUID,
+                    "askRequest": ["senderCompositeName": "Carol"],
+                    "state": ["autoAccepted": [:]],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        var askFallbackTracker = AirDropSnapshotTracker()
+        _ = askFallbackTracker.apply(emptySnap!)
+        let askWrappedOut = askFallbackTracker.apply(blankKeyAskWrapped)
+        let askStringOut = askFallbackTracker.apply(blankKeyAskString)
+        let receiveFallbackOut = askFallbackTracker.apply(fallbackOnlyReceive)
+        let askCancelMonitor = AirDropMonitor(observeSystem: false)!
+        var askCancelled: [String] = []
+        askCancelMonitor.onCancelTransferID = { askCancelled.append($0) }
+        askCancelMonitor.receive(blankKeyAskWrapped)
+        _ = askCancelMonitor.cancel(at: 0)
+        askCancelMonitor.receive(blankKeyAskString)
+        askCancelMonitor.cancel()
+        ok(blankKeyAskWrapped.records.first?.id == askTransferUUID
+           && askWrappedOut.progress?.receiveTransferIDs == [askTransferUUID]
+           && blankKeyAskString.records.first?.id == askPlainUUID
+           && askStringOut.progress?.receiveTransferIDs == [askPlainUUID]
+           && receiveFallbackOut.progress?.receiveTransferIDs == [otherReceiveUUID]
+           && askCancelled == [askTransferUUID, askPlainUUID],
+           "wire.blankKeyIDFallsThroughToAskRequestIDBeforeReceiveID (\(askCancelled))")
+
         // Task 5: importing / saving wire states map to isSaving == true.
         let savingSnap = snap([
             "receiveTransfers": [

@@ -133,7 +133,6 @@ struct SliderView: View {
         // icon never move relative to the island; SwiftUI only animates the icon scale and the tick closing.
         GeometryReader { g in content(g.size) }
             .environment(\.colorScheme, .dark)
-            .animation(SliderMetrics.inflateSpring, value: model.inflated)
     }
 
     private func content(_ size: CGSize) -> some View {
@@ -172,10 +171,12 @@ struct SliderView: View {
             }
         }
         // Scale around the fixed 39 pt box's trailing edge (after .frame) so variable-width speaker glyphs do not shift
-        // left by 0.1 * width when inflated; apply the -0.5 pt brightness offset after scaling (0x2b1ae9a5c).
+        // left by 0.1 * width when inflated; scope inflateSpring directly after .scaleEffect (before .frame(height:) and
+        // .offset, matching 27.3 SystemBannerUI 0x2b1ae9570) and apply the -0.5 pt brightness offset after scaling (0x2b1ae9a5c).
         aligned
             .frame(width: icon.width, alignment: model.kind == .displayBrightness ? .center : .leading)
             .scaleEffect(model.inflated ? SliderMetrics.iconInflatedScale : 1, anchor: .trailing)
+            .animation(SliderMetrics.inflateSpring, value: model.inflated)
             .frame(height: icon.height, alignment: .center)
             .offset(x: icon.minX, y: icon.minY + (model.kind == .displayBrightness ? -0.5 : 0))
     }
@@ -197,19 +198,27 @@ private struct TrackView: View {
                     .frame(width: max(0, g.size.width * clamped))
             }
             .foregroundStyle(.white)
-            .mask { TickMask(progress: tickProgress).fill(style: FillStyle(eoFill: true)) }
+            .mask {
+                TickMask(progress: tickProgress)
+                    .fill(style: FillStyle(eoFill: true))
+                    .animation(SliderMetrics.inflateSpring, value: tickProgress)
+            }
             .overlay {
-                if showsKnob {
-                    // [I] Horizontal Capsule thumb matching 27.3 DesignLibrary.MacLinearSliderKnob -> GenericKnob<Capsule>
-                    // (ControlBorderShapeStyle + shadow; macOS 26.6 native SwiftUI.Slider .small measured 18 x 14 pt).
-                    let knob = SliderMetrics.knobFrame(value: clamped, trackWidth: g.size.width, trackHeight: g.size.height)
-                    Capsule()
-                        .fill(Color(white: 0.94))
-                        .overlay(Capsule().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5))
-                        .frame(width: knob.width, height: knob.height)
-                        .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
-                        .position(x: knob.midX, y: knob.midY)
-                }
+                Color.clear
+                    .overlay {
+                        if showsKnob {
+                            // [I] Horizontal Capsule thumb matching 27.3 DesignLibrary.MacLinearSliderKnob -> GenericKnob<Capsule>
+                            // (ControlBorderShapeStyle + shadow; macOS 26.6 native SwiftUI.Slider .small measured 18 x 14 pt).
+                            let knob = SliderMetrics.knobFrame(value: clamped, trackWidth: g.size.width, trackHeight: g.size.height)
+                            Capsule()
+                                .fill(Color(white: 0.94))
+                                .overlay(Capsule().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5))
+                                .frame(width: knob.width, height: knob.height)
+                                .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
+                                .position(x: knob.midX, y: knob.midY)
+                        }
+                    }
+                    .animation(SliderMetrics.inflateSpring, value: showsKnob)
             }
         }
     }
