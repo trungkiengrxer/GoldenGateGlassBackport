@@ -5,6 +5,8 @@
 #import <xpc/xpc.h>
 #import <notify.h>
 #include <unistd.h>
+#include <errno.h>
+#include <signal.h>
 #include <mach-o/dyld.h>
 #import <dlfcn.h>
 
@@ -127,6 +129,126 @@ static BOOL xpcHasAlertContent(void *reqPtr) {
            gg_notification_suppression_filter_xpc(reqPtr, "attr", rawXpcGetValue) != NULL;
 }
 
+static NSString *loadedLegibilityPath(void) {
+    Dl_info info;
+    memset(&info, 0, sizeof info);
+    if (dladdr((const void *)gg_notification_suppression_filter_xpc, &info) && info.dli_fname) {
+        return @(info.dli_fname).stringByResolvingSymlinksInPath;
+    }
+    return nil;
+}
+
+static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, pid_t peerPID, const char *expectedDylib) {
+    NSString *actualDylib = loadedLegibilityPath();
+    NSString *wantedDylib = @(expectedDylib).stringByResolvingSymlinksInPath;
+    if (!actualDylib.length || ![actualDylib isEqualToString:wantedDylib]) {
+        fprintf(stderr, "sandbox probe loaded wrong dylib: actual=%s expected=%s\n",
+                actualDylib.UTF8String ?: "(null)", wantedDylib.UTF8String ?: "(null)");
+        return 10;
+    }
+    if (expectAlive) {
+        // Prove the App Sandbox signal rule is actively blocking kill(pid, 0) on the outside-sandbox peer.
+        errno = 0;
+        if (kill(peerPID, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "sandbox probe expected EPERM from kill(%d, 0), got errno=%d\n", peerPID, errno);
+            return 11;
+        }
+    }
+    extern void gg_notification_subscribe_replacements(const char *name);
+    gg_notification_suppression_install_classes([FakeUNSRecord class], [FakeUNSettings class], [FakeDNDDetails class]);
+    gg_notification_subscribe_replacements(notifyName);
+
+    BOOL unsSuppressed = isSuppressed(makeRecord(@"sb-uns", @"MTAlarmCategory", nil, YES), nil, YES);
+    xpc_object_t rec = makeXPCRecord(0xA1, "com.apple.clock", "MTAlarmCategory", "sb-xpc",
+                                     "Clock", "Alarm", nil, nil, YES);
+    void *req = gg_notification_suppression_filter_xpc((__bridge void *)rec, "req", rawXpcGetValue);
+    BOOL xpcSuppressed = (req != NULL && !xpcHasAlertContent(req) &&
+                          gg_notification_suppression_filter_xpc(req, "soun", rawXpcGetValue) != NULL);
+    if (expectAlive) {
+        if (!unsSuppressed || !xpcSuppressed) {
+            fprintf(stderr, "sandbox probe (Foundation-only) failed to suppress live peer %d: uns=%d xpc=%d\n",
+                    peerPID, unsSuppressed, xpcSuppressed);
+            return 12;
+        }
+    } else {
+        if (unsSuppressed || !(req != NULL && xpcHasAlertContent(req))) {
+            fprintf(stderr, "sandbox probe (Foundation-only) falsely suppressed dead peer %d: uns=%d xpc=%d\n",
+                    peerPID, unsSuppressed, xpcSuppressed);
+            return 13;
+        }
+    }
+
+    // Exercise the dynamic NSRunningApplication branch inside the sandbox without linking AppKit.
+    void *appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+    Class runningAppCls = NSClassFromString(@"NSRunningApplication");
+    if (!appkit || !runningAppCls) {
+        fprintf(stderr, "sandbox probe could not dlopen AppKit\n");
+        return 14;
+    }
+    BOOL unsAfterAppKit = isSuppressed(makeRecord(@"sb-uns-ak", @"MTAlarmCategory", nil, YES), nil, YES);
+    if (unsAfterAppKit != expectAlive) {
+        fprintf(stderr, "sandbox probe (with AppKit) mismatch for peer %d: got=%d expected=%d\n",
+                peerPID, unsAfterAppKit, expectAlive);
+        return 15;
+    }
+    if (expectAlive) {
+        // Also verify a live outside-sandbox GUI process visible to NSRunningApplication when present.
+        SEL byBundleSel = NSSelectorFromString(@"runningApplicationsWithBundleIdentifier:");
+        SEL pidSel = NSSelectorFromString(@"processIdentifier");
+        if ([runningAppCls respondsToSelector:byBundleSel]) {
+            NSArray *bundles = @[@"com.apple.controlcenter", @"com.apple.finder", @"com.apple.dock"];
+            pid_t guiPID = 0;
+            for (NSString *bid in bundles) {
+                NSArray *apps = ((id (*)(id, SEL, id))objc_msgSend)(runningAppCls, byBundleSel, bid);
+                for (id app in apps) {
+                    if ([app respondsToSelector:pidSel]) {
+                        pid_t p = ((pid_t (*)(id, SEL))objc_msgSend)(app, pidSel);
+                        if (p > 0 && p != getpid()) { guiPID = p; break; }
+                    }
+                }
+                if (guiPID > 0) break;
+            }
+            if (guiPID > 0) {
+                errno = 0;
+                if (kill(guiPID, 0) == 0 || errno != EPERM) {
+                    fprintf(stderr, "sandbox probe expected EPERM for GUI pid %d, got errno=%d\n", guiPID, errno);
+                    return 16;
+                }
+                int tok = NOTIFY_TOKEN_INVALID;
+                if (notify_register_check(notifyName, &tok) == NOTIFY_STATUS_OK) {
+                    notify_set_state(tok, ((uint64_t)guiPID << 32) | 2);
+                    BOOL guiSuppressed = isSuppressed(makeRecord(@"sb-gui", @"MTAlarmCategory", nil, YES), nil, YES);
+                    notify_set_state(tok, ((uint64_t)peerPID << 32) | 2);
+                    notify_cancel(tok);
+                    if (!guiSuppressed) {
+                        fprintf(stderr, "sandbox probe failed to suppress live GUI pid %d\n", guiPID);
+                        return 17;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int launchSandboxedProbe(NSString *exePath, NSString *mode, NSString *notifyName,
+                                pid_t peerPID, NSString *expectedDylib) {
+    NSTask *sb = [NSTask new];
+    sb.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sandbox-exec"];
+    sb.arguments = @[
+        @"-p", @"(version 1)(allow default)(deny signal)(allow signal (target same-sandbox))",
+        exePath, mode, notifyName, [NSString stringWithFormat:@"%d", peerPID], expectedDylib ?: @""
+    ];
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    if (expectedDylib.length && !env[@"DYLD_LIBRARY_PATH"]) {
+        env[@"DYLD_LIBRARY_PATH"] = expectedDylib.stringByDeletingLastPathComponent;
+    }
+    sb.environment = env;
+    if (![sb launchAndReturnError:NULL]) return -1;
+    [sb waitUntilExit];
+    return sb.terminationStatus;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc == 2 && strcmp(argv[1], "--replacement-host") == 0) {
@@ -138,6 +260,11 @@ int main(int argc, const char **argv) {
             fflush(stdout);
             (void)getchar();
             return 0; // Leave a stale alarm bit, like an abrupt ControlCenter exit.
+        }
+        if (argc == 5 && (strcmp(argv[1], "--sandbox-check-live") == 0 ||
+                          strcmp(argv[1], "--sandbox-check-dead") == 0)) {
+            BOOL expectAlive = strcmp(argv[1], "--sandbox-check-live") == 0;
+            return runSandboxChildProbe(expectAlive, argv[2], (pid_t)atoi(argv[3]), argv[4]);
         }
         // Real host runtime ABI check on 26.6 UserNotificationsCore & DoNotDisturb.
         dlopen("/System/Library/PrivateFrameworks/UserNotificationsCore.framework/UserNotificationsCore", RTLD_NOW);
@@ -175,10 +302,19 @@ int main(int argc, const char **argv) {
             NSData *signal = [ready.fileHandleForReading readDataOfLength:1];
             expect(signal.length == 1 && isSuppressed(makeRecord(@"live", @"MTAlarmCategory", nil, YES), nil, YES),
                    @"livePeerReplacesAlarm");
+            NSString *exePath = NSProcessInfo.processInfo.arguments.firstObject;
+            NSString *dylibPath = loadedLegibilityPath();
+            pid_t hostPID = host.processIdentifier;
+            expect(signal.length == 1 &&
+                   launchSandboxedProbe(exePath, @"--sandbox-check-live", name, hostPID, dylibPath) == 0,
+                   @"sandbox.livePeerOutsideSandboxSuppressesAlarm");
             [input.fileHandleForWriting closeFile];
             [host waitUntilExit];
             expect(host.terminationStatus == 0 && !isSuppressed(makeRecord(@"stale", @"MTAlarmCategory", nil, YES), nil, YES),
                    @"deadPeerPreservesAlarm");
+            expect(host.terminationStatus == 0 &&
+                   launchSandboxedProbe(exePath, @"--sandbox-check-dead", name, hostPID, dylibPath) == 0,
+                   @"sandbox.deadPeerPreservesAlarm");
         } else {
             expect(NO, @"launchReplacementHost");
         }
@@ -453,6 +589,194 @@ int main(int argc, const char **argv) {
         xpc_dictionary_set_value(removeMsg, "uuids", uuidsArr);
         void *uuidsOut = gg_notification_suppression_filter_xpc((__bridge void *)removeMsg, "uuids", rawXpcGetValue);
         expect(uuidsOut == (__bridge void *)uuidsArr, @"xpc.removeDisplayedUUIDsUntouched");
+
+        // 13b. Multi-alert fail-open correlation (AUD-P1-05): concurrent alerts of the same kind
+        //      cannot be uniquely correlated across the 6-bit mask and must preserve native UI.
+        xpc_object_t multiAlarmMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t multiAlarmArr = xpc_array_create(NULL, 0);
+        xpc_object_t multiAlarmA = makeXPCRecord(0x61, "com.apple.clock", "MTAlarmCategory", "alarm-a",
+                                                 "Clock", "Alarm A", nil, nil, YES);
+        xpc_object_t multiAlarmB = makeXPCRecord(0x62, "com.apple.clock", "MTAlarmCategory", "alarm-b",
+                                                 "Clock", "Alarm B", nil, nil, YES);
+        xpc_array_append_value(multiAlarmArr, multiAlarmA);
+        xpc_array_append_value(multiAlarmArr, multiAlarmB);
+        xpc_array_append_value(multiAlarmArr, lowBatApp);
+        xpc_array_append_value(multiAlarmArr, mailRec);
+        xpc_dictionary_set_value(multiAlarmMsg, "n", multiAlarmArr);
+        xpc_object_t multiAlarmOut = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)multiAlarmMsg, "n", rawXpcGetValue);
+        expect(multiAlarmOut != NULL && xpc_get_type(multiAlarmOut) == XPC_TYPE_ARRAY &&
+               xpc_array_get_count(multiAlarmOut) == 3 &&
+               xpc_array_get_value(multiAlarmOut, 0) == multiAlarmA &&
+               xpc_array_get_value(multiAlarmOut, 1) == multiAlarmB &&
+               xpc_array_get_value(multiAlarmOut, 2) == mailRec,
+               @"xpc.multiAlarmRestoreArrayFailsOpen");
+
+        // While bit 2 (firing alarm) is ambiguous, live XPC and UNS alarm alerts fail open,
+        // while unambiguous bits (e.g. timer bit 1, low battery bit 4) stay suppressed.
+        xpc_object_t liveAmbAlarm = makeXPCRecord(0x61, "com.apple.clock", "MTAlarmCategory", "alarm-a",
+                                                  "Clock", "Alarm A", nil, nil, YES);
+        void *liveAmbReq = gg_notification_suppression_filter_xpc((__bridge void *)liveAmbAlarm, "req", rawXpcGetValue);
+        xpc_object_t silentAmbAlarm = makeXPCRecord(0x62, "com.apple.clock", "MTAlarmCategory", "alarm-b",
+                                                    "Clock", "Alarm B", nil, nil, NO);
+        void *silentAmbReq = gg_notification_suppression_filter_xpc((__bridge void *)silentAmbAlarm, "req", rawXpcGetValue);
+        FakeUNSRecord *unsAmbAlarm = makeRecord(@"uns-amb-alarm", @"MTAlarmCategory", nil, YES);
+        xpc_object_t liveUnambTimer = makeXPCRecord(0x66, "com.apple.clock", "MTTimerCategory", "timer-ok",
+                                                    "Clock", "Timer", nil, nil, YES);
+        void *liveUnambTimerReq = gg_notification_suppression_filter_xpc((__bridge void *)liveUnambTimer, "req", rawXpcGetValue);
+        expect(liveAmbReq != NULL && xpcHasAlertContent(liveAmbReq) &&
+               silentAmbReq != NULL && [unsAmbAlarm shouldPresentAlert] == 1 &&
+               liveUnambTimerReq != NULL && !xpcHasAlertContent(liveUnambTimerReq),
+               @"xpc.multiAlarmAmbiguityFailsOpenLiveAndUNS");
+
+        // An unrelated per-app array (e.g. Mail) must not clear Clock's active multi-alarm ambiguity.
+        xpc_object_t mailOnlyMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t mailOnlyArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(mailOnlyArr, mailRec);
+        xpc_dictionary_set_value(mailOnlyMsg, "n", mailOnlyArr);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)mailOnlyMsg, "n", rawXpcGetValue);
+        xpc_object_t stillAmbAlarm = makeXPCRecord(0x62, "com.apple.clock", "MTAlarmCategory", "alarm-b",
+                                                   "Clock", "Alarm B", nil, nil, YES);
+        void *stillAmbReq = gg_notification_suppression_filter_xpc((__bridge void *)stillAmbAlarm, "req", rawXpcGetValue);
+        expect(stillAmbReq != NULL && xpcHasAlertContent(stillAmbReq),
+               @"xpc.unrelatedAppArrayDoesNotClearMultiAlarmAmbiguity");
+
+        // Removing one concurrent alarm UUID (after only deduped {0x61, 0x62} were seen) resolves bit 2 ambiguity.
+        xpc_object_t removeOneMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t removeOneArr = xpc_array_create(NULL, 0);
+        uint8_t u61[16];
+        memset(u61, 0x61, sizeof u61);
+        xpc_array_append_value(removeOneArr, xpc_data_create(u61, sizeof u61));
+        xpc_dictionary_set_value(removeOneMsg, "uuids", removeOneArr);
+        void *removeOneOut = gg_notification_suppression_filter_xpc((__bridge void *)removeOneMsg, "uuids", rawXpcGetValue);
+        xpc_object_t postResolveAlarm = makeXPCRecord(0x67, "com.apple.clock", "MTAlarmCategory", "alarm-after",
+                                                      "Clock", "Alarm After", nil, nil, YES);
+        void *postResolveReq = gg_notification_suppression_filter_xpc((__bridge void *)postResolveAlarm, "req", rawXpcGetValue);
+        expect(removeOneOut == (__bridge void *)removeOneArr &&
+               postResolveReq != NULL && !xpcHasAlertContent(postResolveReq),
+               @"xpc.multiAlarmResolvesOnRemoveDisplayedUUID");
+
+        // A 3rd live alarm arriving during active ambiguity must be tracked so removing 1 of the original 2
+        // does not prematurely clear ambiguity while 2 alarms remain concurrent.
+        xpc_object_t triAlarmMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t triAlarmArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(triAlarmArr, makeXPCRecord(0x6A, "com.apple.clock", "MTAlarmCategory", "tri-a",
+                                                          "Clock", "Tri A", nil, nil, YES));
+        xpc_array_append_value(triAlarmArr, makeXPCRecord(0x6B, "com.apple.clock", "MTAlarmCategory", "tri-b",
+                                                          "Clock", "Tri B", nil, nil, YES));
+        xpc_dictionary_set_value(triAlarmMsg, "n", triAlarmArr);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)triAlarmMsg, "n", rawXpcGetValue);
+        xpc_object_t triLiveC = makeXPCRecord(0x6C, "com.apple.clock", "MTAlarmCategory", "tri-c",
+                                              "Clock", "Tri C", nil, nil, YES);
+        void *triLiveCReq = gg_notification_suppression_filter_xpc((__bridge void *)triLiveC, "req", rawXpcGetValue);
+        // Remove {0x6A}: {0x6B, 0x6C} are still concurrent -> must stay ambiguous!
+        xpc_object_t rmAMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t rmAArr = xpc_array_create(NULL, 0);
+        uint8_t u6A[16];
+        memset(u6A, 0x6A, sizeof u6A);
+        xpc_array_append_value(rmAArr, xpc_data_create(u6A, sizeof u6A));
+        xpc_dictionary_set_value(rmAMsg, "uuids", rmAArr);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)rmAMsg, "uuids", rawXpcGetValue);
+        xpc_object_t triCheckB = makeXPCRecord(0x6B, "com.apple.clock", "MTAlarmCategory", "tri-b",
+                                               "Clock", "Tri B", nil, nil, YES);
+        void *triCheckBReq = gg_notification_suppression_filter_xpc((__bridge void *)triCheckB, "req", rawXpcGetValue);
+        BOOL stayedAmbiguousAfterFirstRemove = (triLiveCReq != NULL && xpcHasAlertContent(triLiveCReq) &&
+                                                triCheckBReq != NULL && xpcHasAlertContent(triCheckBReq) &&
+                                                [makeRecord(@"tri-uns", @"MTAlarmCategory", nil, YES) shouldPresentAlert] == 1);
+        // Remove {0x6B}: only {0x6C} remains -> ambiguity resolves and suppression resumes.
+        xpc_object_t rmBMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t rmBArr = xpc_array_create(NULL, 0);
+        uint8_t u6B[16];
+        memset(u6B, 0x6B, sizeof u6B);
+        xpc_array_append_value(rmBArr, xpc_data_create(u6B, sizeof u6B));
+        xpc_dictionary_set_value(rmBMsg, "uuids", rmBArr);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)rmBMsg, "uuids", rawXpcGetValue);
+        xpc_object_t triPostResolve = makeXPCRecord(0x6D, "com.apple.clock", "MTAlarmCategory", "tri-after",
+                                                    "Clock", "Tri After", nil, nil, YES);
+        void *triPostReq = gg_notification_suppression_filter_xpc((__bridge void *)triPostResolve, "req", rawXpcGetValue);
+        expect(stayedAmbiguousAfterFirstRemove && triPostReq != NULL && !xpcHasAlertContent(triPostReq),
+               @"xpc.thirdLiveAlertDuringAmbiguityPreventsPrematureClear");
+
+        // Two concurrent timers in an array fail open; a subsequent single-timer snapshot restores suppression.
+        xpc_object_t multiTimerMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t multiTimerArr = xpc_array_create(NULL, 0);
+        xpc_object_t t1 = makeXPCRecord(0x71, "com.apple.clock", "MTTimerCategory", "timer-a", "Clock", "Timer A", nil, nil, YES);
+        xpc_object_t t2 = makeXPCRecord(0x72, "com.apple.clock", "MTTimerCategory", "timer-b", "Clock", "Timer B", nil, nil, YES);
+        xpc_array_append_value(multiTimerArr, t1);
+        xpc_array_append_value(multiTimerArr, t2);
+        xpc_dictionary_set_value(multiTimerMsg, "n", multiTimerArr);
+        void *multiTimerOut = gg_notification_suppression_filter_xpc((__bridge void *)multiTimerMsg, "n", rawXpcGetValue);
+        xpc_object_t singleTimerMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t singleTimerArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(singleTimerArr, t2);
+        xpc_array_append_value(singleTimerArr, mailRec);
+        xpc_dictionary_set_value(singleTimerMsg, "n", singleTimerArr);
+        xpc_object_t singleTimerOut = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)singleTimerMsg, "n", rawXpcGetValue);
+        expect(multiTimerOut == (__bridge void *)multiTimerArr &&
+               singleTimerOut != NULL && xpc_array_get_count(singleTimerOut) == 1 &&
+               xpc_array_get_value(singleTimerOut, 0) == mailRec,
+               @"xpc.multiTimerFailsOpenAndResolvesOnSingleSnapshot");
+
+        // Concurrent AirDrop notifications of the same direction fail open in array, while Ask prompt stays intact.
+        xpc_object_t multiADMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t multiADArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(multiADArr, makeXPCRecord(0x81, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-r1",
+                                                         "AirDrop", "Receiving 1", nil, "texttone:Air Drop Invitation", YES));
+        xpc_array_append_value(multiADArr, makeXPCRecord(0x82, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-r2",
+                                                         "AirDrop", "Open 2", nil, nil, NO));
+        xpc_array_append_value(multiADArr, makeXPCRecord(0x83, "_SYSTEM_CENTER_:com.apple.share.AirDrop.send", nil, "ad-s1",
+                                                         "AirDrop", "Sent 1", nil, nil, NO));
+        xpc_array_append_value(multiADArr, makeXPCRecord(0x84, "_SYSTEM_CENTER_:com.apple.share.AirDrop.send", nil, "ad-s2",
+                                                         "AirDrop", "Sent 2", nil, nil, NO));
+        xpc_array_append_value(multiADArr, adAsk);
+        xpc_dictionary_set_value(multiADMsg, "n", multiADArr);
+        void *multiADOut = gg_notification_suppression_filter_xpc((__bridge void *)multiADMsg, "n", rawXpcGetValue);
+        expect(multiADOut == (__bridge void *)multiADArr, @"xpc.multiAirDropRestoreArrayFailsOpen");
+
+        // Dropping the replacement mask clears multi-alert ambiguity cleanly.
+        notify_set_state(token, 0);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)multiADMsg, "n", rawXpcGetValue);
+        notify_set_state(token, owner | 63);
+
+        // Two entries with the exact same UUID in an array represent one alert (unambiguous).
+        xpc_object_t dupUUIDMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t dupUUIDArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(dupUUIDArr, makeXPCRecord(0x91, "com.apple.clock", "MTAlarmCategory", "same", "Clock", "Alarm", nil, nil, YES));
+        xpc_array_append_value(dupUUIDArr, makeXPCRecord(0x91, "com.apple.clock", "MTAlarmCategory", "same", "Clock", "Alarm", nil, nil, YES));
+        xpc_array_append_value(dupUUIDArr, mailRec);
+        xpc_dictionary_set_value(dupUUIDMsg, "n", dupUUIDArr);
+        xpc_object_t dupUUIDOut = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)dupUUIDMsg, "n", rawXpcGetValue);
+        expect(dupUUIDOut != NULL && xpc_array_get_count(dupUUIDOut) == 1 && xpc_array_get_value(dupUUIDOut, 0) == mailRec,
+               @"xpc.sameUUIDDuplicateInArrayStillUnambiguous");
+
+        // Different alarm categories sharing bit 2 concurrently in an array fail open.
+        xpc_object_t mixedAlarmMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t mixedAlarmArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(mixedAlarmArr, makeXPCRecord(0x92, "com.apple.clock", "MTAlarmCategory", "a-norm", "Clock", "Alarm", nil, nil, YES));
+        xpc_array_append_value(mixedAlarmArr, makeXPCRecord(0x93, "com.apple.clock", "MTWakeUpAlarmCategory", "a-wake", "Clock", "Wake Up", nil, nil, YES));
+        xpc_dictionary_set_value(mixedAlarmMsg, "n", mixedAlarmArr);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)mixedAlarmMsg, "n", rawXpcGetValue) == (__bridge void *)mixedAlarmArr,
+               @"xpc.mixedAlarmCategoriesInArrayFailsOpen");
+        notify_set_state(token, 0);
+        (void)gg_notification_suppression_filter_xpc((__bridge void *)mixedAlarmMsg, "n", rawXpcGetValue);
+        notify_set_state(token, owner | 63);
+
+        // Corrupt/unparseable AirDrop userInfo fails open (never risks dropping an Accept/Decline Ask prompt).
+        xpc_object_t corruptAD = makeXPCRecord(0x94, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-corrupt",
+                                               "AirDrop", "Incoming", nil, "texttone:Air Drop Invitation", YES);
+        const uint8_t garbage[8] = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04};
+        xpc_dictionary_set_data(xpc_dictionary_get_value(corruptAD, "req"), "usda", garbage, sizeof garbage);
+        void *corruptADReq = gg_notification_suppression_filter_xpc((__bridge void *)corruptAD, "req", rawXpcGetValue);
+        expect(corruptADReq != NULL && xpcHasAlertContent(corruptADReq), @"xpc.corruptAirDropUserInfoFailsOpen");
+
+        // Foreign app spoofing the low-battery identifier stays native on both XPC and UNS paths.
+        xpc_object_t foreignBat = makeXPCRecord(0x95, "org.example.other", nil,
+                                                "com.apple.controlcenter.notifications.low-battery",
+                                                "Other", "Battery", nil, nil, NO);
+        FakeUNSRecord *foreignBatUNS = makeRecord(@"com.apple.controlcenter.notifications.low-battery", nil, nil, NO);
+        foreignBatUNS.defaultActionBundleIdentifier = @"org.example.other";
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)foreignBat, "req", rawXpcGetValue) != NULL &&
+               [foreignBatUNS shouldPresentAlert] == 1,
+               @"foreignAppLowBatteryIdentifierFailsOpen");
 
         // 14. End-to-end live GOT patch verification on this test executable's own _xpc_dictionary_get_value stub.
         char exePath[PATH_MAX];

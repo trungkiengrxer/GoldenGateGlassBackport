@@ -14,7 +14,9 @@
 #import <os/lock.h>
 #import <xpc/xpc.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #import "Legibility.h"
 
 extern int gg_patch_got(const char *imageSuffix, void *target, void *replacement);
@@ -32,16 +34,23 @@ static const char kHideAlertContentKey = 0;
 // Each filtered result remains borrowed for the lifetime of the XPC message.
 static const char kFilteredArrayKeys[64] = {0};
 
+#define GG_REPLACEMENT_BIT_COUNT 6
+#define GG_AMBIGUOUS_UUID_CAP 16
+
+typedef struct {
+    BOOL ambiguous;
+    BOOL hasUntrackedEntry;
+    uint32_t uuidCount;
+    uint8_t uuids[GG_AMBIGUOUS_UUID_CAP][16];
+} GGAmbiguousBitState;
+
+static pid_t gLastHostPID = 0;
+static GGAmbiguousBitState gAmbiguousState[GG_REPLACEMENT_BIT_COUNT];
+
 static NSString *safeString(id obj, SEL sel) {
     if (!obj || ![obj respondsToSelector:sel]) return nil;
     id v = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
     return [v isKindOfClass:[NSString class]] ? v : nil;
-}
-
-static NSDictionary *safeDict(id obj, SEL sel) {
-    if (!obj || ![obj respondsToSelector:sel]) return nil;
-    id v = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
-    return [v isKindOfClass:[NSDictionary class]] ? v : nil;
 }
 
 static void recordBundleMapping(NSString *ident, NSString *bundle) {
@@ -117,6 +126,12 @@ static BOOL isLowBatteryBundleOrIdentifier(NSString *value) {
     return [s isEqualToString:@"com.apple.controlcenter.notifications.low-battery"];
 }
 
+static BOOL isControlCenterBundleID(NSString *value) {
+    NSString *s = stripSystemCenterPrefix(value);
+    return [s isEqualToString:@"com.apple.controlcenter"] ||
+           [s isEqualToString:@"com.apple.controlcenter.notifications.low-battery"];
+}
+
 static BOOL isAirDropSendBundleID(NSString *bundle) {
     return [stripSystemCenterPrefix(bundle) isEqualToString:@"com.apple.share.AirDrop.send"];
 }
@@ -137,23 +152,140 @@ static BOOL isAirDropSoundName(NSString *soundName) {
 // The ControlCenter host publishes only currently visible replacements. The lower-level
 // filter may subscribe to a separate name for an isolated host.
 #import <notify.h>
-#include <signal.h>
 #include <unistd.h>
 static int replacementToken = NOTIFY_TOKEN_INVALID;
 void gg_notification_subscribe_replacements(const char *name) {
     if (replacementToken == NOTIFY_TOKEN_INVALID) notify_register_check(name, &replacementToken);
 }
 
-static uint32_t replacementMask(void) {
+static int bitIndexForSingleBit(uint32_t bit) {
+    switch (bit) {
+        case 1:  return 0;
+        case 2:  return 1;
+        case 4:  return 2;
+        case 8:  return 3;
+        case 16: return 4;
+        case 32: return 5;
+        default: return -1;
+    }
+}
+
+static BOOL ggProcessAliveViaSysctl(pid_t pid, int *outErrno) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc info;
+    memset(&info, 0, sizeof info);
+    size_t size = sizeof info;
+    errno = 0;
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) {
+        if (outErrno) *outErrno = errno;
+        return NO;
+    }
+    if (outErrno) *outErrno = 0;
+    return size == sizeof info && info.kp_proc.p_pid == pid && info.kp_proc.p_stat != SZOMB;
+}
+
+// App Sandbox (application.sb) denies kill(pid, 0) to processes outside NotificationCenter's sandbox.
+// Check dynamically looked-up NSRunningApplication (without linking AppKit) with sysctl verification/fallback.
+static BOOL ggProcessAlive(pid_t pid) {
+    if (pid <= 0) return NO;
+    if (pid == getpid()) return YES;
+    @autoreleasepool {
+        Class runningAppCls = NSClassFromString(@"NSRunningApplication");
+        SEL lookupSel = NSSelectorFromString(@"runningApplicationWithProcessIdentifier:");
+        if (runningAppCls && [runningAppCls respondsToSelector:lookupSel]) {
+            id app = ((id (*)(id, SEL, pid_t))objc_msgSend)(runningAppCls, lookupSel, pid);
+            if (app) {
+                SEL termSel = NSSelectorFromString(@"isTerminated");
+                if ([app respondsToSelector:termSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(app, termSel)) {
+                    return NO;
+                }
+                int sysctlErr = 0;
+                if (ggProcessAliveViaSysctl(pid, &sysctlErr)) return YES;
+                return sysctlErr == EPERM || sysctlErr == EACCES;
+            }
+        }
+    }
+    return ggProcessAliveViaSysctl(pid, NULL);
+}
+
+static uint32_t rawReplacementMask(void) {
     uint64_t state = 0;
-    if (replacementToken == NOTIFY_TOKEN_INVALID || notify_get_state(replacementToken, &state) != NOTIFY_STATUS_OK) return 0;
+    if (replacementToken == NOTIFY_TOKEN_INVALID || notify_get_state(replacementToken, &state) != NOTIFY_STATUS_OK) {
+        os_unfair_lock_lock(&gLock);
+        gLastHostPID = 0;
+        memset(gAmbiguousState, 0, sizeof gAmbiguousState);
+        os_unfair_lock_unlock(&gLock);
+        return 0;
+    }
     pid_t pid = (pid_t)(state >> 32);
     uint32_t mask = state & (sizeof kFilteredArrayKeys - 1);
-    return mask && pid > 0 && kill(pid, 0) == 0 ? mask : 0;
+    if (!mask || pid <= 0 || !ggProcessAlive(pid)) {
+        os_unfair_lock_lock(&gLock);
+        gLastHostPID = 0;
+        memset(gAmbiguousState, 0, sizeof gAmbiguousState);
+        os_unfair_lock_unlock(&gLock);
+        return 0;
+    }
+    os_unfair_lock_lock(&gLock);
+    if (gLastHostPID != pid) {
+        gLastHostPID = pid;
+        memset(gAmbiguousState, 0, sizeof gAmbiguousState);
+    } else {
+        for (int b = 0; b < GG_REPLACEMENT_BIT_COUNT; b++) {
+            if ((mask & (1u << b)) == 0) {
+                memset(&gAmbiguousState[b], 0, sizeof gAmbiguousState[b]);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+    return mask;
+}
+
+static uint32_t replacementMask(void) {
+    uint32_t mask = rawReplacementMask();
+    if (!mask) return 0;
+    uint32_t ambiguous = 0;
+    os_unfair_lock_lock(&gLock);
+    for (int b = 0; b < GG_REPLACEMENT_BIT_COUNT; b++) {
+        if (gAmbiguousState[b].ambiguous) ambiguous |= (1u << b);
+    }
+    os_unfair_lock_unlock(&gLock);
+    return mask & ~ambiguous;
 }
 
 static BOOL hasReplacement(uint32_t bit) {
     return bit && (replacementMask() & bit) != 0;
+}
+
+// Returns YES when bit is unambiguously replaced by a live Island host.
+// When bit is currently ambiguous, records uuid into gAmbiguousState so removing
+// an earlier UUID cannot prematurely clear ambiguity while this alert remains active.
+static BOOL hasUnambiguousReplacementForLiveUUID(uint32_t bit, const uint8_t uuid[16]) {
+    if (!bit) return NO;
+    uint32_t rawMask = rawReplacementMask();
+    if ((rawMask & bit) == 0) return NO;
+    int idx = bitIndexForSingleBit(bit);
+    if (idx < 0) return NO;
+    BOOL allowed = YES;
+    os_unfair_lock_lock(&gLock);
+    GGAmbiguousBitState *st = &gAmbiguousState[idx];
+    if (st->ambiguous) {
+        allowed = NO;
+        BOOL seen = NO;
+        for (uint32_t j = 0; j < st->uuidCount; j++) {
+            if (memcmp(st->uuids[j], uuid, 16) == 0) { seen = YES; break; }
+        }
+        if (!seen) {
+            if (st->uuidCount < GG_AMBIGUOUS_UUID_CAP) {
+                memcpy(st->uuids[st->uuidCount++], uuid, 16);
+            } else {
+                st->hasUntrackedEntry = YES;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+    return allowed;
 }
 
 static uint32_t clockBit(NSString *category, NSString *bundle) {
@@ -169,8 +301,12 @@ static uint32_t recordReplacementBit(id record) {
     NSString *bundle = safeString(record, @selector(defaultActionBundleIdentifier))
                     ?: safeString(record, @selector(iconApplicationIdentifier)) ?: lookupBundleMapping(ident);
     if (isMobileTimerCategory(category)) return clockBit(category, bundle);
-    if (isLowBatteryBundleOrIdentifier(ident) || isLowBatteryBundleOrIdentifier(bundle)) return 4;
-    NSDictionary *info = safeDict(record, @selector(userInfo));
+    if (isLowBatteryBundleOrIdentifier(bundle) ||
+        (isLowBatteryBundleOrIdentifier(ident) && (!bundle.length || isControlCenterBundleID(bundle)))) return 4;
+    id rawInfo = [record respondsToSelector:@selector(userInfo)]
+               ? ((id (*)(id, SEL))objc_msgSend)(record, @selector(userInfo)) : nil;
+    if (rawInfo && ![rawInfo isKindOfClass:[NSDictionary class]]) return 0;
+    NSDictionary *info = rawInfo;
     if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
     if (bundle.length && !isAirDropBundleID(bundle)) return 0;
     if (!bundle.length) bundle = category;
@@ -186,18 +322,22 @@ static NSString *xpcString(void *xdict, const char *key, GGXpcDictGetValueFn ori
     return (s && s[0]) ? @(s) : nil;
 }
 
-static NSDictionary *xpcUserInfo(void *reqDict, GGXpcDictGetValueFn origFn) {
+static BOOL xpcReadUserInfo(void *reqDict, GGXpcDictGetValueFn origFn, NSDictionary **outInfo) {
+    *outInfo = nil;
     void *v = origFn(reqDict, "usda");
-    if (!v || xpc_get_type((__bridge xpc_object_t)v) != XPC_TYPE_DATA) return nil;
+    if (!v) return YES;
+    if (xpc_get_type((__bridge xpc_object_t)v) != XPC_TYPE_DATA) return NO;
     size_t len = xpc_data_get_length((__bridge xpc_object_t)v);
     const void *bytes = xpc_data_get_bytes_ptr((__bridge xpc_object_t)v);
-    if (!bytes || len == 0 || len > 256 * 1024) return nil;
+    if (!bytes || len == 0 || len > 256 * 1024) return NO;
     NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
     id plist = [NSPropertyListSerialization propertyListWithData:data
                                                          options:NSPropertyListImmutable
                                                           format:NULL
                                                            error:NULL];
-    return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
+    if (![plist isKindOfClass:[NSDictionary class]]) return NO;
+    *outInfo = plist;
+    return YES;
 }
 
 static NSString *xpcSoundName(void *reqDict, GGXpcDictGetValueFn origFn) {
@@ -211,18 +351,131 @@ static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetV
     NSString *app = xpcString(recordDict, "app", origFn);
     if (isMobileTimerCategory(category)) return app.length ? clockBit(category, app) : 0;
     NSString *ident = xpcString(reqDict, "iden", origFn);
-    if (isLowBatteryBundleOrIdentifier(app) || isLowBatteryBundleOrIdentifier(ident)) return 4;
+    if (isLowBatteryBundleOrIdentifier(app) ||
+        (isLowBatteryBundleOrIdentifier(ident) && (!app.length || isControlCenterBundleID(app)))) return 4;
 
     BOOL isADSend = isAirDropSendBundleID(app);
     BOOL isSharingd = isSharingdBundleID(app);
     if (!isADSend && !isSharingd) return 0;
-    NSDictionary *info = xpcUserInfo(reqDict, origFn);
+    NSDictionary *info = nil;
+    if (!xpcReadUserInfo(reqDict, origFn, &info)) return 0;
     if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
     if (isADSend) return 8;
     NSString *title = xpcString(reqDict, "titl", origFn);
     if (safeBool(info[@"__airdrop__"]) || [title isEqualToString:@"AirDrop"] ||
         isAirDropSoundName(xpcSoundName(reqDict, origFn))) return 32;
     return 0;
+}
+
+static void reconcileRemovedUUIDsArray(xpc_object_t arr, size_t count) {
+    os_unfair_lock_lock(&gLock);
+    for (size_t i = 0; i < count; i++) {
+        xpc_object_t elem = xpc_array_get_value(arr, i);
+        if (!elem || xpc_get_type(elem) != XPC_TYPE_DATA || xpc_data_get_length(elem) != 16) continue;
+        const uint8_t *bytes = (const uint8_t *)xpc_data_get_bytes_ptr(elem);
+        if (!bytes) continue;
+        for (int b = 0; b < GG_REPLACEMENT_BIT_COUNT; b++) {
+            GGAmbiguousBitState *st = &gAmbiguousState[b];
+            if (!st->ambiguous) continue;
+            for (uint32_t j = 0; j < st->uuidCount; j++) {
+                if (memcmp(st->uuids[j], bytes, 16) == 0) {
+                    st->uuidCount--;
+                    if (j < st->uuidCount) {
+                        memcpy(st->uuids[j], st->uuids[st->uuidCount], 16);
+                    }
+                    break;
+                }
+            }
+            if (!st->hasUntrackedEntry && st->uuidCount <= 1) {
+                memset(st, 0, sizeof *st);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+}
+
+typedef struct {
+    uint32_t distinctCount;
+    BOOL hasUntrackedEntry;
+    uint32_t uuidCount;
+    uint8_t uuids[GG_AMBIGUOUS_UUID_CAP][16];
+} GGArrayBitScan;
+
+static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count, uint32_t mask,
+                                               GGXpcDictGetValueFn origFn) {
+    GGArrayBitScan scan[GG_REPLACEMENT_BIT_COUNT];
+    memset(scan, 0, sizeof scan);
+    NSMutableSet<NSString *> *scanIdens[GG_REPLACEMENT_BIT_COUNT] = {nil};
+    BOOL hasRecord = NO;
+
+    for (size_t i = 0; i < count; i++) {
+        xpc_object_t elem = xpc_array_get_value(arr, i);
+        if (!elem || xpc_get_type(elem) != XPC_TYPE_DICTIONARY) continue;
+        void *elemPtr = (__bridge void *)elem;
+        void *req = origFn(elemPtr, "req");
+        if (!req || xpc_get_type((__bridge xpc_object_t)req) != XPC_TYPE_DICTIONARY) continue;
+        hasRecord = YES;
+
+        uint32_t bit = xpcReplacementBit(elemPtr, req, origFn);
+        if ((mask & bit) == 0) continue;
+        int idx = bitIndexForSingleBit(bit);
+        if (idx < 0) continue;
+
+        GGArrayBitScan *s = &scan[idx];
+        void *uuidVal = origFn(elemPtr, "uuid");
+        const uint8_t *uuidBytes = NULL;
+        if (uuidVal && xpc_get_type((__bridge xpc_object_t)uuidVal) == XPC_TYPE_DATA &&
+            xpc_data_get_length((__bridge xpc_object_t)uuidVal) == 16) {
+            uuidBytes = (const uint8_t *)xpc_data_get_bytes_ptr((__bridge xpc_object_t)uuidVal);
+        }
+        if (uuidBytes) {
+            BOOL seen = NO;
+            for (uint32_t j = 0; j < s->uuidCount; j++) {
+                if (memcmp(s->uuids[j], uuidBytes, 16) == 0) { seen = YES; break; }
+            }
+            if (!seen) {
+                s->distinctCount++;
+                if (s->uuidCount < GG_AMBIGUOUS_UUID_CAP) {
+                    memcpy(s->uuids[s->uuidCount++], uuidBytes, 16);
+                } else {
+                    s->hasUntrackedEntry = YES;
+                }
+            }
+        } else {
+            s->hasUntrackedEntry = YES;
+            NSString *iden = xpcString(req, "iden", origFn);
+            if (iden.length) {
+                if (!scanIdens[idx]) scanIdens[idx] = [NSMutableSet set];
+                if (![scanIdens[idx] containsObject:iden]) {
+                    [scanIdens[idx] addObject:iden];
+                    s->distinctCount++;
+                }
+            } else {
+                s->distinctCount++;
+            }
+        }
+    }
+
+    if (!hasRecord) return 0;
+
+    uint32_t ambiguousInArr = 0;
+    os_unfair_lock_lock(&gLock);
+    for (int b = 0; b < GG_REPLACEMENT_BIT_COUNT; b++) {
+        if ((mask & (1u << b)) == 0) continue;
+        if (scan[b].distinctCount >= 2) {
+            ambiguousInArr |= (1u << b);
+            gAmbiguousState[b].ambiguous = YES;
+            gAmbiguousState[b].hasUntrackedEntry = scan[b].hasUntrackedEntry;
+            gAmbiguousState[b].uuidCount = scan[b].uuidCount;
+            if (scan[b].uuidCount > 0) {
+                memcpy(gAmbiguousState[b].uuids, scan[b].uuids, scan[b].uuidCount * 16);
+            }
+        } else if (scan[b].distinctCount == 1) {
+            memset(&gAmbiguousState[b], 0, sizeof gAmbiguousState[b]);
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+    return ambiguousInArr;
 }
 
 void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpcDictGetValueFn origFn) {
@@ -252,7 +505,7 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         @autoreleasepool {
             bit = xpcReplacementBit(xdict, val, origFn);
         }
-        if (!bit || !hasReplacement(bit)) return val;
+        if (!hasUnambiguousReplacementForLiveUUID(bit, uuidBytes)) return val;
 
         void *sound = origFn(val, "soun");
         if (!sound) return NULL; // A silent update must not consume the first audible delivery.
@@ -266,20 +519,28 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         xpc_object_t arr = (__bridge xpc_object_t)val;
         size_t count = xpc_array_get_count(arr);
         if (count == 0) return val;
-        uint32_t mask = replacementMask();
+        uint32_t mask = rawReplacementMask();
         if (!mask) return val;
+        if (strcmp(key, "uuids") == 0) {
+            reconcileRemovedUUIDsArray(arr, count);
+            return val;
+        }
         const void *cacheKey = &kFilteredArrayKeys[mask];
         id cached = objc_getAssociatedObject((id)arr, cacheKey);
         if (cached) return (__bridge void *)cached;
 
         @autoreleasepool {
+            uint32_t ambiguousInArr = scanAndReconcileArrayAmbiguity(arr, count, mask, origFn);
+            uint32_t filterMask = mask & ~ambiguousInArr;
+            if (!filterMask) return val;
+
             xpc_object_t filtered = nil;
             for (size_t i = 0; i < count; i++) {
                 xpc_object_t elem = xpc_array_get_value(arr, i);
                 void *elemPtr = (__bridge void *)elem;
                 void *req = elem && xpc_get_type(elem) == XPC_TYPE_DICTIONARY ? origFn(elemPtr, "req") : NULL;
                 if (req && xpc_get_type((__bridge xpc_object_t)req) == XPC_TYPE_DICTIONARY &&
-                    (mask & xpcReplacementBit(elemPtr, req, origFn))) {
+                    (filterMask & xpcReplacementBit(elemPtr, req, origFn))) {
                     if (!filtered) {
                         filtered = xpc_array_create(NULL, 0);
                         for (size_t j = 0; j < i; j++) xpc_array_append_value(filtered, xpc_array_get_value(arr, j));
