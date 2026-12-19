@@ -329,6 +329,49 @@ struct MusicRecognitionTests {
         next.cancel()
         check(events == ["start", "match:One More Time:Daft Punk:true"], "bridge.cleanupDoesNotEraseResult")
 
+        // AUD-P0-04 regression: reusing the exact same SHManagedSession across Attempt 1 -> cancel -> Attempt 2
+        // must drop late Attempt 1 callbacks (didNotFindMatch, didFindMatch, didCalculateSpectralData) queued before cancel/restart.
+        let reused = FakeSHManagedSession()
+        events.removeAll()
+        reused.singleMatchWithCompletionHandler { _, _ in }
+        let queuedNoMatch = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            reused.didCalculateSpectralData([0.9, 0.8, 0.7, 0.6, 0.5, 0.4] as NSArray)
+            reused.session(nil, didNotFindMatchForSignature: nil, error: FakeInternetError(internet: false))
+            queuedNoMatch.signal()
+        }
+        _ = queuedNoMatch.wait(timeout: .now() + 2.0)
+        // Before main drains the queued Attempt 1 callbacks: cancel Attempt 1 and start Attempt 2 on the SAME object.
+        reused.cancel()
+        reused.singleMatchWithCompletionHandler { _, _ in }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(events == ["start", "cancel", "start"],
+              "bridge.reusedSessionDropsLateAttempt1NoMatchAndSpectral (events=\(events))")
+        // Attempt 2 must remain alive and accept its own match.
+        let item2 = FakeMediaItem(title: "Around the World", artist: "Daft Punk",
+                                  appleMusicURL: URL(string: "https://music.apple.com/2"), explicit: false)
+        reused.session(nil, didFindMatch: FakeMatch(items: [item2]))
+        check(events == ["start", "cancel", "start", "match:Around the World:Daft Punk:false"],
+              "bridge.reusedSessionAttempt2StillMatches (events=\(events))")
+
+        // Also verify late Attempt 1 didFindMatch queued off-main cannot hijack Attempt 2 on the SAME session.
+        events.removeAll()
+        reused.singleMatchWithCompletionHandler { _, _ in }
+        let queuedMatch = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            reused.session(nil, didFindMatch: FakeMatch(items: [item]))
+            queuedMatch.signal()
+        }
+        _ = queuedMatch.wait(timeout: .now() + 2.0)
+        reused.cancel()
+        reused.singleMatchWithCompletionHandler { _, _ in }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        check(events == ["start", "cancel", "start"],
+              "bridge.reusedSessionDropsLateAttempt1Match (events=\(events))")
+        reused.session(nil, didFindMatch: FakeMatch(items: [item2]))
+        check(events == ["start", "cancel", "start", "match:Around the World:Daft Punk:false"],
+              "bridge.reusedSessionAttempt2MatchesAfterLateMatchDropped (events=\(events))")
+
         // When bridge is deactivated, sendNotifications passes through un-suppressed
         bridge?.setSuppressNotifications(false)
         fake.setSendNotifications(ObjCBool(true))

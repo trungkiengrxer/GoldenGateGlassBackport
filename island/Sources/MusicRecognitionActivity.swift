@@ -589,6 +589,9 @@ final class ShazamSessionBridge {
     private var suppressNotifications: Bool
     private weak var lastSession: NSObject?
     private var listeningSessionID: ObjectIdentifier?
+    private var attemptGeneration: UInt64 = 0
+    private var activeAttemptGeneration: UInt64?
+    private var pendingResultGeneration: UInt64?
 
     var onStart: ((NSObject) -> Void)?
     var onSpectral: (([Double]) -> Void)?
@@ -648,13 +651,19 @@ final class ShazamSessionBridge {
         return suppressNotifications
     }
 
+    private func currentSession() -> NSObject? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return lastSession
+    }
+
     func cancelActiveSession() {
-        guard let session = lastSession else { return }
+        guard let session = currentSession() else { return }
         _ = session.perform(NSSelectorFromString("cancel"))
     }
 
     func retryActiveSession() {
-        guard let session = lastSession,
+        guard let session = currentSession(),
               let method = class_getInstanceMethod(type(of: session), NSSelectorFromString("singleMatchWithCompletionHandler:")) else { return }
         typealias SingleMatchFn = @convention(c) (AnyObject, Selector, @escaping (AnyObject?, NSError?) -> Void) -> Void
         let noop: (AnyObject?, NSError?) -> Void = { _, _ in }
@@ -672,20 +681,53 @@ final class ShazamSessionBridge {
             typealias SetNotifFn = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
             unsafeBitCast(orig, to: SetNotifFn.self)(session, NSSelectorFromString("setSendNotifications:"), ObjCBool(false))
         }
+        let ownerID = ObjectIdentifier(session)
+        Self.lock.lock()
+        if lastSession === session && listeningSessionID == ownerID && activeAttemptGeneration != nil {
+            Self.lock.unlock()
+            return
+        }
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
+        lastSession = session
+        listeningSessionID = ownerID
+        activeAttemptGeneration = generation
+        pendingResultGeneration = nil
+        Self.lock.unlock()
         deliverOnMain { [weak self] in
-            guard let self, self.lastSession !== session || self.listeningSessionID == nil else { return }
-            self.lastSession = session
-            self.listeningSessionID = ObjectIdentifier(session)
+            guard let self else { return }
+            Self.lock.lock()
+            let valid = self.lastSession === session && self.attemptGeneration == generation
+            Self.lock.unlock()
+            guard valid else { return }
             self.onStart?(session)
         }
     }
 
     // The delegate receiver is the managed session. The callback argument can be
-    // a child SHSession, so compare the receiver at delivery, not the child.
+    // a child SHSession, so compare both receiver identity and per-attempt generation.
     private func deliver(_ owner: AnyObject, terminal: Bool, _ body: @escaping (ShazamSessionBridge) -> Void) {
+        let ownerID = ObjectIdentifier(owner)
+        Self.lock.lock()
+        guard lastSession === owner, listeningSessionID == ownerID, let generation = activeAttemptGeneration else {
+            Self.lock.unlock()
+            return
+        }
+        if terminal { pendingResultGeneration = generation }
+        Self.lock.unlock()
         deliverOnMain { [weak self] in
-            guard let self, self.lastSession === owner, self.listeningSessionID == ObjectIdentifier(owner) else { return }
-            if terminal { self.listeningSessionID = nil }
+            guard let self else { return }
+            Self.lock.lock()
+            let valid = self.lastSession === owner
+                && self.listeningSessionID == ownerID
+                && self.activeAttemptGeneration == generation
+            if valid && terminal {
+                self.listeningSessionID = nil
+                self.activeAttemptGeneration = nil
+                self.pendingResultGeneration = nil
+            }
+            Self.lock.unlock()
+            guard valid else { return }
             body(self)
         }
     }
@@ -713,7 +755,32 @@ final class ShazamSessionBridge {
     }
 
     private func handleCancel(_ session: NSObject) {
-        deliver(session, terminal: true) { $0.onCancel?() }
+        let ownerID = ObjectIdentifier(session)
+        Self.lock.lock()
+        guard lastSession === session, listeningSessionID == ownerID, let generation = activeAttemptGeneration else {
+            Self.lock.unlock()
+            return
+        }
+        if !Thread.isMainThread && pendingResultGeneration == generation {
+            // ShazamKit cleanup cancel() right after an off-main match/noMatch: let FIFO main delivery decide.
+            Self.lock.unlock()
+            deliver(session, terminal: true) { $0.onCancel?() }
+            return
+        }
+        listeningSessionID = nil
+        activeAttemptGeneration = nil
+        pendingResultGeneration = nil
+        attemptGeneration &+= 1
+        let cancelGeneration = attemptGeneration
+        Self.lock.unlock()
+        deliverOnMain { [weak self] in
+            guard let self else { return }
+            Self.lock.lock()
+            let valid = self.lastSession === session && self.attemptGeneration == cancelGeneration
+            Self.lock.unlock()
+            guard valid else { return }
+            self.onCancel?()
+        }
     }
 
     static func extractTrack(from mediaItem: NSObject) -> MusicRecognitionTrack? {
@@ -889,7 +956,7 @@ final class MusicRecognitionActivityClient {
 
     private let registry: ActivityRegistry
     private let bridge: ShazamSessionBridge?
-    private let sensorHeight: CGFloat
+    private var sensorHeight: CGFloat
     private var token: UInt64 = 0
     private var active = false
     private var mode: ActivityMode = .hidden
@@ -964,7 +1031,9 @@ final class MusicRecognitionActivityClient {
     func updateExpandedGeometry(_ geometry: IslandGeometry, hasHardwareAperture: Bool = false) {
         // Only apply physical camera obstruction avoidance when a hardware camera aperture is present (27.3 AvoidsObstruction) [V/I].
         let obstruction: CGRect? = hasHardwareAperture ? geometry.clientObstruction : nil
-        guard model.obstruction != obstruction else { return }
+        let nextSensorHeight = geometry.sensor.height
+        guard model.obstruction != obstruction || abs(sensorHeight - nextSensorHeight) > 0.01 else { return }
+        sensorHeight = nextSensorHeight
         pressed = nil
         model.obstruction = obstruction
         if active, let snapshot = model.snapshot { apply(snapshot) }

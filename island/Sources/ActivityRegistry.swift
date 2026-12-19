@@ -31,6 +31,7 @@ final class ActivityRegistry {
     }
 
     private let metrics: () -> HostMetrics
+    var onBatch: ((() -> Void) -> Void)?           // optional coalescing wrapper around multi-callback dispatch (.start/.update)
     var onChange: (() -> Void)?                    // activities list or surfaces changed: host re-renders
     var onExpandRequest: ((String, Bool) -> Void)? // (ClientActivity.id, expand): client requested expanded/collapsed
     var notifyClient: ((UInt64) -> Void)?          // post activityClientNotification(token:)
@@ -101,7 +102,6 @@ final class ActivityRegistry {
                 activities[idx] = updated
                 activityID = updated.id
                 sortActivities()
-                onChange?()
             } else {
                 // A delayed .ended for a reused ID must not tear down the new registration on its first poll.
                 events[req.token]?.removeAll { $0 == .ended(activityID: req.activityID) }
@@ -133,10 +133,12 @@ final class ActivityRegistry {
                 activities.append(created)
                 activityID = created.id
                 sortActivities()
-                onChange?()
             }
-            if let pref = req.preferredMode, activities.contains(where: { $0.id == activityID }) {
-                onExpandRequest?(activityID, pref == .expanded)
+            dispatchBatched {
+                onChange?()
+                if let pref = req.preferredMode, activities.contains(where: { $0.id == activityID }) {
+                    onExpandRequest?(activityID, pref == .expanded)
+                }
             }
             return encodeActivity(ActivityReply(ok: true, error: nil))
 
@@ -173,9 +175,13 @@ final class ActivityRegistry {
                 changed = true
             }
             let updatedID = activities[idx].id
-            if changed { onChange?() }
-            if let pref = req.preferredMode, activities.contains(where: { $0.id == updatedID }) {
-                onExpandRequest?(updatedID, pref == .expanded)
+            if changed || req.preferredMode != nil {
+                dispatchBatched {
+                    if changed { onChange?() }
+                    if let pref = req.preferredMode, activities.contains(where: { $0.id == updatedID }) {
+                        onExpandRequest?(updatedID, pref == .expanded)
+                    }
+                }
             }
             return encodeActivity(ActivityReply(ok: true, error: nil))
 
@@ -344,6 +350,10 @@ final class ActivityRegistry {
         activities.remove(at: idx)
         lastMode.removeValue(forKey: id)
         onChange?()
+    }
+
+    private func dispatchBatched(_ body: () -> Void) {
+        if let onBatch { onBatch(body) } else { body() }
     }
 
     private func sortActivities() {

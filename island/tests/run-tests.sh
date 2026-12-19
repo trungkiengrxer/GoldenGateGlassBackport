@@ -11,12 +11,20 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/microphone-clie
 $b/microphone-client-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/metrics-tests ${here:h}/Sources/*.swift(N) $here/tests.swift $here/nowplaying-tests.swift $here/contracts-tests.swift
 $b/metrics-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/keyline-tests ${here:h}/Sources/*.swift(N) $here/keyline-tests.swift
+$b/keyline-tests
 # Banners have their own @main (no hook in tests.swift).
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/banner-tests ${here:h}/Sources/*.swift(N) $here/banners-tests.swift
 $b/banner-tests
 ISLAND_BUILD=$b zsh "$here/keyboard-mute.sh"
 ISLAND_BUILD=$b zsh "$here/slider-icon.sh"
 ISLAND_BUILD=$b zsh "$here/focus.sh"
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/osd-hud-tests ${here:h}/Sources/*.swift(N) $here/osd-hud-tests.swift
+$b/osd-hud-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/transition-cursor-tests ${here:h}/Sources/*.swift(N) $here/transition-cursor-tests.swift
+$b/transition-cursor-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/rankkey-tests ${here:h}/Sources/*.swift(N) $here/rankkey-tests.swift
+$b/rankkey-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/airdrop-tests ${here:h}/Sources/*.swift(N) $here/airdrop-tests.swift
 $b/airdrop-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/activities-tests ${here:h}/Sources/*.swift(N) $here/activities-tests.swift
@@ -39,6 +47,10 @@ for fault in level type membership; do
 done
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/swipe-tests ${here:h}/Sources/*.swift(N) $here/swipe-tests.swift
 $b/swipe-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/audit-lifecycle-tests ${here:h}/Sources/*.swift(N) $here/audit-lifecycle-tests.swift
+$b/audit-lifecycle-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/audit-views-tests ${here:h}/Sources/*.swift(N) $here/audit-views-tests.swift
+$b/audit-views-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/display-tests ${here:h}/Sources/*.swift(N) $here/display-tests.swift
 $b/display-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/missioncontrol-tests ${here:h}/Sources/*.swift(N) $here/missioncontrol-tests.swift

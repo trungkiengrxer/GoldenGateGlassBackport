@@ -1,6 +1,7 @@
 // The island window: shape springs (IslandAnimator, window-free) and IslandPanel, which draws the 27.3 shape with
 // CAShapeLayers and drives it from a display link that is paused whenever nothing moves.
 import AppKit
+import Darwin
 import QuartzCore
 import ObjectiveC
 
@@ -11,6 +12,49 @@ func keylineBackdropFailure(classes: GGClassLookup = NSClassFromString) -> Strin
         ("groupName", "@16@0:8"), ("setGroupName:", "v24@0:8@16"),
         ("groupNamespace", "@16@0:8"), ("setGroupNamespace:", "v24@0:8@16")
     ])
+}
+
+/// Verified across Intel QuartzCore builds 25F71..25G342 (`CAFilter` + `inputColorMatrix` with `CAColorMatrix` NSValue).
+func keyLineColorMatrixFailure(classes: GGClassLookup = NSClassFromString) -> String? {
+    let cls: AnyClass? = classes("CAFilter")
+    if let failure = ggMethodFailure(cls, "filterWithType:", "@24@0:8@16", classMethod: true) { return failure }
+    return ggMethodsFailure(cls, [
+        ("type", "@16@0:8"),
+        ("setValue:forKey:", "v32@0:8@16@24"),
+        ("valueForKey:", "@24@0:8@16")
+    ])
+}
+
+/// Builds a `CABackdropLayer` joined to AppKit's behind-window capture group, or nil if unavailable.
+func makeKeyLineBackdrop(classes: GGClassLookup = NSClassFromString) -> CALayer? {
+    guard keylineBackdropFailure(classes: classes) == nil,
+          let b = (classes("CABackdropLayer") as? CALayer.Type)?.init() else { return nil }
+    b.setValue(true, forKey: "windowServerAware")
+    b.setValue("NSCGSWindowBehindWindowCaptureBackdropGroup", forKey: "groupName")
+    b.setValue("hostingNamespacedContext", forKey: "groupNamespace")
+    return b
+}
+
+/// Builds a `CAFilter("colorMatrix")` configured with `matrix` (27.3 `KeyLineViewComponent` `kCAFilterColorMatrix`
+/// at `MenuBarAgent` 0x10033ca04), or nil (fail-closed to `lightenBlendMode`) if `CAFilter` contract or creation fails.
+func makeKeyLineColorMatrixFilter(
+    _ matrix: KeyLineColorMatrix = KeyLine.adaptiveColorMatrix,
+    classes: GGClassLookup = NSClassFromString
+) -> NSObject? {
+    guard keyLineColorMatrixFailure(classes: classes) == nil,
+          let cls = classes("CAFilter") as? NSObject.Type,
+          let filter = cls.perform(NSSelectorFromString("filterWithType:"), with: "colorMatrix")?
+              .takeUnretainedValue() as? NSObject,
+          (filter.value(forKey: "type") as? String) == "colorMatrix" else { return nil }
+    let objCType = "{CAColorMatrix=ffffffffffffffffffff}"
+    let floats = matrix.elements
+    let value = floats.withUnsafeBytes { raw in
+        NSValue(bytes: raw.baseAddress!, objCType: objCType)
+    }
+    filter.setValue(value, forKey: "inputColorMatrix")
+    guard let stored = filter.value(forKey: "inputColorMatrix") as? NSValue,
+          String(cString: stored.objCType) == objCType else { return nil }
+    return filter
 }
 
 /// centerHUD.transitions.contentBlurRadius.
@@ -298,6 +342,189 @@ private struct HoverSpring {
     }
 }
 
+/// Fail-closed runtime bridge for background-process cursor visibility on macOS 26.6.
+/// Verified in 26.6 SkyLight (`_CGXCanConnectionSetCursor` 0x7ff809407443): background/accessory processes
+/// (such as ControlCenter hosting a non-activating panel) must set connection property `SetsCursorInBackground`
+/// to `kCFBooleanTrue` (tag bit 0x8 at connection+0x8b) so both `CGDisplayHideCursor` and `CGDisplayShowCursor`
+/// pass WindowServer's cursor-ownership gate even while another application is frontmost.
+/// Symbols `_SLSMainConnectionID` and `_SLSSetConnectionProperty` are present across Intel builds 25F71..25G342.
+struct IslandCursorDriver {
+    var enableBackgroundCursor: () -> Bool
+    var hideCursor: () -> Bool
+    var showCursor: () -> Void
+
+    static func system(
+        displayID: CGDirectDisplayID,
+        symbolLookup: @escaping (UnsafeMutableRawPointer?, String) -> UnsafeMutableRawPointer? = { dlsym($0, $1) }
+    ) -> IslandCursorDriver {
+        typealias MainConnFn = @convention(c) () -> Int32
+        typealias SetPropFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+
+        var configured = false
+        var available: Bool?
+        let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+
+        return IslandCursorDriver(
+            enableBackgroundCursor: {
+                if let cached = available { return cached }
+                let handle = dlopen(skyLightPath, RTLD_LAZY)
+                let fallback = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+                let mainPtr = handle.flatMap { symbolLookup($0, "SLSMainConnectionID") }
+                    ?? symbolLookup(fallback, "CGSMainConnectionID")
+                let propPtr = handle.flatMap { symbolLookup($0, "SLSSetConnectionProperty") }
+                    ?? symbolLookup(fallback, "CGSSetConnectionProperty")
+                guard let mainPtr, let propPtr else {
+                    available = false
+                    return false
+                }
+                let mainConn = unsafeBitCast(mainPtr, to: MainConnFn.self)
+                let setProp = unsafeBitCast(propPtr, to: SetPropFn.self)
+                let cid = mainConn()
+                guard cid != 0 else {
+                    available = false
+                    return false
+                }
+                let err = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+                configured = (err == 0)
+                available = configured
+                return configured
+            },
+            hideCursor: {
+                guard configured else { return false }
+                return CGDisplayHideCursor(displayID) == .success
+            },
+            showCursor: {
+                _ = CGDisplayShowCursor(displayID)
+            }
+        )
+    }
+}
+
+struct IslandCursorContext: Equatable {
+    var pointerInside: Bool
+    var zone: Zone
+    var campoCoveredOrCollapsing: Bool
+    var isDraggingOrPanning: Bool
+    var isPanelHiddenOrIdleHidden: Bool
+
+    var shouldHideCursor: Bool {
+        guard pointerInside,
+              !campoCoveredOrCollapsing,
+              !isDraggingOrPanning,
+              !isPanelHiddenOrIdleHidden else { return false }
+        switch zone {
+        case .inert, .compact, .minimal: return true
+        case .expanded: return false
+        }
+    }
+}
+
+/// Safe, idempotent 1:1 balanced cursor-hiding state machine for `IslandPanel` hover.
+/// Maintains a strict single-bit `isHidden` state, mandatory safety unhide hooks (sleep, session resign,
+/// invalidation, deinit), and a lightweight failsafe watchdog timer active ONLY while `isHidden == true`.
+final class IslandCursorHider {
+    private(set) var isHidden = false
+    private let driver: IslandCursorDriver
+    private let watchdogInterval: TimeInterval
+    private let notificationCenter: NotificationCenter?
+    private let isPointerStillInside: () -> Bool
+    private let onWatchdogForceUnhide: (() -> Void)?
+    private var watchdog: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var invalidated = false
+
+    init(
+        driver: IslandCursorDriver,
+        watchdogInterval: TimeInterval = 0.1,
+        notificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
+        isPointerStillInside: @escaping () -> Bool,
+        onWatchdogForceUnhide: (() -> Void)? = nil
+    ) {
+        self.driver = driver
+        self.watchdogInterval = watchdogInterval
+        self.notificationCenter = notificationCenter
+        self.isPointerStillInside = isPointerStillInside
+        self.onWatchdogForceUnhide = onWatchdogForceUnhide
+        if let nc = notificationCenter {
+            let names: [Notification.Name] = [
+                NSWorkspace.willSleepNotification,
+                NSWorkspace.sessionDidResignActiveNotification
+            ]
+            workspaceObservers = names.map { name in
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.forceUnhide()
+                }
+            }
+        }
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var isWatchdogActive: Bool { watchdog != nil }
+
+    func update(context: IslandCursorContext) {
+        guard !invalidated else {
+            forceUnhide()
+            return
+        }
+        if context.shouldHideCursor {
+            hideIfNeeded()
+        } else {
+            forceUnhide()
+        }
+    }
+
+    func hideIfNeeded() {
+        guard !invalidated, !isHidden else { return }
+        guard driver.enableBackgroundCursor(), driver.hideCursor() else { return }
+        isHidden = true
+        armWatchdog()
+    }
+
+    func forceUnhide() {
+        disarmWatchdog()
+        guard isHidden else { return }
+        isHidden = false
+        driver.showCursor()
+    }
+
+    func checkWatchdog() {
+        guard isHidden else {
+            disarmWatchdog()
+            return
+        }
+        if !isPointerStillInside() {
+            forceUnhide()
+            onWatchdogForceUnhide?()
+        }
+    }
+
+    func invalidate() {
+        invalidated = true
+        forceUnhide()
+        if let nc = notificationCenter, !workspaceObservers.isEmpty {
+            for obs in workspaceObservers { nc.removeObserver(obs) }
+            workspaceObservers.removeAll()
+        }
+    }
+
+    private func armWatchdog() {
+        guard watchdog == nil, watchdogInterval > 0 else { return }
+        let t = Timer(timeInterval: watchdogInterval, repeats: true) { [weak self] _ in
+            self?.checkWatchdog()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+    }
+
+    private func disarmWatchdog() {
+        watchdog?.invalidate()
+        watchdog = nil
+    }
+}
+
 /// Non-activating panel at the top center of a screen, above the menu bar and below menus. The inert state is the
 /// sensor-sized idle pill (like the PROLED hardware island), hidden with IdleHide once settled there
 /// unless GGIsland.showWhenIdle is set.
@@ -343,6 +570,7 @@ final class IslandPanel: NSPanel {
     private var deferredPresentation: (state: IslandState, momentary: Bool, responseScale: Double?)?
 
     func setCampoState(_ state: SpotlightCampoHostState) {
+        defer { syncCursorHiding() }
         let prev = campoState
         campoState = state
         if state == .idle, let latest = deferredPresentation {
@@ -431,6 +659,8 @@ final class IslandPanel: NSPanel {
             animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
             primaryHover = HoverSpring()
             adjHover = HoverSpring()
+            fade = Tween(0)
+            outgoingFade = Tween(0)
             keyLineAlpha = Tween(dir.keyLineOpacity)
             shadowAlpha = Tween(0)
             render(animator.current)
@@ -441,10 +671,47 @@ final class IslandPanel: NSPanel {
         campoTakeoverCollapsing = false
         campoCollapseBoundary = Tween(1)
         switch state {
-        case .preCollapse, .dropPreview:
+        case .dropPreview:
+            let target = IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius)
+            let t = Springs.transition
+            animator.setTarget(target, response: 0.4, damping: 0.7, impulse: 0)
+            keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
+            let fromTakenOver: Bool = {
+                switch prev {
+                case .active, .draggingOut: return true
+                case .idle, .preCollapse, .dropPreview: return false
+                }
+            }()
+            if fromTakenOver {
+                fade = Tween(0)
+                outgoingFade = Tween(0)
+                if let a = adjunct {
+                    if a.view.superview === island { a.view.removeFromSuperview() }
+                    adjunct = nil
+                }
+                pendingAdjunct = nil
+            } else if prev != .dropPreview {
+                fade.set(0, response: t.response, damping: t.damping)
+                outgoingFade.set(0, response: t.response, damping: t.damping)
+                if adjunct != nil {
+                    pendingAdjunct = nil
+                    recombine(primary: target, current: animator.current, response: t.response)
+                }
+            }
+            render(animator.current)
+            wake()
+        case .preCollapse:
             animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
                                response: 0.4, damping: 0.7, impulse: 0)
             keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
+            if prev == .dropPreview, zone != .inert {
+                let t = Springs.transition
+                front.scale.set(1, response: t.response, damping: t.damping)
+                fade.set(1, response: t.response, damping: t.damping)
+                if let adjView = shown.adjunctView {
+                    divide(adjView, primary: rest, current: animator.current, response: t.response)
+                }
+            }
             wake()
         case .idle:
             let returningFromTakeover: Bool = {
@@ -490,6 +757,14 @@ final class IslandPanel: NSPanel {
                     animator.setTarget(IslandShape(frame: dir.targetFrame, cornerRadius: dir.targetCornerRadius),
                                        response: 0.4, damping: 0.7, impulse: 0)
                     shadowAlpha.set(Double(zone.shadow.opacity), response: 0.4, damping: 0.7)
+                    if prev == .dropPreview, zone != .inert {
+                        let t = Springs.transition
+                        front.scale.set(1, response: t.response, damping: t.damping)
+                        fade.set(1, response: t.response, damping: t.damping)
+                        if let adjView = shown.adjunctView {
+                            divide(adjView, primary: rest, current: animator.current, response: t.response)
+                        }
+                    }
                 }
                 keyLineAlpha.set(dir.keyLineOpacity, response: 0.25, damping: 1.0)
             }
@@ -513,6 +788,10 @@ final class IslandPanel: NSPanel {
     private let background = CAShapeLayer()
     private let keyLine = CAShapeLayer()       // ring shape, used as the mask of keyLineGroup
     private let keyLineGroup = CALayer()
+    let keyLineBackdrop: CALayer?
+    let keyLineColorMatrixFilter: NSObject?
+    private let keyLineFallbackLayer = CALayer()
+    private(set) var keyLineRenderMode: KeyLineRenderMode = .lightenFallback
     /// Incoming and outgoing content live in separate containers so each can carry its own transform (27.3 keeps one
     /// CenterHUDZoneContentItemModel { geometry, blurRadius, opacity, affineTransform } per item); each is masked to the island.
     private final class ContentLayer {
@@ -523,6 +802,9 @@ final class IslandPanel: NSPanel {
     private var animator: IslandAnimator
     private var fade = Tween(1)
     var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    var reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+        didSet { if reduceTransparency != oldValue { updateKeyLineAppearance() } }
+    }
     private var outgoingFade = Tween(0)
     private(set) var awaitingArrival = false
     private var primaryHover = HoverSpring(), adjHover = HoverSpring()
@@ -541,18 +823,22 @@ final class IslandPanel: NSPanel {
         return zone != .inert || pending != nil
     }
     var isCampoReady: Bool { campoOwnsPrimary && !campoTakeoverCollapsing }
-    var isContentCovered: Bool {
-        if pending != nil { return true }
+    var isCampoCovered: Bool {
         switch campoState {
         case .active, .draggingOut, .dropPreview: return true
         case .idle, .preCollapse: return false
         }
     }
+    var isThroughInertPending: Bool { pending != nil }
+    var isContentCovered: Bool { isThroughInertPending || isCampoCovered }
     var onContentRevealed: (() -> Void)?
     private var campoCollapseBoundary = Tween(1)
     /// User hide when idle (IdleHide): whether the black fill is hidden or hiding, and the time since that last changed.
     private var hidden = false, hideTime = IdleHide.duration
-    private var pointer: CGPoint?            // screen point while the pointer is over the island
+    private(set) var pointer: CGPoint?            // screen point while the pointer is over the island
+    private var isPointerDragging = false
+    private var retired = false
+    private(set) var cursorHider: IslandCursorHider!
     private var followsShape = false         // in-place resize: centered content is sized to the current shape each frame
     private var incoming: [(NSView, Anchor)] = []
     private var outgoing: [(NSView, Anchor)] = []
@@ -569,8 +855,10 @@ final class IslandPanel: NSPanel {
     private let blob = CAShapeLayer()
     private var mitosis = false
     private var mitosisProgress = Tween(1)
+    /// ProLED 60 fps adjunct-tap neutral pill hold (FOOTAGE-MAC-PROLED.md 5c.1 & 5c.4: ~70 ms after merge before expanding).
+    private static let adjunctPromotionNeutralHold = 0.07
     /// throughInert second leg: boundary timeline, independent of the primary's interrupted geometry.
-    private var pending: (state: IslandState, momentary: Bool, responseScale: Double?, boundary: Tween)?
+    private var pending: (state: IslandState, momentary: Bool, responseScale: Double?, boundary: Tween, neutralHoldRemaining: Double)?
     private var shown: IslandState = .inert   // last state passed to show, re-laid out when the privacy indicator changes
     /// Privacy indicator dot, fixed on screen at the sensor's maxX + 6 (WindowServer draws it there on 27.3).
     private let privacyDot = CALayer()
@@ -589,6 +877,7 @@ final class IslandPanel: NSPanel {
     /// Display-link intervals of animated frames (demo frame-pacing check).
     var frameIntervals: [Double] = []
     var currentShape: IslandShape { animator.current }
+    var targetShape: IslandShape { animator.targetShape }
     /// What is on screen: the current shape with pan rubberbanding, hover scale, and lean applied.
     var displayedShape: IslandShape {
         let localShown = splitShapes(for: animator.current).shown
@@ -622,10 +911,16 @@ final class IslandPanel: NSPanel {
         self.init(displayMetrics: metrics)
     }
 
-    init(displayMetrics metrics: CenterHUDDisplayMetrics) {
+    init(
+        displayMetrics metrics: CenterHUDDisplayMetrics,
+        keyLineClasses: GGClassLookup = NSClassFromString,
+        cursorDriver: IslandCursorDriver? = nil
+    ) {
         displayID = metrics.displayID
         geometry = metrics.geometry
         animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
+        keyLineBackdrop = makeKeyLineBackdrop(classes: keyLineClasses)
+        keyLineColorMatrixFilter = makeKeyLineColorMatrixFilter(classes: keyLineClasses)
         // Density of the real panel (SkyLight keys the table on points per inch; no physical size gives 5).
         privacyDiameter = PrivacyIndicatorMetrics.diameter(pointsPerInch: PrivacyIndicatorMetrics.pointsPerInch(
             points: metrics.displayFrame.size, millimeters: metrics.millimeters))
@@ -655,9 +950,10 @@ final class IslandPanel: NSPanel {
         blob.filters = Metaball.filters(scale: metrics.scale)
         island.layer!.addSublayer(blob)
         island.layer!.addSublayer(background)
-        // Key line = lighten of #262626 over what is behind the window (Apple's kit; 27.3 draws it inside a backdrop
-        // group). A compositing filter alone only sees this window's transparent backing, so the ring holds a
-        // CABackdropLayer (private, windowServerAware: a copy of the screen behind) with the lighten layer above it.
+        // Key line: macOS 27.3 `KeyLineViewComponent` (`MenuBarAgent` 0x10033c0e4..0x10033ca04) filters a behind-window
+        // `CABackdropLayer` through `CAFilter("colorMatrix")` with `KeyLine.adaptiveColorMatrix` (RGB bias 0.943,
+        // alpha = clamp(0.12 - L_709, 0, 1)). Fails closed to `lightenBlendMode` (#262626) if `CAFilter` is unavailable,
+        // and uses an opaque non-translucent stroke when Reduce Transparency is enabled.
         keyLine.fillColor = NSColor.black.cgColor
         keyLine.fillRule = .evenOdd
         keyLineGroup.mask = keyLine
@@ -666,11 +962,8 @@ final class IslandPanel: NSPanel {
             backdrop.frame = island.bounds
             keyLineGroup.addSublayer(backdrop)
         }
-        let lighten = CALayer()
-        lighten.frame = island.bounds
-        lighten.backgroundColor = NSColor(srgbRed: KeyLine.lightenGray, green: KeyLine.lightenGray, blue: KeyLine.lightenGray, alpha: 1).cgColor
-        lighten.compositingFilter = "lightenBlendMode"
-        keyLineGroup.addSublayer(lighten)
+        keyLineFallbackLayer.frame = island.bounds
+        keyLineGroup.addSublayer(keyLineFallbackLayer)
         keyLineGroup.frame = island.bounds
         island.layer!.addSublayer(keyLineGroup)
         for c in [back, front] {
@@ -695,6 +988,7 @@ final class IslandPanel: NSPanel {
         captureView.state = .active
         captureView.alphaValue = 0.01
         island.addSubview(captureView, positioned: .below, relativeTo: nil)
+        updateKeyLineAppearance()
 
         link = island.displayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
@@ -708,23 +1002,69 @@ final class IslandPanel: NSPanel {
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            self?.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
             self?.refreshPrivacyIndicatorStyle()
             self?.wake()
         }
         hidden = idleHidden(.inert, showWhenIdle: showsIdlePill(), settled: true)
+        let resolvedCursorDriver = cursorDriver ?? IslandCursorDriver.system(displayID: displayID)
+        cursorHider = IslandCursorHider(
+            driver: resolvedCursorDriver,
+            isPointerStillInside: { [weak self] in
+                guard let self, self.cursorContext.shouldHideCursor else { return false }
+                let pt = NSEvent.mouseLocation
+                if islandPath(self.displayedShape).contains(pt) { return true }
+                if let adj = self.displayedAdjunctShape, islandPath(adj).contains(pt) { return true }
+                return false
+            },
+            onWatchdogForceUnhide: { [weak self] in
+                guard let self else { return }
+                self.island.resetTracking()
+                guard self.pointer != nil else { return }
+                self.pointer = nil
+                self.updateHover()
+                self.wake()
+                self.onHover?(false)
+                self.onPointerMove?(nil)
+            }
+        )
         render(animator.current)
     }
 
     deinit {
+        cursorHider?.invalidate()
         appearanceObservation?.invalidate()
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
     }
 
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        cursorHider?.forceUnhide()
+    }
+
     func retireDisplay() {
+        retired = true
+        cursorHider?.invalidate()
         link.invalidate()
         orderOut(nil)
+    }
+
+    var cursorContext: IslandCursorContext {
+        IslandCursorContext(
+            pointerInside: pointer != nil,
+            zone: zone,
+            campoCoveredOrCollapsing: campoOwnsPrimary || campoTakeoverCollapsing || campoState != .idle,
+            isDraggingOrPanning: isPointerDragging
+                || abs(panX.value) > 0.01 || abs(panY.value) > 0.01
+                || abs(panX.target) > 0.01 || abs(panY.target) > 0.01,
+            isPanelHiddenOrIdleHidden: hidden || retired || !isVisible || alphaValue <= 0.01
+        )
+    }
+
+    private func syncCursorHiding() {
+        cursorHider?.update(context: cursorContext)
     }
 
     /// Updates frame, geometry, filter scale, and indicator density when display resolution/arrangement changes.
@@ -748,9 +1088,23 @@ final class IslandPanel: NSPanel {
         if let c = geometry.privacyIndicatorCenter {
             privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY)
         }
-        if case .expanded = zone, !isContentCovered {
-            let target = layout(shown).target
+        if campoOwnsPrimary {
+            animator = IslandAnimator(geometry.inert, sensorHeight: g.sensor.height)
+            render(geometry.inert)
+        } else if case .expanded = zone, !isContentCovered {
+            let (target, views, z) = layout(shown)
+            zone = z
+            if case .expanded(let t) = z { expandedType = t }
+            incoming = views
+            for (v, _) in views { v.layoutSubtreeIfNeeded() }
             animator = IslandAnimator(target, sensorHeight: g.sensor.height)
+            if var a = adjunct, !a.leaving {
+                a.motion = AdjunctMotion(dividing: a.motion, content: a.motion.content, target: target,
+                                         current: target, in: geometry, response: Springs.transition.response)
+                a.motion.finish()
+                adjunct = a
+            }
+            updateHover(allowRim: false)
             render(target)
         } else { relayout() }
         onObstructionChange?()
@@ -760,20 +1114,48 @@ final class IslandPanel: NSPanel {
         guard h != hidden else { return }
         hidden = h
         hideTime = 0
+        syncCursorHiding()
     }
 
-    /// A copy of the screen behind the window (private CABackdropLayer) in the behind-window capture group that
-    /// NSVisualEffectView's backdrop uses (groupName and groupNamespace read at run time on 26.6). With
-    /// windowServerAware alone nothing is captured: the copy only showed while the window committed every frame and
-    /// read black in ControlCenter once it stopped (ring #262626 over the menu bar after each show).
-    let keyLineBackdrop: CALayer? = {
-        guard keylineBackdropFailure() == nil,
-              let b = (NSClassFromString("CABackdropLayer") as? CALayer.Type)?.init() else { return nil }
-        b.setValue(true, forKey: "windowServerAware")
-        b.setValue("NSCGSWindowBehindWindowCaptureBackdropGroup", forKey: "groupName")
-        b.setValue("hostingNamespacedContext", forKey: "groupNamespace")
-        return b
-    }()
+    /// Configures the keyline backdrop/fallback sublayers for adaptive color matrix, fail-closed lighten, or Reduce Transparency.
+    private func updateKeyLineAppearance() {
+        let mode = resolveKeyLineRenderMode(
+            reduceTransparency: reduceTransparency,
+            hasBackdrop: keyLineBackdrop != nil,
+            hasColorMatrixFilter: keyLineColorMatrixFilter != nil
+        )
+        keyLineRenderMode = mode
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch mode {
+        case .adaptiveColorMatrix:
+            keyLineBackdrop?.isHidden = false
+            keyLineBackdrop?.filters = keyLineColorMatrixFilter.map { [$0] }
+            keyLineFallbackLayer.isHidden = true
+            keyLineFallbackLayer.compositingFilter = nil
+            captureView.isHidden = false
+        case .lightenFallback:
+            keyLineBackdrop?.isHidden = false
+            keyLineBackdrop?.filters = nil
+            keyLineFallbackLayer.isHidden = false
+            keyLineFallbackLayer.backgroundColor = NSColor(
+                srgbRed: KeyLine.lightenGray, green: KeyLine.lightenGray, blue: KeyLine.lightenGray, alpha: 1
+            ).cgColor
+            keyLineFallbackLayer.compositingFilter = "lightenBlendMode"
+            captureView.isHidden = false
+        case .reduceTransparency:
+            keyLineBackdrop?.isHidden = true
+            keyLineBackdrop?.filters = nil
+            keyLineFallbackLayer.isHidden = false
+            keyLineFallbackLayer.backgroundColor = NSColor(
+                srgbRed: KeyLine.reduceTransparencyGray, green: KeyLine.reduceTransparencyGray,
+                blue: KeyLine.reduceTransparencyGray, alpha: 1
+            ).cgColor
+            keyLineFallbackLayer.compositingFilter = nil
+            captureView.isHidden = true
+        }
+        CATransaction.commit()
+    }
 
     /// `momentary`: the element comes and goes on its own (HUD, banner); it arrives with
     /// transitionPolicy.momentaryArrivalResponseScale.
@@ -781,13 +1163,29 @@ final class IslandPanel: NSPanel {
     /// { from, to, waypoint }): collapse to the inert pill, then grow into `state` once the collapse passes
     /// Springs.collisionProgress [V mode and value, I when the resolver picks it: a different primary element].
     func show(_ state: IslandState, momentary: Bool = false, throughInert: Bool, responseScale: Double? = nil) {
-        guard throughInert, !reduceMotion, zone != .inert, !campoTakeoverCollapsing, !campoOwnsPrimary else {
+        if case .inert = state {
             return show(state, momentary: momentary, responseScale: responseScale)
         }
-        present(.inert, momentary: false, responseScale: nil)
+        guard throughInert, !reduceMotion, !campoTakeoverCollapsing, !campoOwnsPrimary else {
+            return show(state, momentary: momentary, responseScale: responseScale)
+        }
+        if let existing = pending {
+            pending = (state, momentary, responseScale ?? existing.responseScale, existing.boundary, existing.neutralHoldRemaining)
+            wake()
+            return
+        }
+        guard zone != .inert else {
+            return show(state, momentary: momentary, responseScale: responseScale)
+        }
+        let isAdjunctTapPromotion: Bool = {
+            guard case .split = shown, adjunct != nil, case .expanded = state else { return false }
+            return true
+        }()
+        present(.inert, momentary: false, responseScale: responseScale)
         var boundary = Tween(0)
-        boundary.transition(to: 1)
-        pending = (state, momentary, responseScale, boundary)
+        boundary.transition(to: 1, response: Springs.transition.response * (responseScale ?? 1))
+        pending = (state, momentary, responseScale, boundary,
+                   isAdjunctTapPromotion ? Self.adjunctPromotionNeutralHold : 0)
     }
 
     /// Shape, anchored views and zone of a state. Anchors are edge-relative, so they hold when only the shape changes.
@@ -823,19 +1221,20 @@ final class IslandPanel: NSPanel {
     }
 
     private func present(_ state: IslandState, momentary: Bool, responseScale: Double?) {
-        pending = nil
-        if campoTakeoverCollapsing || campoOwnsPrimary {
-            // Do not swap either container during the host's collapse. Last writer wins, including .inert.
-            deferredPresentation = (state, momentary, responseScale)
+        if pending != nil, case .inert = state, !campoTakeoverCollapsing, !campoOwnsPrimary, campoState != .dropPreview {
+            pending = nil
+            wake()
+            syncCursorHiding()
             return
         }
-        let defaultScale: Double
-        if case .expanded(let old, _, _, _, _) = shown,
-           case .expanded(let new, _, _, _, _) = state, old !== new {
-            defaultScale = Springs.expandedReplacementResponseScale
-        } else {
-            defaultScale = momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale
+        pending = nil
+        if campoTakeoverCollapsing || campoOwnsPrimary || campoState == .dropPreview {
+            // Do not swap either container during the host's collapse or drop preview. Last writer wins, including .inert.
+            deferredPresentation = (state, momentary, responseScale)
+            syncCursorHiding()
+            return
         }
+        let defaultScale = momentary ? Springs.momentaryArrivalResponseScale : Springs.momentaryDepartureResponseScale
         shown = state
         let (target, views, z) = layout(state)
         zone = z
@@ -891,6 +1290,7 @@ final class IslandPanel: NSPanel {
             recombine(primary: target, current: current, response: response)
         }
         updateHover(allowRim: !targetChanged)
+        syncCursorHiding()
         wake()
     }
 
@@ -1030,6 +1430,7 @@ final class IslandPanel: NSPanel {
         if let view = shown.adjunctView { divide(view, primary: target, current: current, response: t.response) }
         setHidden(idleHidden(zone, showWhenIdle: showsIdle, settled: false))
         updateHover(allowRim: !targetChanged)
+        syncCursorHiding()
         wake()
     }
 
@@ -1046,6 +1447,7 @@ final class IslandPanel: NSPanel {
         panPointerY = pointerY
         panX.set(Double(translation.x), response: s.response, damping: s.damping, impulse: s.retargetImpulse)
         panY.set(Double(translation.y), response: s.response, damping: s.damping, impulse: s.retargetImpulse)
+        syncCursorHiding()
         wake()
     }
 
@@ -1054,6 +1456,7 @@ final class IslandPanel: NSPanel {
         let s = PanMetrics.settleSpring
         panX.set(0, response: s.response, damping: s.damping)
         panY.set(0, response: s.response, damping: s.damping)
+        syncCursorHiding()
         wake()
     }
 
@@ -1160,10 +1563,16 @@ final class IslandPanel: NSPanel {
         let shape = animator.step(dt)
         if var p = pending {
             _ = p.boundary.step(dt)
-            pending = p
             if p.boundary.value >= Springs.collisionProgress {
-                show(p.state, momentary: p.momentary, responseScale: p.responseScale)
-                onContentRevealed?()
+                if p.neutralHoldRemaining > 0 {
+                    p.neutralHoldRemaining = max(0, p.neutralHoldRemaining - dt)
+                    pending = p
+                } else {
+                    show(p.state, momentary: p.momentary, responseScale: p.responseScale)
+                    onContentRevealed?()
+                }
+            } else {
+                pending = p
             }
         }
         let wasWaiting = campoTakeoverCollapsing
@@ -1173,6 +1582,8 @@ final class IslandPanel: NSPanel {
                 campoTakeoverCollapsing = false
                 campoCollapseBoundary = Tween(1)
                 animator = IslandAnimator(geometry.inert, sensorHeight: geometry.sensor.height)
+                fade = Tween(0)
+                outgoingFade = Tween(0)
                 keyLineAlpha = Tween(0)
                 shadowAlpha = Tween(0)
             }
@@ -1212,6 +1623,7 @@ final class IslandPanel: NSPanel {
             panPointerY = nil
         }
         render(shape)
+        syncCursorHiding()
         // Use the first arrival at 1.0 (CenterHUD transitions.timeoutStartProgress), not spring settlement.
         if (revealing || awaitingArrival) && !isContentCovered && fade.value >= 1 {
             awaitingArrival = false
@@ -1246,7 +1658,7 @@ final class IslandPanel: NSPanel {
         var fill = f == (1, 1) ? path
             : islandPath(IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2))
         // Adjunct capsule: keeps interContainerPadding past primary's hovered & panned trailing edge, with its own hover transform.
-        let hideAdjunct = campoOwnsPrimary || campoState == .dropPreview
+        let hideAdjunct = campoOwnsPrimary
         let adj = hideAdjunct ? nil : layoutShapes.adjunct
         var hit = path
         if let adj {
@@ -1298,7 +1710,7 @@ final class IslandPanel: NSPanel {
             ring.addPath(islandPath(s))
         }
         keyLine.path = ring
-        keyLineGroup.opacity = campoOwnsPrimary ? 0
+        keyLineGroup.opacity = (campoOwnsPrimary || hidden) ? 0
             : (joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
                ? 0 : Float(min(max(keyLineAlpha.value, 0), 1)))
         island.hitPath = (hidden || pending != nil || campoState != .idle) ? nil : hit   // hidden or Campo-yielded island takes no clicks or hover
@@ -1328,7 +1740,7 @@ final class IslandPanel: NSPanel {
             var inverse = a.inverted()
             c.mask.path = path.copy(using: &inverse)
         }
-        let campoContentScale = (campoState == .idle || campoState == .preCollapse || campoTakeoverCollapsing) ? 1.0 : 0.0
+        let campoContentScale = campoOwnsPrimary ? 0.0 : 1.0
         let rawFade = min(max(fade.value, 0), 1)
         place(incoming, panLocal.frame, alpha: rawFade * campoContentScale, followShape: followsShape, extraBlur: panBlur)
         // A view can already have moved to the new primary or adjunct during a split role change.
@@ -1371,15 +1783,31 @@ final class IslandPanel: NSPanel {
     }
 
     fileprivate func clicked() { onClick?() }
-    fileprivate func pointerMoved(_ inside: Bool, at windowPoint: NSPoint) {
+    func pointerMoved(_ inside: Bool, at windowPoint: NSPoint) {
         let wasInside = pointer != nil
         pointer = inside ? convertPoint(toScreen: windowPoint) : nil
         updateHover()
+        syncCursorHiding()
         wake()
         if inside != wasInside { onHover?(inside) }
         onPointerMove?(inside ? contentPoint(windowPoint) : nil)
     }
-    fileprivate func dragged(_ windowPoint: NSPoint, _ phase: DragPhase, timestamp: TimeInterval) {
+    func dragged(_ windowPoint: NSPoint, _ phase: DragPhase, timestamp: TimeInterval) {
+        defer { syncCursorHiding() }
+        switch phase {
+        case .began: isPointerDragging = true
+        case .changed: break
+        case .ended:
+            isPointerDragging = false
+            let inside = containsHit(windowPoint: windowPoint)
+            let wasInside = pointer != nil
+            pointer = inside ? convertPoint(toScreen: windowPoint) : nil
+            if !inside { island.resetTracking() }
+            updateHover()
+            wake()
+            if inside != wasInside { onHover?(inside) }
+            if !inside && wasInside { onPointerMove?(nil) }
+        }
         let cp = contentPoint(windowPoint)
         if let cp { onDrag?(cp, phase) }
         onDirectDrag?(windowPoint, cp, phase, timestamp)
@@ -1403,6 +1831,8 @@ private final class IslandView: NSView {
     var hitPath: CGPath?
     private var inside = false
     private var pressOrigin: NSPoint?
+
+    func resetTracking() { inside = false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {

@@ -683,7 +683,9 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
         ok(fastPanel.currentShape.frame.width > slowPanel.currentShape.frame.width + 1,
            "panel.longPressResponseScaleFaster (\(fastPanel.currentShape.frame.width) vs \(slowPanel.currentShape.frame.width))")
 
-        // centerHUD.transitionPolicy: replace an expanded primary, but do not accelerate an in-place resize.
+        // centerHUD.transitionPolicy (MenuBarAgent sub_10018b568 / sub_100184924): same-element expanded view swaps
+        // (e.g. LayerHostView contextID/size update) stay at 1.0x; explicit expandedReplacementResponseScale (0.6x)
+        // accelerates different-element expanded replacement.
         for replace in [true, false] {
             let actual = IslandPanel(screen: screen), reference = IslandPanel(screen: screen)
             let initial = NSView(), baseline = NSView()
@@ -691,8 +693,10 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
             reference.show(.expanded(baseline, size: expSize, type: .standard))
             for _ in 0..<90 { actual.advance(dt: 1.0 / 60); reference.advance(dt: 1.0 / 60) }
             let next = CGSize(width: 348, height: 200)
-            actual.show(.expanded(replace ? NSView() : initial, size: next, type: .standard))
-            reference.show(.expanded(replace ? NSView() : baseline, size: next, type: .standard), responseScale: replace ? 0.6 : 1)
+            actual.show(.expanded(replace ? NSView() : initial, size: next, type: .standard),
+                        responseScale: replace ? Springs.expandedReplacementResponseScale : nil)
+            reference.show(.expanded(replace ? NSView() : baseline, size: next, type: .standard),
+                           responseScale: replace ? 0.6 : 1)
             var error = 0.0
             for _ in 0..<30 {
                 actual.advance(dt: 1.0 / 60); reference.advance(dt: 1.0 / 60)
@@ -840,8 +844,16 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
 
         splitPanel.setCampoState(.dropPreview)
         splitPanel.advance(dt: 1.0 / 60)
-        ok(primaryDot.alphaValue == 0 && adjunctArt.alphaValue == 0, "panel.dropPreviewHidesBothClients")
+        ok(primaryDot.alphaValue > 0.05 && primaryDot.alphaValue < 0.99
+           && adjunctArt.alphaValue > 0.05 && adjunctArt.alphaValue < 0.99,
+           "panel.dropPreviewFadesSmoothlyInsteadOfSnapping (p=\(primaryDot.alphaValue) a=\(adjunctArt.alphaValue))")
+        for _ in 0..<60 { splitPanel.advance(dt: 1.0 / 60) }
+        ok(primaryDot.alphaValue < 0.01 && adjunctArt.alphaValue < 0.01, "panel.dropPreviewHidesBothClients")
         splitPanel.setCampoState(.idle)
+        splitPanel.advance(dt: 1.0 / 60)
+        ok(primaryDot.alphaValue < 0.95 && adjunctArt.alphaValue < 0.95,
+           "panel.dropPreviewExitFadesBackSmoothly (p=\(primaryDot.alphaValue) a=\(adjunctArt.alphaValue))")
+        for _ in 0..<60 { splitPanel.advance(dt: 1.0 / 60) }
         let replacement = NSView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
         splitPanel.setCampoState(.active(frame: CGRect(x: 500, y: 880, width: 480, height: 90), cornerRadius: 45))
         for _ in 0..<4 { splitPanel.advance(dt: 1.0 / 60) }

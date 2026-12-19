@@ -112,16 +112,83 @@ func hovered(_ s: IslandShape, scale k: CGFloat, offset o: CGPoint) -> IslandSha
     return IslandShape(frame: CGRect(x: f.midX - w / 2 + o.x, y: f.midY - h / 2 + o.y, width: w, height: h), cornerRadius: s.cornerRadius * k)
 }
 
-/// MenuBarAgentSettings.KeyLine (root settings @0xa0): darkBackgroundOpacity 0.35, lightBackgroundOpacity 1.0,
-/// defaultTintColor 0.916 grey, fixedLstar 50; centerHUD.keyLine.thickness 2, isOutset true (KeyLineSpecification
-/// built at 0x1001c2e40). Over a dark backdrop 27.3 draws the tint forced to L* 50 (sub_10033dc54) with plusL at 0.35;
-/// over a light one, the backdrop through adaptiveColorMatrix (almost invisible); both live in a backdrop group.
-/// Rebuilt as Apple's Live Activities kit draws it: lighten of #262626 (0.149) over the backdrop, which is the 27.3
-/// dark result on black (0.149 vs 0.466 * 0.35 = 0.163) and invisible over anything lighter. Gone in inert.
+/// 4x5 row-major Core Animation color matrix (`CAColorMatrix`, 20 floats).
+struct KeyLineColorMatrix: Equatable {
+    var m11, m12, m13, m14, m15: Float
+    var m21, m22, m23, m24, m25: Float
+    var m31, m32, m33, m34, m35: Float
+    var m41, m42, m43, m44, m45: Float
+
+    /// Contiguous 20-float row-major storage matching C `CAColorMatrix`.
+    var elements: [Float] {
+        [m11, m12, m13, m14, m15,
+         m21, m22, m23, m24, m25,
+         m31, m32, m33, m34, m35,
+         m41, m42, m43, m44, m45]
+    }
+
+    /// Evaluates the 4x5 color matrix against an sRGB pixel `(r, g, b, a)` with `[0, 1]` channel clamping,
+    /// matching QuartzCore `kCAFilterColorMatrix` straight-alpha output `(r', g', b', a')`.
+    func evaluate(r: Double, g: Double, b: Double, a: Double = 1) -> (r: Double, g: Double, b: Double, a: Double) {
+        func clamp(_ v: Double) -> Double { min(max(v, 0), 1) }
+        return (
+            clamp(Double(m11) * r + Double(m12) * g + Double(m13) * b + Double(m14) * a + Double(m15)),
+            clamp(Double(m21) * r + Double(m22) * g + Double(m23) * b + Double(m24) * a + Double(m25)),
+            clamp(Double(m31) * r + Double(m32) * g + Double(m33) * b + Double(m34) * a + Double(m35)),
+            clamp(Double(m41) * r + Double(m42) * g + Double(m43) * b + Double(m44) * a + Double(m45))
+        )
+    }
+
+    /// Source-over composite of the matrix output onto the opaque sRGB backdrop `(r, g, b, 1)`.
+    func compositeOver(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
+        let out = evaluate(r: r, g: g, b: b, a: 1)
+        return (out.r * out.a + r * (1 - out.a),
+                out.g * out.a + g * (1 - out.a),
+                out.b * out.a + b * (1 - out.a))
+    }
+}
+
+/// Active rendering mode for the Dynamic Island keyline ring.
+enum KeyLineRenderMode: Equatable {
+    case adaptiveColorMatrix   // 27.3 CABackdropLayer + CAFilter("colorMatrix") with KeyLine.adaptiveColorMatrix
+    case lightenFallback       // fail-closed fallback when CAFilter("colorMatrix") or CABackdropLayer is unavailable
+    case reduceTransparency    // opaque non-translucent stroke when Reduce Transparency is enabled
+}
+
+/// Selects the active keyline render mode from accessibility state and private-API availability.
+func resolveKeyLineRenderMode(reduceTransparency: Bool, hasBackdrop: Bool, hasColorMatrixFilter: Bool) -> KeyLineRenderMode {
+    if reduceTransparency { return .reduceTransparency }
+    if hasBackdrop && hasColorMatrixFilter { return .adaptiveColorMatrix }
+    return .lightenFallback
+}
+
+/// MenuBarAgentSettings.KeyLine (27.3 `26C5047e` `MenuBarAgent.arm64e`, `sub_10058dd84` 0x10058de28..0x10058decc,
+/// literals @0x1005fad60..0x1005fada8; `KeyLineSpecification` at 0x1001c2e40; `KeyLineViewComponent` 0x10033c0e4..0x10033d3fc):
+/// - `darkBackgroundOpacity` 0.35 (@0x1005fad60), `lightBackgroundOpacity` 1.0 (@0x1005fad68), `fixedLstar` 50 (0x10058de34),
+///   `defaultTintColor` 0.916 grey (@0x1005fad70), `lumaDarkThreshold`/`lumaLightThreshold` 0.05 (0x10058de68),
+///   `centerHUD.keyLine.thickness` 2, `isOutset` true.
+/// - `adaptiveColorMatrix` (0x10058de8c..0x10058decc; `MacSystemUI.ColorMatrix` -> `CAColorMatrix` at 0x100237ae0..0x100237be8):
+///   RGB bias = 0.943 (0x10058deac / @0x1005fada0), alpha = clamp(0.12*A - 0.213*R - 0.715*G - 0.072*B, 0, 1)
+///   (@0x1005fad80 = (-0.213, -0.715), @0x1005fad90 = (-0.072, 0.12)), applied via `CAFilter("colorMatrix")`
+///   (`kCAFilterColorMatrix`, `DisplayItemFilter.Mode` tag 1 at 0x10033ca04) on `CABackdropLayer`.
+/// - Over dark backgrounds (`L_709 < 0.12`, including pure black and saturated dark colors) this produces a smooth
+///   luminance-driven neutral rim (`0.113` / `29/255` on pure black, tapering smoothly to 0 at `L_709 = 0.12`).
+///   Over bright/mid-grey/white and bright saturated backdrops (`L_709 >= 0.12`), alpha clamps to 0 (invisible -
+///   the solid black island already contrasts cleanly without per-channel `lighten` halos). Gone in inert.
 enum KeyLine {
-    static let thickness: CGFloat = 2, darkOpacity = 0.35
+    static let thickness: CGFloat = 2, darkOpacity = 0.35, lightOpacity = 1.0
     static let tintLstar50 = 0.4663   // sRGB of a grey with L* 50: Y = (66 / 116)^3, 1.055 Y^(1/2.4) - 0.055
-    static let lightenGray: CGFloat = 0.149   // kit DROP_SHADOW #262626, blend LIGHTEN, alpha 1
+    static let lumaThreshold = 0.05   // lumaDarkThreshold / lumaLightThreshold (0x10058de68)
+    static let adaptiveColorMatrix = KeyLineColorMatrix(
+        m11: 0, m12: 0, m13: 0, m14: 0, m15: 0.943,
+        m21: 0, m22: 0, m23: 0, m24: 0, m25: 0.943,
+        m31: 0, m32: 0, m33: 0, m34: 0, m35: 0.943,
+        m41: -0.213, m42: -0.715, m43: -0.072, m44: 0.12, m45: 0
+    )
+    /// Opaque stroke grey when Reduce Transparency is enabled: 27.3 dark keyline result on black (`tintLstar50 * darkOpacity`).
+    static let reduceTransparencyGray: CGFloat = CGFloat(tintLstar50 * darkOpacity)
+    /// Fail-closed fallback when `CAFilter("colorMatrix")` is unavailable (kit DROP_SHADOW #262626, blend LIGHTEN, alpha 1).
+    static let lightenGray: CGFloat = 0.149
     static let appearSpring = (damping: 1.0, response: 0.75)        // centerHUD.keyLine.appearForSwoopSpring
     static let disappearSpring = (damping: 1.0, response: 1.2)      // centerHUD.keyLine.disappearToInertSpring
     static let mitosisRestorationProgress = 0.7
