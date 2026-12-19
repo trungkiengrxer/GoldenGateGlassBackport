@@ -50,7 +50,7 @@ void GGGlassPreviewSystemLegibility(float a, bool reset);
 int GGGlassCommitSystemLegibility(void (^completion)(int err));
 /// Test only: delivers a payload the way SkyLight delivers it to the CGSNotificationType 0x528 receiver.
 void gg_legibility_test_receive(const void *data, uint32_t len);
-/// Backport 27.3 request coordination on Intel 25G72, retaining native animation.
+/// Backport 27.3 request coordination on Intel 25G72/25G429, retaining native animation.
 /// No window cache, click deferral or Published-state filtering.
 /// Returns NULL on success or a diagnostic for the first failed step.
 const char *gg_bento_install(void);

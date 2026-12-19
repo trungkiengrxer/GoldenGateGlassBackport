@@ -19,6 +19,7 @@ static const GGSkyLightProfile ggSkyLightProfiles[] = {
     { "7B70D8DF-984A-3FA9-829E-C26AFC896D9D", 0x319e8, 0x48188a, 0x277eaa, 0x277f88, 0x26e31c }, // 25G83
     { "038F2E24-7102-302E-B90F-0AA2CC349717", 0x319e8, 0x481a76, 0x277fe6, 0x2780c4, 0x26e458 }, // 25G229/241
     { "9A58D46F-26DB-327E-BDFE-A465F001452F", 0x31a18, 0x482fd6, 0x277fda, 0x2780b8, 0x26e44c }, // 25G332/342
+    { "965F63FC-F704-315B-86B9-D432C002E8FB", 0x31a18, 0x482fe2, 0x277fda, 0x2780b8, 0x26e44c }, // 25G429
 };
 static const GGSkyLightProfile *ggSkyLightProfile(const uint8_t uuid[16]) {
     char name[37]; uuid_unparse_upper(uuid, name);

@@ -1,4 +1,5 @@
-// ControlCenter 25G72, Intel only. Backport request coordination, not the 27 view ABI.
+// ControlCenter 25G72/25G429, Intel only. Verified identical patch regions and layouts.
+// Backport request coordination, not the 27 view ABI.
 #include <stdint.h>
 #include <stdbool.h>
 #include <mach-o/dyld.h>
@@ -119,6 +120,7 @@ static const char *machFailure(const char *step, kern_return_t kr) {
 
 static const char *imageFailure(const struct mach_header_64 *h) {
     static const uint8_t uuid[] = {0x1a,0x9e,0x88,0x63,0x4f,0x43,0x37,0x3c,0x9b,0x31,0x33,0x87,0xd1,0x06,0xf3,0xef};
+    static const uint8_t uuid2674[] = {0x69,0x77,0x11,0xd3,0xde,0x9d,0x33,0xf6,0x8d,0x7a,0x83,0x00,0x62,0xd3,0xd7,0x92};
     if (!h) return "missing main image header";
     if (h->magic != MH_MAGIC_64) return "invalid Mach-O header";
     if (h->cputype != CPU_TYPE_X86_64) return "unsupported ControlCenter architecture";
@@ -128,7 +130,7 @@ static const char *imageFailure(const struct mach_header_64 *h) {
         if (cmd->cmd == LC_UUID) {
             const uint8_t *base = (const void *)h;
             const uint8_t *actual = ((const struct uuid_command *)cmd)->uuid;
-            if (memcmp(actual, uuid, sizeof uuid)) {
+            if (memcmp(actual, uuid, sizeof uuid) && memcmp(actual, uuid2674, sizeof uuid2674)) {
                 uuid_string_t value;
                 uuid_unparse_upper(actual, value);
                 snprintf(detail, sizeof detail, "ControlCenter UUID mismatch: %s", value);

@@ -48,7 +48,7 @@ BOOT_ARGS='-v' expect 4 'AMFI flag missing'
 BOOT_ARGS='not_amfi_get_out_of_my_way=1 amfi_get_out_of_my_way=0x10' expect 4 'does not accept a wrong AMFI prefix or value'
 BOOT_ARGS='-igfxblt igfxonln=1 -noDC9 shikigva=80 unfairgva=7 revpatch=sbvmm ipc_control_port_options=0 -amfipassbeta brcmfx-country=#a -btlfxboardid -btlfxallowanyaddr -btlfxchipsetdetection io80211.awdl=1 igfxrpsc=1 gfxrst=4 amfi_get_out_of_my_way=0x1 amfi=0x80 vm_compressor=2' expect 0 'boot-args sample from the target machine'
 
-for version in 26.5 26.5.1 26.5.2 26.6 26.6.1 26.6.2 26.7 26.7.1 26.7.2 26.7.3 26.8 26.10 26.10.1; do
+for version in 26.5 26.5.1 26.5.2 26.6 26.6.1 26.6.2 26.7 26.7.1 26.7.2 26.7.3 26.7.4 26.8 26.10 26.10.1; do
     GG_PRODUCT_VERSION=$version expect 0 "accepts ProductVersion $version"
 done
 for version in 26.4.9 26.0 25.9 27.0 27.1 27.3 '' abc 26. 26.5. 26.05 26.5a 26.5.1.2 $'26.5\n27.0'; do

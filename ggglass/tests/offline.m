@@ -68,8 +68,25 @@ static NSString *bindingLine(NSString *ir, NSString *kind, NSNumber *index, NSSt
         if ([line containsString:k] && [line containsString:slot] && [line containsString:arg]) return line;
     return nil;
 }
+static void checkLibrary(id<MTLDevice> device, NSString *path, NSString *build) {
+    if (!device) { expect(NO, @"Metal device required for retained library reflection"); return; }
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    expect(library != nil, [NSString stringWithFormat:@"%@ retained metallib load %@", build, error.localizedDescription ?: @""]);
+    if (!library) return;
+    IMP original = class_getMethodImplementation(object_getClass(library), @selector(newFunctionWithName:constantValues:error:));
+    IMP byName = class_getMethodImplementation(object_getClass(library), @selector(newFunctionWithName:));
+    NSString *glassFailure = library ? ggCheckGlassShaders(library, original) : @"library unavailable";
+    NSString *fixedFailure = library ? ggCheckHighlightShaders(library, original, byName) : @"library unavailable";
+    expect(!glassFailure, [NSString stringWithFormat:@"%@ exact glass reflection G10-G25/G31 (%@)", build, glassFailure ?: @"checks passed"]);
+    expect(!fixedFailure, [NSString stringWithFormat:@"%@ exact fixed reflection G26-G29 (%@)", build, fixedFailure ?: @"checks passed"]);
+}
 int main(int argc, const char **argv) {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], "--library")) {
+            checkLibrary(MTLCreateSystemDefaultDevice(), @(argv[2]), @"candidate");
+            return failures ? 1 : 0;
+        }
         NSString *repo = argc > 1 ? @(argv[1]) : @".";
         NSString *root = argc > 2 ? @(argv[2]) : [repo stringByAppendingPathComponent:@"apple-bin"];
         if (![[NSFileManager defaultManager] fileExistsAtPath:root]) { puts("SKIP offline GLASS (apple-bin absent)"); return 0; }
@@ -236,15 +253,7 @@ int main(int argc, const char **argv) {
             if (device) {
                 NSString *libraryPath = [base stringByAppendingPathComponent:[NSString stringWithFormat:@"bin/%@__MacOS/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib", build]];
                 if ([build isEqual:@"25G72"]) libraryPath = [base stringByAppendingPathComponent:@"QuartzCore-default.metallib.air64"];
-                NSError *error = nil;
-                id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:libraryPath] error:&error];
-                expect(library != nil, [NSString stringWithFormat:@"%@ retained metallib load %@", build, error.localizedDescription ?: @""]);
-                IMP original = class_getMethodImplementation(object_getClass(library), @selector(newFunctionWithName:constantValues:error:));
-                IMP byName = class_getMethodImplementation(object_getClass(library), @selector(newFunctionWithName:));
-                NSString *glassFailure = library ? ggCheckGlassShaders(library, original) : @"library unavailable";
-                NSString *fixedFailure = library ? ggCheckHighlightShaders(library, original, byName) : @"library unavailable";
-                expect(!glassFailure,[NSString stringWithFormat:@"%@ exact glass reflection G10-G25/G31 (%@)",build,glassFailure ?: @"checks passed"]);
-                expect(!fixedFailure,[NSString stringWithFormat:@"%@ exact fixed reflection G26-G29 (%@)",build,fixedFailure ?: @"checks passed"]);
+                checkLibrary(device, libraryPath, build);
             }
             }
         }

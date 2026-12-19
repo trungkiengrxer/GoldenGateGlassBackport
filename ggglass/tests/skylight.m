@@ -14,14 +14,23 @@ int main(int argc, const char **argv) {
         return 1;
 #else
         int failures = 0, builds = 0;
+        if (ggSkyLightProfile((const uint8_t[16]){0})) {
+            puts("FAIL unknown UUID accepted"); failures++;
+        } else puts("OK  unknown UUID rejected");
+        uuid_t uuid2674;
+        uuid_parse("965F63FC-F704-315B-86B9-D432C002E8FB", uuid2674);
+        const GGSkyLightProfile *p2674 = ggSkyLightProfile(uuid2674);
+        if (!p2674 || p2674->cell != 0x31a18 || p2674->xpost != 0x482fe2 ||
+            p2674->cgx != 0x277fda || p2674->resume != 0x2780b8 || p2674->connection != 0x26e44c) {
+            puts("FAIL 25G429 SkyLight profile"); failures++;
+        } else puts("OK  25G429 SkyLight profile");
+        if (failures || (argc > 1 && !strcmp(argv[1], "--profiles-only"))) return failures ? 1 : 0;
         NSString *root = argc > 1 ? @(argv[1]) : @"apple-bin";
         if (![[NSFileManager defaultManager] fileExistsAtPath:root]) {
             puts("SKIP offline SkyLight (apple-bin absent)"); return 0;
         }
-        if (ggSkyLightProfile((const uint8_t[16]){0})) {
-            puts("FAIL unknown UUID accepted"); failures++;
-        } else puts("OK  unknown UUID rejected");
-        for (NSString *dir in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil]) {
+        NSArray *directories = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *dir in directories) {
             if (![dir hasPrefix:@"macos26."] || [dir hasSuffix:@"-supplemental"]) continue;
             NSString *path = [root stringByAppendingPathComponent:[dir stringByAppendingPathComponent:@"dyld-extract/SkyLight/SkyLight"]];
             // Reference extracts store SkyLight directly, OTA extracts use a bundle directory.
@@ -62,7 +71,7 @@ int main(int argc, const char **argv) {
             else puts("OK  relocated GOT operand accepted");
         }
         printf("TOTAL: %d build images, %d failures\n", builds, failures);
-        return failures || builds != 10;
+        return failures || builds != 10 + [directories containsObject:@"macos26.7.4-25G429"];
 #endif
     }
 }

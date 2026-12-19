@@ -9,6 +9,13 @@ clang -arch x86_64 -fobjc-arc -O2 -Wall -framework Foundation $here/missioncontr
 $t/missioncontrol-tests || exit 1
 clang -arch x86_64 -O2 -Wall $here/bento.m -o $t/bento-tests || exit 1
 $t/bento-tests || exit 1
+# Optional retained 26.7.4 image: execute patches only in a private test mapping.
+assets=${GG_APPLE_BIN:-${here:h:h}/apple-bin}
+for image in "$assets"/{,pending/}macos26.7.4-25G429/bin/25G429__MacOS/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter; do
+    [[ -f $image ]] || continue
+    xcrun lipo "$image" -thin x86_64 -output "$t/cc2674" || exit 1
+    $t/bento-tests "$t/cc2674" || exit 1
+done
 clang -arch x86_64 -fobjc-arc -O2 -Wall -c ${here:h}/Legibility/BentoWindow.m -o $t/bento-window.o || exit 1
 clang -arch x86_64 -O2 -Wall -c $here/bento-window.m -o $t/bento-policy.o || exit 1
 swiftc -target x86_64-apple-macos26.0 -parse-as-library -O $here/bento-window.swift $t/bento-window.o $t/bento-policy.o -o $t/bento-window || exit 1

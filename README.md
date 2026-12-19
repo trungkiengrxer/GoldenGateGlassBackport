@@ -14,9 +14,11 @@ Backports the Liquid Glass of macOS 27 (Golden Gate) to macOS Tahoe 26.5 and lat
 
 Compatibility was checked statically against extracted Apple binaries from 26.5 (25F71), 26.5.1 (25F80), 26.5.2 (25F84), 26.6 (25G72), 26.6.1 (25G76), 26.6.2 (25G83), 26.7 (25G229), 26.7.1 (25G241), 26.7.2 (25G332), and 26.7.3 (25G342). Only 26.6 (25G72) has a local runtime test machine; the other builds are verified statically only. Later 26.x updates can enable features whose checks still pass. The optional `ToolbarControlGroupStyle` export is absent on 26.5.x; the existing toolbar-style fallback remains available.
 
+macOS 26.7.4 (25G429) has an additional verified SkyLight profile. Its patch guards and MIG descriptor pass alongside the ten earlier builds; GGApp's 498 SwiftUI imports, the segmented-material provider exports, and the retained QuartzCore library's exact glass/highlight reflection also pass. This is targeted compatibility coverage, not the complete retained-image APP/Island matrix or a runtime test on 26.7.4. Features still validate their own private contracts. The `fastControlCenter` coordination patch supports both 25G72 and 25G429 after verification of the same five patch sites, eight instruction signatures, class layouts and native continuations; other executable UUIDs still fail closed.
+
 ### Glass rendering in WindowServer (GGGlass)
 
-When its shader contracts match, GGGlass replaces the QuartzCore 26.x glass shaders inside WindowServer with a port of the macOS 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). Shader reflection is checked lazily before replacement. SkyLight patch sites use a 5-row table keyed by SkyLight LC_UUID, segment-relative offsets, and rel32-masked guards; an unknown UUID disables the dependent feature. The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
+When its shader contracts match, GGGlass replaces the QuartzCore 26.x glass shaders inside WindowServer with a port of the macOS 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). Shader reflection is checked lazily before replacement. SkyLight patch sites use a 6-row table keyed by SkyLight LC_UUID, segment-relative offsets, and rel32-masked guards; an unknown UUID disables the dependent feature. The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
 
 ### In-app behavior (ggapp)
 

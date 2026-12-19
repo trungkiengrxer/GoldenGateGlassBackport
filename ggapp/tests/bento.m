@@ -299,7 +299,10 @@ static void checkImage(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2) checkImage(argv[1]);
+    for (int i = 1; i < argc; ++i) {
+        checkImage(argv[i]);
+        printf("OK  Bento private native image %s\n", argv[i]);
+    }
     checkAppearance();
     uintptr_t module, menu[12] = {0}, fade[8] = {0};
     menu[2] = (uintptr_t)fade;

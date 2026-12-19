@@ -1,6 +1,6 @@
 # GGGlass
 
-A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. Ten builds are verified statically; runtime tests use macOS 26.6 (25G72).
+A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. Ten builds have full retained-image static coverage; macOS 26.7.4 (25G429) additionally has verified SkyLight guards/MIG and exact retained-library glass/highlight reflection. Runtime tests use macOS 26.6 (25G72), not 26.7.4.
 
 Install it with the package in `installer/` (see the root README). This directory only builds and tests the dylib and its control tool.
 
@@ -15,7 +15,7 @@ Install it with the package in `installer/` (see the root README). This director
 | `tests/run-tests.sh` | Tests the dylib with the `tests/host.m` process, which does exactly what QuartzCore does |
 | `tests/cli.sh` | Tests the `ggglass` tool |
 | `tests/features.sh` | No-window feature isolation, lazy activation and forced-failure tests |
-| `tests/offline.sh` | Checks retained SkyLight/Metal images, shader AIR layouts and native recipe coefficients on all ten builds; prints SKIP and exits successfully when `apple-bin/` is absent |
+| `tests/offline.sh` | Always checks the 25G429 profile and unknown-UUID rejection, including CI without Apple files. With retained assets, checks SkyLight/Metal images, shader AIR layouts and native recipe coefficients on the ten-build matrix. `build/offline-tests --library <default.metallib>` checks a candidate library with the production glass/highlight reflection guards |
 | `tests/carender.swift` | Exercises the QuartzCore path with `CARenderer`. Result: the glass filter does not run, but the trace shows QuartzCore requesting the `_lph` variants on this Intel GPU |
 
 ## Replaced functions
@@ -65,7 +65,7 @@ Settings live in `/Users/Shared/GoldenGate/settings.plist`:
 
 ## Safety
 
-- No OS build allowlist. Coordinated notification forwarding uses a 5-row table keyed by SkyLight LC_UUID, segment-relative offsets, rel32-masked guards and MIG descriptor checks. Unknown UUIDs or changed guards disable only forwarding. WindowServer never scans an unknown image for matching bytes.
+- No OS build allowlist. Coordinated notification forwarding uses a 6-row table keyed by SkyLight LC_UUID, segment-relative offsets, rel32-masked guards and MIG descriptor checks. Unknown UUIDs or changed guards disable only forwarding. WindowServer never scans an unknown image for matching bytes.
 - Shader replacement requires exact lazy Metal reflection before the first replacement. Constant-accessor checks, glass replacement and highlight suppression report independent results; a failed check keeps Apple's affected functions. No Metal device is created at load time.
 - Feature status lines in the existing log use `<date> [<pid>] feature <name>=on|off (<reason>)`. Names are `coordinatedGlass`, `constantAccessors`, `glassShaders`, `highlightSuppression`; on reason is `checks passed`. Evaluated settings-disabled forwarding logs `off (disabled in settings)`; global kill-switch/preactivation exits omit feature lines. Shader status is reported only after its first lazy check or an eager prerequisite failure.
 - Does nothing if `/Users/Shared/GoldenGate/disable` exists (kill-switch, `ggglass off`).

@@ -2,7 +2,7 @@
 
 A `.pkg` that installs GGGlass (macOS 27 shaders in WindowServer) and ggapp (in-app effects), keeps them active across restarts and logins without modifying the system volume, and adds the management app `Golden Gate Glass.app`.
 
-For macOS 26.5 to 26.x (before 27), Intel, SIP Filesystem Protections off, AMFI off (`amfi_get_out_of_my_way=0x1`). The package and management app check these requirements without a build allowlist. Components independently verify the contracts each feature needs and log why a feature is off. The ten builds from 26.5 (25F71) through 26.7.3 (25G342) were checked statically; only 26.6 (25G72) has a local runtime test machine. Other builds are verified statically only.
+For macOS 26.5 to 26.x (before 27), Intel, SIP Filesystem Protections off, AMFI off (`amfi_get_out_of_my_way=0x1`). The package and management app check these requirements without a build allowlist. Components independently verify the contracts each feature needs and log why a feature is off. The ten builds from 26.5 (25F71) through 26.7.3 (25G342) were checked statically; only 26.6 (25G72) has a local runtime test machine. Other builds are verified statically only. macOS 26.7.4 (25G429) additionally has targeted SkyLight, GGApp import/provider and QuartzCore shader-reflection coverage, not a complete APP/Island matrix or local runtime verification. The fastControlCenter coordination patch accepts the verified 25G72 and 25G429 executables, retaining all instruction checks and native animations.
 
 ## Build
 
