@@ -36,6 +36,31 @@ static const char kFilteredArrayKeys[64] = {0};
 
 #define GG_REPLACEMENT_BIT_COUNT 6
 #define GG_AMBIGUOUS_UUID_CAP 16
+#define GG_AIRDROP_RX_SLOT_COUNT 4
+#define GG_AIRDROP_RX_OVERFLOW_BIT 0x10000ULL
+
+@interface GGFilteredArrayCache : NSObject {
+@public
+    xpc_object_t filtered;
+    uint64_t rxMeta;
+    uint64_t rxSlots[GG_AIRDROP_RX_SLOT_COUNT];
+    GGFilteredArrayCache *next;
+}
+@end
+@implementation GGFilteredArrayCache
+@end
+
+typedef enum {
+    GGAirDropRxCorrLegacy = 0,
+    GGAirDropRxCorrAuthoritative,
+    GGAirDropRxCorrPreserveAll,
+} GGAirDropRxCorrMode;
+
+typedef struct {
+    BOOL valid;
+    uint64_t meta;
+    uint64_t slots[GG_AIRDROP_RX_SLOT_COUNT];
+} GGAirDropRxSnapshot;
 
 typedef struct {
     BOOL ambiguous;
@@ -154,8 +179,105 @@ static BOOL isAirDropSoundName(NSString *soundName) {
 #import <notify.h>
 #include <unistd.h>
 static int replacementToken = NOTIFY_TOKEN_INVALID;
+static int gAirDropRxMetaToken = NOTIFY_TOKEN_INVALID;
+static int gAirDropRxSlotTokens[GG_AIRDROP_RX_SLOT_COUNT] = {
+    NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID
+};
+
 void gg_notification_subscribe_replacements(const char *name) {
     if (replacementToken == NOTIFY_TOKEN_INVALID) notify_register_check(name, &replacementToken);
+}
+
+void gg_notification_subscribe_airdrop_rx(const char *prefix) {
+    os_unfair_lock_lock(&gLock);
+    if (gAirDropRxMetaToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(gAirDropRxMetaToken);
+        gAirDropRxMetaToken = NOTIFY_TOKEN_INVALID;
+    }
+    for (uint32_t i = 0; i < GG_AIRDROP_RX_SLOT_COUNT; i++) {
+        if (gAirDropRxSlotTokens[i] != NOTIFY_TOKEN_INVALID) {
+            notify_cancel(gAirDropRxSlotTokens[i]);
+            gAirDropRxSlotTokens[i] = NOTIFY_TOKEN_INVALID;
+        }
+    }
+    if (prefix && prefix[0]) {
+        char nameBuf[256];
+        int n = snprintf(nameBuf, sizeof nameBuf, "%s.meta", prefix);
+        if (n > 0 && (size_t)n < sizeof nameBuf) {
+            notify_register_check(nameBuf, &gAirDropRxMetaToken);
+        }
+        for (uint32_t i = 0; i < GG_AIRDROP_RX_SLOT_COUNT; i++) {
+            n = snprintf(nameBuf, sizeof nameBuf, "%s.%u", prefix, i);
+            if (n > 0 && (size_t)n < sizeof nameBuf) {
+                notify_register_check(nameBuf, &gAirDropRxSlotTokens[i]);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gLock);
+}
+
+// Deterministic FNV-1a 64-bit hash of trimmed, uppercased transfer UUID string.
+// Must stay byte-for-byte identical to AirDropReceiveCorrelation.tag(for:) in island/Sources/AirDrop.swift.
+static uint64_t ggAirDropTransferTag(NSString *transferID) {
+    if (!transferID.length) return 0;
+    NSString *norm = [[transferID stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+    if (!norm.length) return 0;
+    NSData *utf8 = [norm dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8.length) return 0;
+    const uint8_t *bytes = (const uint8_t *)utf8.bytes;
+    size_t len = utf8.length;
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (uint64_t)bytes[i];
+        hash *= 0x00000100000001B3ULL;
+    }
+    return hash == 0 ? 1 : hash;
+}
+
+uint64_t gg_notification_airdrop_transfer_tag(const char *transferID) {
+    if (!transferID || !transferID[0]) return 0;
+    @autoreleasepool {
+        NSString *s = [NSString stringWithUTF8String:transferID];
+        return ggAirDropTransferTag(s);
+    }
+}
+
+static GGAirDropRxSnapshot readAirDropRxSnapshot(void) {
+    GGAirDropRxSnapshot snap;
+    memset(&snap, 0, sizeof snap);
+    int metaTok = NOTIFY_TOKEN_INVALID;
+    int slotToks[GG_AIRDROP_RX_SLOT_COUNT];
+    os_unfair_lock_lock(&gLock);
+    metaTok = gAirDropRxMetaToken;
+    memcpy(slotToks, gAirDropRxSlotTokens, sizeof slotToks);
+    os_unfair_lock_unlock(&gLock);
+    if (metaTok == NOTIFY_TOKEN_INVALID) return snap;
+    uint64_t meta = 0;
+    if (notify_get_state(metaTok, &meta) != NOTIFY_STATUS_OK) return snap;
+    snap.valid = YES;
+    snap.meta = meta;
+    uint32_t count = (uint32_t)(meta & 0xFFFFULL);
+    BOOL overflow = (meta & GG_AIRDROP_RX_OVERFLOW_BIT) != 0;
+    if (!overflow && count > 0 && count <= GG_AIRDROP_RX_SLOT_COUNT) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t v = 0;
+            if (slotToks[i] != NOTIFY_TOKEN_INVALID && notify_get_state(slotToks[i], &v) == NOTIFY_STATUS_OK) {
+                snap.slots[i] = v;
+            }
+        }
+    }
+    return snap;
+}
+
+static GGAirDropRxCorrMode airDropRxModeForHostPID(pid_t ccPID, const GGAirDropRxSnapshot *snap) {
+    if (ccPID <= 0 || !snap || !snap->valid) return GGAirDropRxCorrLegacy;
+    pid_t metaPID = (pid_t)(uint32_t)(snap->meta >> 32);
+    if (metaPID != ccPID) return GGAirDropRxCorrLegacy;
+    BOOL overflow = (snap->meta & GG_AIRDROP_RX_OVERFLOW_BIT) != 0;
+    uint32_t count = (uint32_t)(snap->meta & 0xFFFFULL);
+    if (overflow || count == 0 || count > GG_AIRDROP_RX_SLOT_COUNT) return GGAirDropRxCorrPreserveAll;
+    return GGAirDropRxCorrAuthoritative;
 }
 
 static int bitIndexForSingleBit(uint32_t bit) {
@@ -209,23 +331,52 @@ static BOOL ggProcessAlive(pid_t pid) {
     return ggProcessAliveViaSysctl(pid, NULL);
 }
 
-static uint32_t rawReplacementMask(void) {
+static uint32_t liveReplacementState(pid_t *outPID) {
+    if (outPID) *outPID = 0;
     uint64_t state = 0;
     if (replacementToken == NOTIFY_TOKEN_INVALID || notify_get_state(replacementToken, &state) != NOTIFY_STATUS_OK) {
+        return 0;
+    }
+    pid_t pid = (pid_t)(uint32_t)(state >> 32);
+    uint32_t mask = state & (sizeof kFilteredArrayKeys - 1);
+    if (!mask || pid <= 0 || !ggProcessAlive(pid)) return 0;
+    if (outPID) *outPID = pid;
+    return mask;
+}
+
+static uint32_t airDropReceiveBitForIdentifier(NSString *ident) {
+    pid_t ccPID = 0;
+    uint32_t mask = liveReplacementState(&ccPID);
+    if ((mask & 32) == 0 || ccPID <= 0) return 0;
+    GGAirDropRxSnapshot snap = readAirDropRxSnapshot();
+    GGAirDropRxCorrMode mode = airDropRxModeForHostPID(ccPID, &snap);
+    if (mode == GGAirDropRxCorrLegacy) return 32;
+    if (mode == GGAirDropRxCorrPreserveAll) return 0;
+    uint64_t tag = ggAirDropTransferTag(ident);
+    if (tag == 0) return 0;
+    uint32_t count = (uint32_t)(snap.meta & 0xFFFFULL);
+    for (uint32_t i = 0; i < count && i < GG_AIRDROP_RX_SLOT_COUNT; i++) {
+        if (snap.slots[i] != 0 && snap.slots[i] == tag) return 32;
+    }
+    return 0;
+}
+
+static uint32_t rawReplacementMask(void) {
+    pid_t pid = 0;
+    uint32_t mask = liveReplacementState(&pid);
+    if (!mask) {
         os_unfair_lock_lock(&gLock);
         gLastHostPID = 0;
         memset(gAmbiguousState, 0, sizeof gAmbiguousState);
         os_unfair_lock_unlock(&gLock);
         return 0;
     }
-    pid_t pid = (pid_t)(state >> 32);
-    uint32_t mask = state & (sizeof kFilteredArrayKeys - 1);
-    if (!mask || pid <= 0 || !ggProcessAlive(pid)) {
-        os_unfair_lock_lock(&gLock);
-        gLastHostPID = 0;
-        memset(gAmbiguousState, 0, sizeof gAmbiguousState);
-        os_unfair_lock_unlock(&gLock);
-        return 0;
+    BOOL clearAirDropRxAmbiguity = NO;
+    if (mask & 32) {
+        GGAirDropRxSnapshot snap = readAirDropRxSnapshot();
+        if (airDropRxModeForHostPID(pid, &snap) == GGAirDropRxCorrAuthoritative) {
+            clearAirDropRxAmbiguity = YES;
+        }
     }
     os_unfair_lock_lock(&gLock);
     if (gLastHostPID != pid) {
@@ -237,6 +388,9 @@ static uint32_t rawReplacementMask(void) {
                 memset(&gAmbiguousState[b], 0, sizeof gAmbiguousState[b]);
             }
         }
+    }
+    if (clearAirDropRxAmbiguity) {
+        memset(&gAmbiguousState[5], 0, sizeof gAmbiguousState[5]);
     }
     os_unfair_lock_unlock(&gLock);
     return mask;
@@ -311,8 +465,11 @@ static uint32_t recordReplacementBit(id record) {
     if (bundle.length && !isAirDropBundleID(bundle)) return 0;
     if (!bundle.length) bundle = category;
     if (isAirDropSendBundleID(bundle)) return 8;
-    if (safeBool(info[@"__airdrop__"])) return 32;
-    return isSharingdBundleID(bundle) && [safeString(record, @selector(title)) isEqualToString:@"AirDrop"] ? 32 : 0;
+    if (safeBool(info[@"__airdrop__"]) ||
+        (isSharingdBundleID(bundle) && [safeString(record, @selector(title)) isEqualToString:@"AirDrop"])) {
+        return airDropReceiveBitForIdentifier(ident);
+    }
+    return 0;
 }
 
 static NSString *xpcString(void *xdict, const char *key, GGXpcDictGetValueFn origFn) {
@@ -331,19 +488,38 @@ static BOOL xpcReadUserInfo(void *reqDict, GGXpcDictGetValueFn origFn, NSDiction
     const void *bytes = xpc_data_get_bytes_ptr((__bridge xpc_object_t)v);
     if (!bytes || len == 0 || len > 256 * 1024) return NO;
     NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+    static NSSet<Class> *allowedClasses;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        allowedClasses = [NSSet setWithObjects:
+            [NSArray class], [NSData class], [NSDate class], [NSDictionary class],
+            [NSNumber class], [NSString class], [NSNull class], nil];
+    });
+    id decoded = [NSKeyedUnarchiver unarchivedObjectOfClasses:allowedClasses fromData:data error:NULL];
+    if (decoded) {
+        if (![decoded isKindOfClass:[NSDictionary class]]) return NO;
+        *outInfo = decoded;
+        return YES;
+    }
     id plist = [NSPropertyListSerialization propertyListWithData:data
                                                          options:NSPropertyListImmutable
                                                           format:NULL
                                                            error:NULL];
-    if (![plist isKindOfClass:[NSDictionary class]]) return NO;
+    if (![plist isKindOfClass:[NSDictionary class]] || ((NSDictionary *)plist)[@"$archiver"] != nil) return NO;
     *outInfo = plist;
     return YES;
 }
 
 static NSString *xpcSoundName(void *reqDict, GGXpcDictGetValueFn origFn) {
     void *soun = origFn(reqDict, "soun");
-    if (!soun || xpc_get_type((__bridge xpc_object_t)soun) != XPC_TYPE_DICTIONARY) return nil;
-    return xpcString(soun, "nam", origFn);
+    if (!soun) return nil;
+    xpc_type_t type = xpc_get_type((__bridge xpc_object_t)soun);
+    if (type == XPC_TYPE_STRING) {
+        const char *s = xpc_string_get_string_ptr((__bridge xpc_object_t)soun);
+        return (s && s[0]) ? @(s) : nil;
+    }
+    if (type == XPC_TYPE_DICTIONARY) return xpcString(soun, "nam", origFn);
+    return nil;
 }
 
 static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetValueFn origFn) {
@@ -363,7 +539,9 @@ static uint32_t xpcReplacementBit(void *recordDict, void *reqDict, GGXpcDictGetV
     if (isADSend) return 8;
     NSString *title = xpcString(reqDict, "titl", origFn);
     if (safeBool(info[@"__airdrop__"]) || [title isEqualToString:@"AirDrop"] ||
-        isAirDropSoundName(xpcSoundName(reqDict, origFn))) return 32;
+        isAirDropSoundName(xpcSoundName(reqDict, origFn))) {
+        return airDropReceiveBitForIdentifier(ident);
+    }
     return 0;
 }
 
@@ -402,7 +580,7 @@ typedef struct {
 } GGArrayBitScan;
 
 static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count, uint32_t mask,
-                                               GGXpcDictGetValueFn origFn) {
+                                               BOOL airDropRxAuthoritative, GGXpcDictGetValueFn origFn) {
     GGArrayBitScan scan[GG_REPLACEMENT_BIT_COUNT];
     memset(scan, 0, sizeof scan);
     NSMutableSet<NSString *> *scanIdens[GG_REPLACEMENT_BIT_COUNT] = {nil};
@@ -462,6 +640,10 @@ static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count, u
     os_unfair_lock_lock(&gLock);
     for (int b = 0; b < GG_REPLACEMENT_BIT_COUNT; b++) {
         if ((mask & (1u << b)) == 0) continue;
+        if (b == 5 && airDropRxAuthoritative) {
+            memset(&gAmbiguousState[b], 0, sizeof gAmbiguousState[b]);
+            continue;
+        }
         if (scan[b].distinctCount >= 2) {
             ambiguousInArr |= (1u << b);
             gAmbiguousState[b].ambiguous = YES;
@@ -487,7 +669,17 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         (key[0] == 'b' && strcmp(key, "body") == 0) ||
         (key[0] == 'a' && strcmp(key, "attr") == 0)) {
         NSNumber *bit = objc_getAssociatedObject((__bridge id)xdict, &kHideAlertContentKey);
-        if (bit && hasReplacement(bit.unsignedIntValue)) return NULL;
+        if (bit) {
+            uint32_t b = bit.unsignedIntValue;
+            if (hasReplacement(b)) {
+                if (b != 32) return NULL;
+                BOOL match = NO;
+                @autoreleasepool {
+                    match = (airDropReceiveBitForIdentifier(xpcString(xdict, "iden", origFn)) == 32);
+                }
+                if (match) return NULL;
+            }
+        }
         return val;
     }
 
@@ -509,7 +701,8 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
 
         void *sound = origFn(val, "soun");
         if (!sound) return NULL; // A silent update must not consume the first audible delivery.
-        if (xpc_get_type((__bridge xpc_object_t)sound) != XPC_TYPE_DICTIONARY) return val;
+        xpc_type_t soundType = xpc_get_type((__bridge xpc_object_t)sound);
+        if (soundType != XPC_TYPE_DICTIONARY && soundType != XPC_TYPE_STRING) return val;
         if (recordOrCheckSuppressedUUID(uuidBytes, bit)) return NULL;
         objc_setAssociatedObject((__bridge id)val, &kHideAlertContentKey, @(bit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return val;
@@ -526,11 +719,29 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
             return val;
         }
         const void *cacheKey = &kFilteredArrayKeys[mask];
-        id cached = objc_getAssociatedObject((id)arr, cacheKey);
-        if (cached) return (__bridge void *)cached;
+        uint64_t rxCacheMeta = 0;
+        uint64_t rxCacheSlots[GG_AIRDROP_RX_SLOT_COUNT] = {0};
+        BOOL airDropRxAuthoritative = NO;
+        if (mask & 32) {
+            pid_t ccPID = 0;
+            (void)liveReplacementState(&ccPID);
+            GGAirDropRxSnapshot rxSnap = readAirDropRxSnapshot();
+            if (rxSnap.valid) {
+                rxCacheMeta = rxSnap.meta;
+                memcpy(rxCacheSlots, rxSnap.slots, sizeof rxCacheSlots);
+                airDropRxAuthoritative = (airDropRxModeForHostPID(ccPID, &rxSnap) == GGAirDropRxCorrAuthoritative);
+            }
+        }
+        @synchronized ((id)arr) {
+            for (GGFilteredArrayCache *node = objc_getAssociatedObject((id)arr, cacheKey); node; node = node->next) {
+                if (node->rxMeta == rxCacheMeta && memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
+                    return (__bridge void *)node->filtered;
+                }
+            }
+        }
 
         @autoreleasepool {
-            uint32_t ambiguousInArr = scanAndReconcileArrayAmbiguity(arr, count, mask, origFn);
+            uint32_t ambiguousInArr = scanAndReconcileArrayAmbiguity(arr, count, mask, airDropRxAuthoritative, origFn);
             uint32_t filterMask = mask & ~ambiguousInArr;
             if (!filterMask) return val;
 
@@ -552,9 +763,18 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
             if (!filtered) return val;
             // Concurrent readers must not replace a borrowed result another thread is using.
             @synchronized ((id)arr) {
-                cached = objc_getAssociatedObject((id)arr, cacheKey);
-                if (cached) return (__bridge void *)cached;
-                objc_setAssociatedObject((id)arr, cacheKey, (id)filtered, OBJC_ASSOCIATION_RETAIN);
+                GGFilteredArrayCache *head = objc_getAssociatedObject((id)arr, cacheKey);
+                for (GGFilteredArrayCache *node = head; node; node = node->next) {
+                    if (node->rxMeta == rxCacheMeta && memcmp(node->rxSlots, rxCacheSlots, sizeof rxCacheSlots) == 0) {
+                        return (__bridge void *)node->filtered;
+                    }
+                }
+                GGFilteredArrayCache *entry = [GGFilteredArrayCache new];
+                entry->filtered = filtered;
+                entry->rxMeta = rxCacheMeta;
+                memcpy(entry->rxSlots, rxCacheSlots, sizeof rxCacheSlots);
+                entry->next = head;
+                objc_setAssociatedObject((id)arr, cacheKey, entry, OBJC_ASSOCIATION_RETAIN);
                 return (__bridge void *)filtered;
             }
         }
@@ -707,6 +927,7 @@ void gg_notification_suppression_install(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         gg_notification_subscribe_replacements("com.goldengate.island.presented.v2");
+        gg_notification_subscribe_airdrop_rx("com.goldengate.island.airdrop.rx");
         gg_notification_suppression_install_xpc("/NotificationCenter.app/Contents/MacOS/NotificationCenter");
         gg_notification_suppression_install_classes(
             objc_getClass("UNSNotificationRecord"),

@@ -14,6 +14,8 @@ typedef void *(*GGXpcDictGetValueFn)(void *xdict, const char *key);
 extern void gg_notification_suppression_install_classes(Class recordCls, Class settingsCls, Class dndDetailsCls);
 extern void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpcDictGetValueFn origFn);
 extern BOOL gg_notification_suppression_install_xpc(const char *imageSuffix);
+extern void gg_notification_subscribe_airdrop_rx(const char *prefix);
+extern uint64_t gg_notification_airdrop_transfer_tag(const char *transferID);
 
 static int failures;
 static void expect(BOOL ok, NSString *name) {
@@ -107,11 +109,10 @@ static xpc_object_t makeXPCRecord(uint8_t uuidTag, const char *app, const char *
     const uint8_t attrBytes[4] = {1, 2, 3, 4};
     xpc_dictionary_set_data(req, "attr", attrBytes, sizeof attrBytes);
     if (userInfo) {
-        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:userInfo
-                                                                   format:NSPropertyListBinaryFormat_v1_0
-                                                                  options:0
-                                                                    error:NULL];
-        if (plist.length) xpc_dictionary_set_data(req, "usda", plist.bytes, plist.length);
+        NSData *archived = [NSKeyedArchiver archivedDataWithRootObject:userInfo
+                                                 requiringSecureCoding:YES
+                                                                 error:NULL];
+        if (archived.length) xpc_dictionary_set_data(req, "usda", archived.bytes, archived.length);
     }
     if (includeSoundDict || soundName) {
         xpc_object_t soun = xpc_dictionary_create(NULL, NULL, 0);
@@ -138,7 +139,8 @@ static NSString *loadedLegibilityPath(void) {
     return nil;
 }
 
-static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, pid_t peerPID, const char *expectedDylib) {
+static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, const char *rxPrefix,
+                                pid_t peerPID, const char *expectedDylib) {
     NSString *actualDylib = loadedLegibilityPath();
     NSString *wantedDylib = @(expectedDylib).stringByResolvingSymlinksInPath;
     if (!actualDylib.length || ![actualDylib isEqualToString:wantedDylib]) {
@@ -157,6 +159,7 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, pid_t 
     extern void gg_notification_subscribe_replacements(const char *name);
     gg_notification_suppression_install_classes([FakeUNSRecord class], [FakeUNSettings class], [FakeDNDDetails class]);
     gg_notification_subscribe_replacements(notifyName);
+    gg_notification_subscribe_airdrop_rx(rxPrefix);
 
     BOOL unsSuppressed = isSuppressed(makeRecord(@"sb-uns", @"MTAlarmCategory", nil, YES), nil, YES);
     xpc_object_t rec = makeXPCRecord(0xA1, "com.apple.clock", "MTAlarmCategory", "sb-xpc",
@@ -164,17 +167,38 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, pid_t 
     void *req = gg_notification_suppression_filter_xpc((__bridge void *)rec, "req", rawXpcGetValue);
     BOOL xpcSuppressed = (req != NULL && !xpcHasAlertContent(req) &&
                           gg_notification_suppression_filter_xpc(req, "soun", rawXpcGetValue) != NULL);
+
+    // Verify additional Darwin notification slots (rx.meta + rx.0..3) work via notify_get_state inside sandbox.
+    xpc_object_t adMatch = makeXPCRecord(0xA2, "_system_center_:com.apple.sharingd", nil,
+                                         "550E8400-E29B-41D4-A716-446655440000",
+                                         "AirDrop Complete", "Received a photo",
+                                         @{@"__airdrop__": @YES}, nil, NO);
+    xpc_object_t adOther = makeXPCRecord(0xA3, "_system_center_:com.apple.sharingd", nil,
+                                         "A1B2C3D4-E5F6-4789-ABCD-0123456789AB",
+                                         "AirDrop Complete", "Received another photo",
+                                         @{@"__airdrop__": @YES}, nil, NO);
+    void *adMatchReq = gg_notification_suppression_filter_xpc((__bridge void *)adMatch, "req", rawXpcGetValue);
+    void *adOtherReq = gg_notification_suppression_filter_xpc((__bridge void *)adOther, "req", rawXpcGetValue);
     if (expectAlive) {
         if (!unsSuppressed || !xpcSuppressed) {
             fprintf(stderr, "sandbox probe (Foundation-only) failed to suppress live peer %d: uns=%d xpc=%d\n",
                     peerPID, unsSuppressed, xpcSuppressed);
             return 12;
         }
+        if (adMatchReq != NULL || adOtherReq == NULL || !xpcHasAlertContent(adOtherReq)) {
+            fprintf(stderr, "sandbox probe AirDrop rx correlation failed for live peer %d: match=%p other=%p\n",
+                    peerPID, adMatchReq, adOtherReq);
+            return 18;
+        }
     } else {
         if (unsSuppressed || !(req != NULL && xpcHasAlertContent(req))) {
             fprintf(stderr, "sandbox probe (Foundation-only) falsely suppressed dead peer %d: uns=%d xpc=%d\n",
                     peerPID, unsSuppressed, xpcSuppressed);
             return 13;
+        }
+        if (adMatchReq == NULL || !xpcHasAlertContent(adMatchReq)) {
+            fprintf(stderr, "sandbox probe falsely suppressed AirDrop rx for dead peer %d\n", peerPID);
+            return 19;
         }
     }
 
@@ -231,13 +255,13 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, pid_t 
     return 0;
 }
 
-static int launchSandboxedProbe(NSString *exePath, NSString *mode, NSString *notifyName,
+static int launchSandboxedProbe(NSString *exePath, NSString *mode, NSString *notifyName, NSString *rxPrefix,
                                 pid_t peerPID, NSString *expectedDylib) {
     NSTask *sb = [NSTask new];
     sb.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sandbox-exec"];
     sb.arguments = @[
         @"-p", @"(version 1)(allow default)(deny signal)(allow signal (target same-sandbox))",
-        exePath, mode, notifyName, [NSString stringWithFormat:@"%d", peerPID], expectedDylib ?: @""
+        exePath, mode, notifyName, rxPrefix, [NSString stringWithFormat:@"%d", peerPID], expectedDylib ?: @""
     ];
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     if (expectedDylib.length && !env[@"DYLD_LIBRARY_PATH"]) {
@@ -253,18 +277,26 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc == 2 && strcmp(argv[1], "--replacement-host") == 0) {
             NSString *name = [NSString stringWithFormat:@"test.gg.replacement.%d", getppid()];
-            int token = NOTIFY_TOKEN_INVALID;
+            NSString *rxMetaName = [NSString stringWithFormat:@"test.gg.airdrop.rx.%d.meta", getppid()];
+            NSString *rxSlot0Name = [NSString stringWithFormat:@"test.gg.airdrop.rx.%d.0", getppid()];
+            int token = NOTIFY_TOKEN_INVALID, metaTok = NOTIFY_TOKEN_INVALID, slot0Tok = NOTIFY_TOKEN_INVALID;
+            uint64_t hostOwner = (uint64_t)(uint32_t)getpid() << 32;
+            uint64_t tag1 = gg_notification_airdrop_transfer_tag("550E8400-E29B-41D4-A716-446655440000");
             if (notify_register_check(name.UTF8String, &token) != NOTIFY_STATUS_OK ||
-                notify_set_state(token, ((uint64_t)getpid() << 32) | 2) != NOTIFY_STATUS_OK) return 1;
+                notify_register_check(rxMetaName.UTF8String, &metaTok) != NOTIFY_STATUS_OK ||
+                notify_register_check(rxSlot0Name.UTF8String, &slot0Tok) != NOTIFY_STATUS_OK ||
+                notify_set_state(slot0Tok, tag1) != NOTIFY_STATUS_OK ||
+                notify_set_state(metaTok, hostOwner | 1) != NOTIFY_STATUS_OK ||
+                notify_set_state(token, hostOwner | 2 | 32) != NOTIFY_STATUS_OK) return 1;
             putchar('R');
             fflush(stdout);
             (void)getchar();
-            return 0; // Leave a stale alarm bit, like an abrupt ControlCenter exit.
+            return 0; // Leave a stale alarm+airdrop bit, like an abrupt ControlCenter exit.
         }
-        if (argc == 5 && (strcmp(argv[1], "--sandbox-check-live") == 0 ||
+        if (argc == 6 && (strcmp(argv[1], "--sandbox-check-live") == 0 ||
                           strcmp(argv[1], "--sandbox-check-dead") == 0)) {
             BOOL expectAlive = strcmp(argv[1], "--sandbox-check-live") == 0;
-            return runSandboxChildProbe(expectAlive, argv[2], (pid_t)atoi(argv[3]), argv[4]);
+            return runSandboxChildProbe(expectAlive, argv[2], argv[3], (pid_t)atoi(argv[4]), argv[5]);
         }
         // Real host runtime ABI check on 26.6 UserNotificationsCore & DoNotDisturb.
         dlopen("/System/Library/PrivateFrameworks/UserNotificationsCore.framework/UserNotificationsCore", RTLD_NOW);
@@ -289,6 +321,7 @@ int main(int argc, const char **argv) {
         extern void gg_notification_subscribe_replacements(const char *name);
         expect(!isSuppressed(makeRecord(@"missing", @"MTAlarmCategory", nil, YES), nil, YES), @"absentHostPreservesAlarm");
         NSString *name = [NSString stringWithFormat:@"test.gg.replacement.%d", getpid()];
+        NSString *rxPrefix = [NSString stringWithFormat:@"test.gg.airdrop.rx.%d", getpid()];
         int token = NOTIFY_TOKEN_INVALID;
         notify_register_check(name.UTF8String, &token);
         gg_notification_subscribe_replacements(name.UTF8String);
@@ -306,14 +339,14 @@ int main(int argc, const char **argv) {
             NSString *dylibPath = loadedLegibilityPath();
             pid_t hostPID = host.processIdentifier;
             expect(signal.length == 1 &&
-                   launchSandboxedProbe(exePath, @"--sandbox-check-live", name, hostPID, dylibPath) == 0,
+                   launchSandboxedProbe(exePath, @"--sandbox-check-live", name, rxPrefix, hostPID, dylibPath) == 0,
                    @"sandbox.livePeerOutsideSandboxSuppressesAlarm");
             [input.fileHandleForWriting closeFile];
             [host waitUntilExit];
             expect(host.terminationStatus == 0 && !isSuppressed(makeRecord(@"stale", @"MTAlarmCategory", nil, YES), nil, YES),
                    @"deadPeerPreservesAlarm");
             expect(host.terminationStatus == 0 &&
-                   launchSandboxedProbe(exePath, @"--sandbox-check-dead", name, hostPID, dylibPath) == 0,
+                   launchSandboxedProbe(exePath, @"--sandbox-check-dead", name, rxPrefix, hostPID, dylibPath) == 0,
                    @"sandbox.deadPeerPreservesAlarm");
         } else {
             expect(NO, @"launchReplacementHost");
@@ -471,9 +504,17 @@ int main(int argc, const char **argv) {
                @"xpc.airdropMarkerFromOtherAppStaysNative");
 
         xpc_object_t badSound = makeXPCRecord(0x54, "com.apple.clock", "MTTimerCategory", "invalid", "Clock", "Timer", nil, nil, NO);
-        xpc_dictionary_set_string(xpc_dictionary_get_value(badSound, "req"), "soun", "unknown");
+        xpc_dictionary_set_uint64(xpc_dictionary_get_value(badSound, "req"), "soun", 1234);
         void *unknown = gg_notification_suppression_filter_xpc((__bridge void *)badSound, "req", rawXpcGetValue);
         expect(unknown && xpcHasAlertContent(unknown), @"xpc.unknownSoundFormatStaysNative");
+
+        xpc_object_t strSound = makeXPCRecord(0x55, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-str-soun",
+                                              "Incoming Transfer", "Receiving...", nil, nil, NO);
+        xpc_dictionary_set_string(xpc_dictionary_get_value(strSound, "req"), "soun", "texttone:Air Drop Invitation");
+        void *strSoundReq = gg_notification_suppression_filter_xpc((__bridge void *)strSound, "req", rawXpcGetValue);
+        expect(strSoundReq != NULL && !xpcHasAlertContent(strSoundReq) &&
+               gg_notification_suppression_filter_xpc(strSoundReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.stringSoundHidesUIKeepsSound");
         xpc_object_t sameUUID = makeXPCRecord(0x11, "com.apple.clock", "MTTimerCategory", "timer", "Clock", "Timer", nil, nil, YES);
         expect(gg_notification_suppression_filter_xpc((__bridge void *)sameUUID, "req", rawXpcGetValue) != NULL,
                @"xpc.alarmCannotConsumeTimerSound");
@@ -515,11 +556,27 @@ int main(int argc, const char **argv) {
         expect(gg_notification_suppression_filter_xpc((__bridge void *)adDone, "req", rawXpcGetValue) == NULL,
                @"xpc.airDropCompletedDropped");
 
+        // Real macOS 26.6 "AirDrop Complete" (waitingForOpenResponse): title is "AirDrop Complete",
+        // soun is absent, and usda is NSKeyedArchiver(@{@"__airdrop__": @YES, @"__actionsMenuTitle__": @"Accept"}).
+        xpc_object_t adComplete = makeXPCRecord(0x27, "_system_center_:com.apple.sharingd", nil, "ad-complete",
+                                                "AirDrop Complete", "Received a photo",
+                                                @{@"__airdrop__": @YES, @"__actionsMenuTitle__": @"Accept"},
+                                                nil, NO);
+        notify_set_state(token, owner | 32);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)adComplete, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropCompleteSuppressedWhenReceiveActive");
+        notify_set_state(token, owner | 8);
+        void *adCompleteSendOnlyReq = gg_notification_suppression_filter_xpc((__bridge void *)adComplete, "req", rawXpcGetValue);
+        expect(adCompleteSendOnlyReq != NULL && xpcHasAlertContent(adCompleteSendOnlyReq),
+               @"xpc.airDropCompletePreservedWhenReceiveInactive");
+        notify_set_state(token, owner | 63);
+
         xpc_object_t adSend = makeXPCRecord(0x23, "_SYSTEM_CENTER_:com.apple.share.AirDrop.send", nil, "ad-send",
                                             "AirDrop", "Sent", nil, nil, NO);
         expect(gg_notification_suppression_filter_xpc((__bridge void *)adSend, "req", rawXpcGetValue) == NULL,
                @"xpc.airDropSendDropped");
 
+        notify_set_state(token, owner | 32);
         xpc_object_t adAsk = makeXPCRecord(0x24, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-ask",
                                            "AirDrop", "iPhone would like to share a photo",
                                            @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
@@ -529,6 +586,7 @@ int main(int argc, const char **argv) {
                gg_notification_suppression_filter_xpc(adAskReq, "titl", rawXpcGetValue) != NULL &&
                gg_notification_suppression_filter_xpc(adAskReq, "soun", rawXpcGetValue) != NULL,
                @"xpc.airDropAskPromptPreserved");
+        notify_set_state(token, owner | 63);
 
         xpc_object_t wifiShare = makeXPCRecord(0x25, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "wifi-1",
                                                "Wi-Fi Sharing", "Share password?", nil, nil, NO);
@@ -768,6 +826,46 @@ int main(int argc, const char **argv) {
         void *corruptADReq = gg_notification_suppression_filter_xpc((__bridge void *)corruptAD, "req", rawXpcGetValue);
         expect(corruptADReq != NULL && xpcHasAlertContent(corruptADReq), @"xpc.corruptAirDropUserInfoFailsOpen");
 
+        // Non-allowlisted NSKeyedArchiver payload (e.g. NSURL) and corrupt $archiver plist fail open without
+        // falling back to NSPropertyListSerialization.
+        xpc_object_t disallowedAD = makeXPCRecord(0x96, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-disallowed",
+                                                  "AirDrop", "Incoming", nil, "texttone:Air Drop Invitation", YES);
+        NSData *disallowedData = [NSKeyedArchiver archivedDataWithRootObject:@{
+            @"__airdrop__": @YES,
+            @"url": [NSURL URLWithString:@"https://example.com"]
+        } requiringSecureCoding:YES error:NULL];
+        xpc_dictionary_set_data(xpc_dictionary_get_value(disallowedAD, "req"), "usda",
+                                disallowedData.bytes, disallowedData.length);
+        void *disallowedReq = gg_notification_suppression_filter_xpc((__bridge void *)disallowedAD, "req", rawXpcGetValue);
+        expect(disallowedData.length > 0 && disallowedReq != NULL && xpcHasAlertContent(disallowedReq),
+               @"xpc.disallowedClassKeyedArchiveFailsOpen");
+
+        xpc_object_t corruptArchiveAD = makeXPCRecord(0x97, "_SYSTEM_CENTER_:com.apple.sharingd", nil, "ad-bad-arch",
+                                                      "AirDrop", "Incoming", nil, "texttone:Air Drop Invitation", YES);
+        NSData *badArchPlist = [NSPropertyListSerialization dataWithPropertyList:@{
+            @"$archiver": @"NSKeyedArchiver",
+            @"$version": @100000,
+            @"$top": @{}
+        } format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+        xpc_dictionary_set_data(xpc_dictionary_get_value(corruptArchiveAD, "req"), "usda",
+                                badArchPlist.bytes, badArchPlist.length);
+        void *corruptArchiveReq = gg_notification_suppression_filter_xpc((__bridge void *)corruptArchiveAD, "req", rawXpcGetValue);
+        expect(badArchPlist.length > 0 && corruptArchiveReq != NULL && xpcHasAlertContent(corruptArchiveReq),
+               @"xpc.corruptKeyedArchivePlistFailsOpen");
+
+        // Plain binary plist userInfo without $archiver still decodes via fallback.
+        xpc_object_t plainPlistAD = makeXPCRecord(0x98, "_system_center_:com.apple.sharingd", nil, "ad-plain-plist",
+                                                  "AirDrop Complete", "Received a photo", nil, nil, NO);
+        NSData *plainPlist = [NSPropertyListSerialization dataWithPropertyList:@{@"__airdrop__": @YES}
+                                                                        format:NSPropertyListBinaryFormat_v1_0
+                                                                       options:0
+                                                                         error:NULL];
+        xpc_dictionary_set_data(xpc_dictionary_get_value(plainPlistAD, "req"), "usda",
+                                plainPlist.bytes, plainPlist.length);
+        expect(plainPlist.length > 0 &&
+               gg_notification_suppression_filter_xpc((__bridge void *)plainPlistAD, "req", rawXpcGetValue) == NULL,
+               @"xpc.plainPlistFallbackDecodesAirDropComplete");
+
         // Foreign app spoofing the low-battery identifier stays native on both XPC and UNS paths.
         xpc_object_t foreignBat = makeXPCRecord(0x95, "org.example.other", nil,
                                                 "com.apple.controlcenter.notifications.low-battery",
@@ -777,6 +875,161 @@ int main(int argc, const char **argv) {
         expect(gg_notification_suppression_filter_xpc((__bridge void *)foreignBat, "req", rawXpcGetValue) != NULL &&
                [foreignBatUNS shouldPresentAlert] == 1,
                @"foreignAppLowBatteryIdentifierFailsOpen");
+
+        // 13c. Per-transfer AirDrop receive UUID correlation (req["iden"] <-> rx.{meta,0..3}).
+        const char *rxUUID1 = "550E8400-E29B-41D4-A716-446655440000";
+        const char *rxUUID1Lower = "550e8400-e29b-41d4-a716-446655440000";
+        const char *rxUUID1Padded = "  550e8400-e29b-41d4-a716-446655440000 \n";
+        const char *rxUUID2 = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB";
+        const char *rxUUID3 = "11111111-2222-3333-4444-555555555555";
+        uint64_t rxTag1 = gg_notification_airdrop_transfer_tag(rxUUID1);
+        uint64_t rxTag2 = gg_notification_airdrop_transfer_tag(rxUUID2);
+        uint64_t rxTag3 = gg_notification_airdrop_transfer_tag(rxUUID3);
+        expect(rxTag1 == 0xe7749b474b09f528ULL &&
+               gg_notification_airdrop_transfer_tag(rxUUID1Lower) == rxTag1 &&
+               gg_notification_airdrop_transfer_tag(rxUUID1Padded) == rxTag1 &&
+               rxTag2 == 0xe31240513502ae69ULL &&
+               rxTag3 == 0x5ff56bf05c1d58f9ULL &&
+               gg_notification_airdrop_transfer_tag("") == 0ULL &&
+               gg_notification_airdrop_transfer_tag("   \t\n ") == 0ULL,
+               @"xpc.airDropRxTagMatchesSwiftVectors");
+
+        int rxMetaTok = NOTIFY_TOKEN_INVALID;
+        int rxSlotToks[4] = { NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID, NOTIFY_TOKEN_INVALID };
+        notify_register_check([rxPrefix stringByAppendingString:@".meta"].UTF8String, &rxMetaTok);
+        for (int i = 0; i < 4; i++) {
+            NSString *sn = [NSString stringWithFormat:@"%@.%d", rxPrefix, i];
+            notify_register_check(sn.UTF8String, &rxSlotToks[i]);
+            notify_set_state(rxSlotToks[i], 0);
+        }
+        notify_set_state(rxMetaTok, 0);
+        gg_notification_subscribe_airdrop_rx(rxPrefix.UTF8String);
+        notify_set_state(token, owner | 32);
+
+        // Old ControlCenter fallback: rx.meta == 0 (ownerPID != currentCCPID) keeps legacy bit-32 suppression.
+        xpc_object_t legacyAD = makeXPCRecord(0xB0, "_system_center_:com.apple.sharingd", nil, rxUUID2,
+                                              "AirDrop Complete", "Legacy fallback",
+                                              @{@"__airdrop__": @YES}, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)legacyAD, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxLegacyFallbackWhenMetaZero");
+
+        // Publish slot 0 = rxUUID1 for alive ownerPID: matching UUID suppressed, different UUID preserved!
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, owner | 1);
+
+        xpc_object_t corrMatchSilent = makeXPCRecord(0xB1, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                     "AirDrop Complete", "Received photo 1",
+                                                     @{@"__airdrop__": @YES}, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxMatchingUUIDSuppressed");
+
+        xpc_object_t corrMatchSound = makeXPCRecord(0xB2, "_SYSTEM_CENTER_:com.apple.sharingd", nil, rxUUID1,
+                                                    "AirDrop", "Receiving 1...",
+                                                    @{@"__airdrop__": @YES}, "texttone:Air Drop Invitation", YES);
+        void *corrSoundReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSound, "req", rawXpcGetValue);
+        expect(corrSoundReq != NULL && !xpcHasAlertContent(corrSoundReq) &&
+               gg_notification_suppression_filter_xpc(corrSoundReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.airDropRxMatchingUUIDSoundHidesUIKeepsSound");
+
+        // Different req["iden"] UUID (2nd transfer not on island) -> PRESERVED even as sole notification!
+        xpc_object_t corrOther = makeXPCRecord(0xB3, "_system_center_:com.apple.sharingd", nil, rxUUID2,
+                                               "AirDrop Complete", "Received photo 2",
+                                               @{@"__airdrop__": @YES}, nil, NO);
+        void *corrOtherReq = gg_notification_suppression_filter_xpc((__bridge void *)corrOther, "req", rawXpcGetValue);
+        expect(corrOtherReq != NULL && xpcHasAlertContent(corrOtherReq),
+               @"xpc.airDropRxDifferentUUIDPreserved");
+
+        // Lowercase req["iden"] matches uppercase tag in slot 0.
+        xpc_object_t corrLower = makeXPCRecord(0xB4, "_system_center_:com.apple.sharingd", nil, rxUUID1Lower,
+                                               "AirDrop Complete", "Lowercase UUID",
+                                               @{@"__airdrop__": @YES}, nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)corrLower, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxLowercaseUUIDMatches");
+
+        // Missing/empty req["iden"] fails open under authoritative correlation.
+        xpc_object_t corrNoIden = makeXPCRecord(0xB5, "_system_center_:com.apple.sharingd", nil, nil,
+                                                "AirDrop Complete", "No iden",
+                                                @{@"__airdrop__": @YES}, nil, NO);
+        void *corrNoIdenReq = gg_notification_suppression_filter_xpc((__bridge void *)corrNoIden, "req", rawXpcGetValue);
+        expect(corrNoIdenReq != NULL && xpcHasAlertContent(corrNoIdenReq),
+               @"xpc.airDropRxMissingIdenFailsOpen");
+
+        // Ask prompt (__alwaysShowTwoActions__ == YES) with MATCHING UUID in slot 0 -> STILL PRESERVED!
+        xpc_object_t corrAsk = makeXPCRecord(0xB6, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                             "AirDrop", "iPhone would like to share a photo",
+                                             @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                             "texttone:Air Drop Invitation", YES);
+        void *corrAskReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAsk, "req", rawXpcGetValue);
+        expect(corrAskReq != NULL && xpcHasAlertContent(corrAskReq) &&
+               gg_notification_suppression_filter_xpc(corrAskReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.airDropRxAskPromptPreservedEvenWhenUUIDMatches");
+
+        // Concurrent 2nd transfer matching slot 1 -> SUPPRESSED (both live and in restore array with slot 0 + unmatched 3rd).
+        notify_set_state(rxSlotToks[1], rxTag2);
+        notify_set_state(rxMetaTok, owner | 2);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)corrOther, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxConcurrentSlot1Suppressed");
+
+        xpc_object_t corrUnmatched3 = makeXPCRecord(0xB7, "_system_center_:com.apple.sharingd", nil, rxUUID3,
+                                                    "AirDrop Complete", "Unmatched 3rd",
+                                                    @{@"__airdrop__": @YES}, nil, NO);
+        xpc_object_t corrArrMsg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_object_t corrArr = xpc_array_create(NULL, 0);
+        xpc_array_append_value(corrArr, corrMatchSilent);
+        xpc_array_append_value(corrArr, corrOther);
+        xpc_array_append_value(corrArr, corrUnmatched3);
+        xpc_dictionary_set_value(corrArrMsg, "n", corrArr);
+        xpc_object_t corrArrOut = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)corrArrMsg, "n", rawXpcGetValue);
+        expect(corrArrOut != NULL && xpc_array_get_count(corrArrOut) == 1 &&
+               xpc_array_get_value(corrArrOut, 0) == corrUnmatched3,
+               @"xpc.airDropRxRestoreArraySuppressesOnlyMatchedSlots");
+
+        // Changing slots while presented.v2 stays at bit 32 invalidates restore array cache cleanly.
+        notify_set_state(rxSlotToks[0], rxTag3);
+        notify_set_state(rxSlotToks[1], 0);
+        notify_set_state(rxMetaTok, owner | 1);
+        xpc_object_t corrArrOut2 = (__bridge xpc_object_t)gg_notification_suppression_filter_xpc((__bridge void *)corrArrMsg, "n", rawXpcGetValue);
+        expect(corrArrOut2 != NULL && xpc_array_get_count(corrArrOut2) == 2 &&
+               xpc_array_get_value(corrArrOut2, 0) == corrMatchSilent &&
+               xpc_array_get_value(corrArrOut2, 1) == corrOther,
+               @"xpc.airDropRxRestoreArrayCacheTracksSlotChanges");
+
+        // overflow == 1 -> FAILS OPEN (preserved even if slot 0 still holds a matching tag).
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, owner | 0x10000ULL);
+        void *corrOverflowReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
+        expect(corrOverflowReq != NULL && xpcHasAlertContent(corrOverflowReq),
+               @"xpc.airDropRxOverflowFailsOpen");
+
+        // Explicit count == 0 from same ownerPID -> PRESERVED (0 presented receive UUIDs).
+        notify_set_state(rxMetaTok, owner | 0);
+        void *corrZeroCountReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
+        expect(corrZeroCountReq != NULL && xpcHasAlertContent(corrZeroCountReq),
+               @"xpc.airDropRxOwnerZeroCountPreserves");
+
+        // Dead ownerPID in presented.v2 + rx.meta -> PRESERVED; mismatched rx.meta PID with live host -> legacy fallback.
+        uint64_t deadOwner = ((uint64_t)99999999ULL) << 32;
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, deadOwner | 1);
+        notify_set_state(token, deadOwner | 32);
+        void *corrDeadReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
+        expect(corrDeadReq != NULL && xpcHasAlertContent(corrDeadReq),
+               @"xpc.airDropRxDeadOwnerPreserves");
+
+        notify_set_state(token, owner | 32);
+        // rx.meta still has deadOwner != owner -> legacy bit-32 fallback suppresses.
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxMismatchedMetaPIDFallsBackToLegacy");
+
+        // Clean up rx correlation test tokens and restore full replacement mask for live GOT test.
+        notify_set_state(rxMetaTok, 0);
+        for (int i = 0; i < 4; i++) {
+            notify_set_state(rxSlotToks[i], 0);
+            if (rxSlotToks[i] != NOTIFY_TOKEN_INVALID) notify_cancel(rxSlotToks[i]);
+        }
+        if (rxMetaTok != NOTIFY_TOKEN_INVALID) notify_cancel(rxMetaTok);
+        gg_notification_subscribe_airdrop_rx(NULL);
+        notify_set_state(token, owner | 63);
 
         // 14. End-to-end live GOT patch verification on this test executable's own _xpc_dictionary_get_value stub.
         char exePath[PATH_MAX];
