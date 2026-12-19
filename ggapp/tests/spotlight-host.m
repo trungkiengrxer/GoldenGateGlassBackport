@@ -23,11 +23,42 @@
 + (double)windowCornerRadius;
 + (double)standardWindowWidth;
 + (double)separatorHeight;
++ (NSDirectionalEdgeInsets)windowPadding;
+@end
+
+@interface _TtC17SpotlightAppMacOS20SearchViewController : NSViewController
+- (void)resultsViewController:(id)rvc preferredContentSizeDidChange:(NSSize)size animated:(BOOL)animated;
+@end
+
+@implementation _TtC17SpotlightAppMacOS20SearchViewController
+- (void)resultsViewController:(id)rvc preferredContentSizeDidChange:(NSSize)size animated:(BOOL)animated {
+    (void)rvc; (void)size; (void)animated;
+}
+@end
+
+@interface GGTestEmptyCollectionDataSource : NSObject <NSCollectionViewDataSource>
+@property (nonatomic, assign) NSInteger itemCount;
+@end
+
+@implementation GGTestEmptyCollectionDataSource
+- (NSInteger)numberOfSectionsInCollectionView:(NSCollectionView *)collectionView {
+    (void)collectionView;
+    return self.itemCount > 0 ? 1 : 0;
+}
+- (NSInteger)collectionView:(NSCollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
+    (void)collectionView; (void)section;
+    return self.itemCount;
+}
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)collectionView itemForRepresentedObjectAtIndexPath:(NSIndexPath *)indexPath {
+    (void)collectionView; (void)indexPath;
+    return [[NSCollectionViewItem alloc] init];
+}
 @end
 
 @interface SPSpotlightPanel : NSPanel
 @property (nonatomic, assign) NSDirectionalEdgeInsets windowPadding;
 @property (nonatomic, assign) NSPoint dragOffset;
+@property (nonatomic, assign) BOOL dragging;
 @property (nonatomic, assign) BOOL shouldCenter;
 @property (nonatomic, assign) BOOL fakeKeyWindow;
 @property (nonatomic, assign) BOOL fakeVisible;
@@ -35,6 +66,7 @@
 @property (nonatomic, assign) int resignKeyCalls;
 - (void)configureAppearanceAndBehavior;
 - (NSPoint)defaultPositionOriginForWindowSize:(NSSize)size screen:(NSScreen *)screen;
+- (NSDirectionalEdgeInsets)allowedPaddingForProposedPadding:(NSDirectionalEdgeInsets)proposed;
 - (NSRect)unpaddedFrameWithFrame:(NSRect)frame;
 - (NSRect)paddedFrameWithFrame:(NSRect)frame;
 @end
@@ -43,10 +75,38 @@
 - (instancetype)initWithContentRect:(NSRect)contentRect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backingStoreType defer:(BOOL)flag {
     self = [super initWithContentRect:contentRect styleMask:style backing:backingStoreType defer:flag];
     if (self) {
-        _windowPadding = NSDirectionalEdgeInsetsMake(40, 40, 40, 40);
+        _windowPadding = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
         _shouldCenter = YES;
     }
     return self;
+}
+- (void)setWindowPadding:(NSDirectionalEdgeInsets)padding {
+    NSRect unpadded = [self unpaddedFrameWithFrame:self.frame];
+    NSSize oldMin = self.minSize;
+    NSSize oldMax = self.maxSize;
+    NSSize unpaddedMin = NSMakeSize(MAX(0, oldMin.width - _windowPadding.leading - _windowPadding.trailing),
+                                    MAX(0, oldMin.height - _windowPadding.top - _windowPadding.bottom));
+    NSSize unpaddedMax = NSMakeSize(MAX(0, oldMax.width - _windowPadding.leading - _windowPadding.trailing),
+                                    MAX(0, oldMax.height - _windowPadding.top - _windowPadding.bottom));
+    _windowPadding = padding;
+    self.minSize = NSMakeSize(unpaddedMin.width + padding.leading + padding.trailing,
+                              unpaddedMin.height + padding.top + padding.bottom);
+    self.maxSize = NSMakeSize(unpaddedMax.width + padding.leading + padding.trailing,
+                              unpaddedMax.height + padding.top + padding.bottom);
+    [self setFrame:[self paddedFrameWithFrame:unpadded] display:NO];
+}
+- (NSDirectionalEdgeInsets)allowedPaddingForProposedPadding:(NSDirectionalEdgeInsets)proposed {
+    NSRect unpadded = [self unpaddedFrameWithFrame:self.frame];
+    NSRect padded = NSMakeRect(unpadded.origin.x - proposed.leading,
+                               unpadded.origin.y - proposed.bottom,
+                               unpadded.size.width + proposed.leading + proposed.trailing,
+                               unpadded.size.height + proposed.top + proposed.bottom);
+    NSScreen *scr = self.screen ?: [NSScreen mainScreen];
+    NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 875);
+    NSRect inter = NSIntersectionRect(padded, vf);
+    CGFloat topOverflow = MAX(0.0, NSMaxY(padded) - NSMaxY(inter));
+    proposed.top = MAX(0.0, proposed.top - topOverflow);
+    return proposed;
 }
 - (BOOL)isKeyWindow { return _fakeKeyWindow ? YES : [super isKeyWindow]; }
 - (BOOL)isVisible { return _fakeVisible ? YES : [super isVisible]; }
@@ -80,18 +140,45 @@
                       frame.size.width + _windowPadding.leading + _windowPadding.trailing,
                       frame.size.height + _windowPadding.top + _windowPadding.bottom);
 }
-- (void)mouseDown:(NSEvent *)event {}
-- (void)mouseDragged:(NSEvent *)event {}
-- (void)mouseUp:(NSEvent *)event {}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (_dragging) return;
+    _dragging = YES;
+}
+- (void)mouseDragged:(NSEvent *)event { (void)event; }
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    if (_dragging) _dragging = NO;
+}
 @end
+
+@class _TtC17SpotlightAppMacOS20MainWindowController;
 
 @interface SPAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) int toggleCount;
+@property (nonatomic, weak) _TtC17SpotlightAppMacOS20MainWindowController *activeWC;
 - (void)toggleSpotlightForScreen:(NSScreen *)screen;
+- (void)prepareForScreen:(NSScreen *)screen;
+- (void)deactivate;
+- (void)dismissSpotlightWithReason:(NSInteger)reason animated:(BOOL)animated completion:(void (^)(void))completion;
 @end
 
 @implementation SPAppDelegate
 - (void)toggleSpotlightForScreen:(NSScreen *)screen { self.toggleCount += 1; }
+- (void)prepareForScreen:(NSScreen *)screen { (void)screen; }
+- (void)deactivate {
+    [self dismissSpotlightWithReason:0x12 animated:NO completion:nil];
+}
+- (void)dismissSpotlightWithReason:(NSInteger)reason animated:(BOOL)animated completion:(void (^)(void))completion {
+    (void)reason;
+    id wc = self.activeWC;
+    SEL sel = @selector(dismissSpotlightWithAnimated:completion:);
+    if (wc && [wc respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL, void (^)(void)))[wc methodForSelector:sel])(wc, sel, animated, completion);
+    } else if (completion) {
+        completion();
+    }
+}
 @end
 
 @implementation _TtC17SpotlightAppMacOS15SearchConstants
@@ -99,6 +186,7 @@
 + (double)windowCornerRadius { return 28.0; }
 + (double)standardWindowWidth { return 640.0; }
 + (double)separatorHeight { return 1.0; }
++ (NSDirectionalEdgeInsets)windowPadding { return NSDirectionalEdgeInsetsZero; }
 @end
 
 @interface _TtC17SpotlightAppMacOS19SearchNavigationBar : NSView
@@ -131,12 +219,27 @@
 static int gEventSeq = 0;
 static int gLastIslandDismissedSeq = 0;
 static double gLastIslandDismissedTime = 0.0;
+static int gLastDraggingOutSeq = 0;
+static int gLastRedockedSeq = 0;
 static int gLastDismissInvokeSeq = 0;
 static double gLastDismissInvokeTime = 0.0;
 static int gLastInvokeOrigAnimated = -1;
 static int gLastDismissOrigAnimated = -1;
+static int gInvokeCallCount = 0;
+static void (^gOnWillShowHook)(void) = nil;
 
 static void hostOnIslandState(const char *phase) {
+    if (phase && strcmp(phase, "willShow") == 0 && gOnWillShowHook) {
+        void (^hook)(void) = gOnWillShowHook;
+        gOnWillShowHook = nil;
+        hook();
+    }
+    if (phase && strcmp(phase, "draggingOut") == 0) {
+        gLastDraggingOutSeq = ++gEventSeq;
+    }
+    if (phase && strcmp(phase, "redocked") == 0) {
+        gLastRedockedSeq = ++gEventSeq;
+    }
     if (phase && strcmp(phase, "dismissed") == 0) {
         gLastIslandDismissedSeq = ++gEventSeq;
         gLastIslandDismissedTime = CACurrentMediaTime();
@@ -154,6 +257,7 @@ static void hostDismissSpotlight(id self, SEL _cmd, BOOL animated, void (^comple
 - (SPSpotlightPanel *)spotlightPanel { return self.panelRef; }
 - (void)invokeSpotlightWithResetPosition:(BOOL)reset reason:(unsigned long long)reason animated:(BOOL)animated completion:(void (^)(void))completion {
     // Capture whether GGSpotlight already applied Dark Aqua BEFORE makeKeyAndOrderFront: runs!
+    gInvokeCallCount += 1;
     self.preInvokeDarkAqua = [self.panelRef.appearance.name isEqualToString:NSAppearanceNameDarkAqua];
     gLastInvokeOrigAnimated = animated ? 1 : 0;
     if (completion) completion();
@@ -206,17 +310,17 @@ int main(int argc, const char *argv[]) {
         printf("CONST_SEP:%.1f\n", [_TtC17SpotlightAppMacOS15SearchConstants separatorHeight]);
         printf("CONST_COLLAPSED:%.1f\n", [_TtC17SpotlightAppMacOS15SearchConstants heightCollapsed]);
 
-        // Build realistic 26.6 Spotlight view tree with 40 pt animationWindowPadding around unpadded 520x86 rect.
-        SPSpotlightPanel *panel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 500, 600, 166)
+        // Build realistic 26.6 Spotlight view tree with native 64 pt in-window shadow padding around unpadded 520x86 rect.
+        SPSpotlightPanel *panel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 500, 520, 86)
                                                                       styleMask:NSWindowStyleMaskBorderless
                                                                         backing:NSBackingStoreBuffered
                                                                           defer:NO];
-        NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 600, 166)];
+        NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
         content.wantsLayer = YES;
         panel.contentView = content;
 
-        // Unpadded host container inset by 40 pt on all sides (matching 26.6 animationWindowPadding)
-        NSView *unpaddedHost = [[NSView alloc] initWithFrame:NSMakeRect(40, 40, 520, 86)];
+        // Unpadded host container (inset by panel.windowPadding after configureAppearanceAndBehavior)
+        NSView *unpaddedHost = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
         unpaddedHost.wantsLayer = YES;
         [content addSubview:unpaddedHost];
 
@@ -251,6 +355,8 @@ int main(int argc, const char *argv[]) {
         [navContainer addSubview:resultsContainer];
 
         [panel configureAppearanceAndBehavior];
+        NSDirectionalEdgeInsets panelPad = panel.windowPadding;
+        unpaddedHost.frame = NSMakeRect(panelPad.leading, panelPad.bottom, 520, 86);
 
         _TtC17SpotlightAppMacOS20MainWindowController *wc = [[_TtC17SpotlightAppMacOS20MainWindowController alloc] initWithWindow:panel];
         wc.panelRef = panel;
@@ -274,8 +380,9 @@ int main(int argc, const char *argv[]) {
         printf("COLLAPSED_OUTER_RADIUS:%.1f\n", collapsedOuterRadius);
         printf("COLLAPSED_OUTER_HIDDEN:%d\n", outerGlass.hidden ? 1 : 0);
 
-        // Expand panel to unpadded 520x430 (padded 600x510): top navBar 86 pt, 8 pt gap, results 336 pt
-        unpaddedHost.frame = NSMakeRect(40, 40, 520, 430);
+        // Expand panel to unpadded 520x430 (padded by panel.windowPadding): top navBar 86 pt, 8 pt gap, results 336 pt
+        panelPad = panel.windowPadding;
+        unpaddedHost.frame = NSMakeRect(panelPad.leading, panelPad.bottom, 520, 430);
         outerGlass.frame = unpaddedHost.bounds;
         navContainer.frame = unpaddedHost.bounds;
         navBar.frame = NSMakeRect(0, 344, 520, 86);
@@ -283,7 +390,7 @@ int main(int argc, const char *argv[]) {
         separator.hidden = NO;
         resultsContainer.frame = NSMakeRect(0, 0, 520, 336);
         resultsContainer.hidden = NO;
-        [panel setFrame:NSMakeRect(200, 200, 600, 510) display:NO];
+        [panel setFrame:[panel paddedFrameWithFrame:NSMakeRect(200, 200, 520, 430)] display:NO];
 
         NSView *topPlatter = findViewByIdentifier(panel.contentView, @"GGSpotlightTopPlatter");
         NSView *resultsPlatter = findViewByIdentifier(panel.contentView, @"GGSpotlightResultsPlatter");
@@ -309,21 +416,21 @@ int main(int argc, const char *argv[]) {
 
         // Solarium simulation (no outer NSGlassView; SwiftUI CABackdropLayer + flipped NUIContainerStackView):
         if (getenv("SPOTLIGHT_SOLARIUM_HOST")) {
-            SPSpotlightPanel *spPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 500, 600, 166)
+            SPSpotlightPanel *spPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 500, 520, 86)
                                                                             styleMask:NSWindowStyleMaskBorderless
                                                                               backing:NSBackingStoreBuffered
                                                                                 defer:NO];
-            NSView *spContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 600, 166)];
+            NSView *spContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
             spContent.wantsLayer = YES;
             spPanel.contentView = spContent;
 
             // Simulated SwiftUI 1-block CABackdropLayer outside navHost
             Class bdCls = NSClassFromString(@"CABackdropLayer") ?: [GGTestBackdropLayer class];
             CALayer *swiftGlassLayer = [bdCls layer];
-            swiftGlassLayer.frame = NSMakeRect(40, 40, 520, 86);
+            swiftGlassLayer.frame = NSMakeRect(64, 64, 520, 86);
             [spContent.layer addSublayer:swiftGlassLayer];
 
-            GGFlippedNavStack *flippedHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(40, 40, 520, 86)];
+            GGFlippedNavStack *flippedHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(64, 64, 520, 86)];
             flippedHost.wantsLayer = YES;
             [spContent addSubview:flippedHost];
 
@@ -339,18 +446,49 @@ int main(int argc, const char *argv[]) {
             [flippedHost addSubview:fRes];
 
             [spPanel configureAppearanceAndBehavior];
+            NSDirectionalEdgeInsets spPad = spPanel.windowPadding;
+            BOOL floatingPad64 = (fabs(spPad.top - 64.0) < 0.1
+                                  && fabs(spPad.leading - 64.0) < 0.1
+                                  && fabs(spPad.bottom - 64.0) < 0.1
+                                  && fabs(spPad.trailing - 64.0) < 0.1);
+            flippedHost.frame = NSMakeRect(spPad.leading, spPad.bottom, 520, 86);
+            [spPanel setFrame:[spPanel paddedFrameWithFrame:NSMakeRect(200, 500, 520, 86)] display:NO];
             NSView *solTopCollapsed = findViewByIdentifier(spContent, @"GGSpotlightTopPlatter");
             printf("SOLARIUM_BACKDROP_HIDDEN:%d\n", swiftGlassLayer.hidden ? 1 : 0);
             printf("SOLARIUM_COLLAPSED_TOP:%d\n", (solTopCollapsed != nil && !solTopCollapsed.hidden) ? 1 : 0);
 
+            // Empty NSCollectionView gating + SearchViewController preferredContentSizeDidChange hook:
+            // Mount an empty NSCollectionView inside fRes; resultsPlatter/resultsShadow MUST stay hidden until items arrive.
+            NSCollectionView *emptyCV = [[NSCollectionView alloc] initWithFrame:NSMakeRect(0, 0, 520, 336)];
+            emptyCV.collectionViewLayout = [[NSCollectionViewFlowLayout alloc] init];
+            GGTestEmptyCollectionDataSource *cvDS = [[GGTestEmptyCollectionDataSource alloc] init];
+            cvDS.itemCount = 0;
+            emptyCV.dataSource = cvDS;
+            [emptyCV reloadData];
+            [fRes addSubview:emptyCV];
+            _TtC17SpotlightAppMacOS20SearchViewController *svc = [[_TtC17SpotlightAppMacOS20SearchViewController alloc] init];
+            svc.view = fRes;
+
             // Expand in flipped Y-down coordinates: navBar 0..86, sep 86..94, results 94..430
-            flippedHost.frame = NSMakeRect(40, 40, 520, 430);
+            flippedHost.frame = NSMakeRect(spPad.leading, spPad.bottom, 520, 430);
             fNav.frame = NSMakeRect(0, 0, 520, 86);
             fSep.frame = NSMakeRect(0, 86, 520, 8);
             fSep.hidden = NO;
             fRes.frame = NSMakeRect(0, 94, 520, 336);
             fRes.hidden = NO;
-            [spPanel setFrame:NSMakeRect(200, 200, 600, 510) display:NO];
+            [spPanel setFrame:[spPanel paddedFrameWithFrame:NSMakeRect(200, 200, 520, 430)] display:NO];
+
+            NSView *gatedResPlatter = findViewByIdentifier(spContent, @"GGSpotlightResultsPlatter");
+            NSView *gatedResShadow = findViewByIdentifier(spContent, @"GGSpotlightResultsShadow");
+            BOOL emptyCollectionGated = ((gatedResPlatter == nil || gatedResPlatter.hidden)
+                                         && (gatedResShadow == nil || gatedResShadow.hidden));
+
+            // Now populate items and invoke SearchViewController's preferredContentSizeDidChange hook:
+            cvDS.itemCount = 6;
+            [emptyCV reloadData];
+            [svc resultsViewController:nil preferredContentSizeDidChange:NSMakeSize(520, 336) animated:YES];
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            [emptyCV removeFromSuperview];
 
             NSView *solTop = findViewByIdentifier(spContent, @"GGSpotlightTopPlatter");
             NSView *solRes = findViewByIdentifier(spContent, @"GGSpotlightResultsPlatter");
@@ -358,20 +496,13 @@ int main(int argc, const char *argv[]) {
             NSView *solRim = findViewByIdentifier(spContent, @"GGSpotlightSpecularRim");
             NSView *solBlend = findViewByIdentifier(spContent, @"GGSpotlightSensorBlend");
             NSView *solSensorCap = findViewByIdentifier(spContent, @"GGSpotlightSensorCap");
-            NSWindow *shadowWin = nil;
-            for (NSWindow *child in spPanel.childWindows) {
-                if ([child.identifier isEqualToString:@"GGSpotlightShadowWindow"]) {
-                    shadowWin = child;
-                    break;
-                }
-            }
-            NSView *solTopShadow = shadowWin ? findViewByIdentifier(shadowWin.contentView, @"GGSpotlightTopShadow") : nil;
-            NSView *solResShadow = shadowWin ? findViewByIdentifier(shadowWin.contentView, @"GGSpotlightResultsShadow") : nil;
+            NSView *solTopShadow = findViewByIdentifier(spContent, @"GGSpotlightTopShadow");
+            NSView *solResShadow = findViewByIdentifier(spContent, @"GGSpotlightResultsShadow");
             BOOL solSplit = (solTop != nil && !solTop.hidden && solRes != nil && !solRes.hidden);
             double solGap = solSplit ? (NSMinY(solRes.frame) - NSMaxY(solTop.frame)) : -1.0;
-            // Verify setMaxSize:(unpadded 520x56 => padded 600x136) cannot clip the 86 pt floating pill:
-            [spPanel setMaxSize:NSMakeSize(600, 136)];
-            BOOL maxSizeProtected = (spPanel.maxSize.height >= 165.5);
+            // Verify setMaxSize:(unpadded 520x56 => padded 648x184) cannot clip the 86 pt floating pill (padded 214):
+            [spPanel setMaxSize:NSMakeSize(520 + spPad.leading + spPad.trailing, 56 + spPad.top + spPad.bottom)];
+            BOOL maxSizeProtected = (spPanel.maxSize.height >= (86.0 + spPad.top + spPad.bottom - 0.5));
             // Glass gradient fills exact top platter bounds (no 1.5 pt inset workaround).
             BOOL gradExactBounds = (solGrad != nil && solTop != nil
                                     && fabs(NSMinX(solGrad.frame) - NSMinX(solTop.frame)) < 0.1
@@ -386,15 +517,23 @@ int main(int argc, const char *argv[]) {
             BOOL specularAboveGrad = (solRim != nil && !solRim.hidden
                                       && idxRim != NSNotFound && idxGrad != NSNotFound && idxNav != NSNotFound
                                       && idxRim > idxGrad && idxRim > idxNav);
+            // Option A1: ZERO child windows; in-window shadows directly inside spContent strictly BELOW flippedHost!
+            NSArray<NSView *> *contentSubs = spContent.subviews;
+            NSUInteger idxHostInContent = [contentSubs indexOfObject:flippedHost];
+            NSUInteger idxTopShadInContent = solTopShadow ? [contentSubs indexOfObject:solTopShadow] : NSNotFound;
+            NSUInteger idxResShadInContent = solResShadow ? [contentSubs indexOfObject:solResShadow] : NSNotFound;
             CALayer *topShadLayer = solTopShadow.layer.sublayers.firstObject;
             CALayer *resShadLayer = solResShadow.layer.sublayers.firstObject;
-            NSRect expectedShadowWinFrame = NSInsetRect(spPanel.frame, -64.0, -64.0);
-            BOOL shadowsOk = (shadowWin != nil && shadowWin.ignoresMouseEvents && !shadowWin.hasShadow
-                              && NSEqualRects(shadowWin.frame, expectedShadowWinFrame)
-                              && findViewByIdentifier(spContent, @"GGSpotlightTopShadow") == nil
-                              && findViewByIdentifier(spContent, @"GGSpotlightResultsShadow") == nil
+            BOOL shadowsOk = (floatingPad64
+                              && emptyCollectionGated
+                              && spPanel.childWindows.count == 0
                               && solTopShadow != nil && !solTopShadow.hidden
                               && solResShadow != nil && !solResShadow.hidden
+                              && idxHostInContent != NSNotFound
+                              && idxTopShadInContent != NSNotFound && idxTopShadInContent < idxHostInContent
+                              && idxResShadInContent != NSNotFound && idxResShadInContent < idxHostInContent
+                              && NSMinX(solTopShadow.frame) >= -0.5
+                              && NSMaxX(solTopShadow.frame) <= NSWidth(spContent.bounds) + 0.5
                               && topShadLayer != nil && resShadLayer != nil
                               && topShadLayer.shadowPath != NULL && resShadLayer.shadowPath != NULL
                               && fabs(topShadLayer.shadowOpacity - 0.25f) < 0.01f
@@ -412,10 +551,10 @@ int main(int argc, const char *argv[]) {
             BOOL fits = YES;
             for (NSNumber *w in @[@844, @844, @520]) {
                 CGFloat width = w.doubleValue;
-                flippedHost.frame = NSMakeRect(40, 40, width, 430);
+                flippedHost.frame = NSMakeRect(spPad.leading, spPad.bottom, width, 430);
                 fNav.frame = NSMakeRect(0, 0, width, 86);
                 fRes.frame = NSMakeRect(0, 94, width, 336);
-                [spPanel setFrame:NSMakeRect(200, 200, width + 80, 510) display:NO];
+                [spPanel setFrame:[spPanel paddedFrameWithFrame:NSMakeRect(200, 200, width, 430)] display:NO];
                 fNav.frame = NSMakeRect(0, 0, width, 86);
                 NSEdgeInsets m = fNav.layoutMargins;
                 fNav.horizontalStackView.frame = NSMakeRect(m.left, m.top, width - m.left - m.right, 57);
@@ -426,7 +565,7 @@ int main(int argc, const char *argv[]) {
             printf("BROWSE_ROW_INSIDE_GLASS:%d\n", fits);
             BOOL expDisabled = ![SUIUtilities isExpansionAnimationEnabled];
             [spPanel orderOut:nil];
-            BOOL shadowDetached = (spPanel.childWindows.count == 0);
+            BOOL shadowDetached = (spPanel.childWindows.count == 0 && solTopShadow.hidden && solResShadow.hidden);
             printf("SOLARIUM_SPLIT:%d\n", solSplit ? 1 : 0);
             printf("SOLARIUM_FLIPPED_GAP:%.1f\n", solGap);
             printf("SOLARIUM_GRADIENT_ACTIVE:%d\n", (solGrad != nil && !solGrad.hidden) ? 1 : 0);
@@ -446,17 +585,17 @@ int main(int argc, const char *argv[]) {
                 setTestIsland(1, 726.5, 941.0, 59.0, 32.0, hostOnIslandState);
                 if (setDockEnabled) setDockEnabled(1);
 
-                SPSpotlightPanel *dockPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(476, 843, 560, 170)
+                SPSpotlightPanel *dockPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(516, 851, 480, 90)
                                                                                   styleMask:NSWindowStyleMaskBorderless
                                                                                     backing:NSBackingStoreBuffered
                                                                                       defer:NO];
                 dockPanel.fakeVisible = YES;
                 dockPanel.fakeKeyWindow = YES;
-                NSView *dockContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 170)];
+                NSView *dockContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 90)];
                 dockContent.wantsLayer = YES;
                 dockPanel.contentView = dockContent;
 
-                GGFlippedNavStack *dockHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(40, 40, 480, 90)];
+                GGFlippedNavStack *dockHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(64, 64, 480, 90)];
                 dockHost.wantsLayer = YES;
                 [dockContent addSubview:dockHost];
 
@@ -476,23 +615,23 @@ int main(int argc, const char *argv[]) {
                 [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
 
-                // Expand results card in docked mode (unpadded 480x398 => padded 560x478)
-                dockContent.frame = NSMakeRect(0, 0, 560, 478);
-                dockHost.frame = NSMakeRect(40, 40, 480, 398);
+                // Verify asymmetric docked padding: (top: 0, leading: 64, bottom: 64, trailing: 64)
+                NSDirectionalEdgeInsets dockPad = dockPanel.windowPadding;
+                BOOL dockedPadAsym = (fabs(dockPad.top - 0.0) < 0.1
+                                      && fabs(dockPad.leading - 64.0) < 0.1
+                                      && fabs(dockPad.bottom - 64.0) < 0.1
+                                      && fabs(dockPad.trailing - 64.0) < 0.1);
+
+                // Expand results card in docked mode (unpadded 480x398 => padded 608x462 with top=0)
+                dockContent.frame = NSMakeRect(0, 0, 480 + 128, 398 + 64);
+                dockHost.frame = NSMakeRect(64, 64, 480, 398);
                 dockNav.frame = NSMakeRect(0, 0, 480, 90);
                 dockRes.frame = NSMakeRect(0, 98, 480, 300);
                 dockRes.hidden = NO;
-                [dockPanel setFrame:NSMakeRect(476, 535, 560, 478) display:NO];
+                [dockPanel setFrame:[dockPanel paddedFrameWithFrame:NSMakeRect(516, 543, 480, 398)] display:NO];
 
-                NSWindow *dockShadowWin = nil;
-                for (NSWindow *child in dockPanel.childWindows) {
-                    if ([child.identifier isEqualToString:@"GGSpotlightShadowWindow"]) {
-                        dockShadowWin = child;
-                        break;
-                    }
-                }
                 NSView *dockResPlatter = findViewByIdentifier(dockContent, @"GGSpotlightResultsPlatter");
-                NSView *dockResShadow = dockShadowWin ? findViewByIdentifier(dockShadowWin.contentView, @"GGSpotlightResultsShadow") : nil;
+                NSView *dockResShadow = findViewByIdentifier(dockContent, @"GGSpotlightResultsShadow");
 
                 gLastIslandDismissedSeq = 0;
                 gLastIslandDismissedTime = 0.0;
@@ -503,8 +642,9 @@ int main(int argc, const char *argv[]) {
                 __block int dockDismissed = 0;
                 [dockWC dismissSpotlightWithAnimated:YES completion:^{ dockDismissed += 1; }];
 
-                BOOL noResignKeyT0 = (dockPanel.resignKeyCalls == 0 && dockPanel.ignoresMouseEvents);
-                BOOL resultsAnimT0 = (dockResPlatter != nil && !dockResPlatter.hidden
+                BOOL noResignKeyT0 = (dockPanel.resignKeyCalls == 0 && dockPanel.ignoresMouseEvents && dockedPadAsym);
+                BOOL resultsAnimT0 = (dockPanel.childWindows.count == 0
+                                      && dockResPlatter != nil && !dockResPlatter.hidden
                                       && [dockResPlatter.layer animationForKey:@"ggAccessoryOpacity"] != nil
                                       && [dockResPlatter.layer animationForKey:@"ggAccessoryTransform"] != nil
                                       && [dockResPlatter.layer animationForKey:@"ggAccessoryBlur"] != nil
@@ -538,31 +678,35 @@ int main(int argc, const char *argv[]) {
                 // [appBrowsePanel setFrame:display:] 5 us before dismissing the visible docked mainPanel).
                 [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-                dockContent.frame = NSMakeRect(0, 0, 560, 170);
-                dockHost.frame = NSMakeRect(40, 40, 480, 90);
+                dockContent.frame = NSMakeRect(0, 0, 480 + 128, 90 + 64);
+                dockHost.frame = NSMakeRect(64, 64, 480, 90);
                 dockNav.frame = NSMakeRect(0, 0, 480, 90);
                 dockRes.frame = NSZeroRect;
                 dockRes.hidden = YES;
-                [dockPanel setFrame:NSMakeRect(476, 843, 560, 170) display:NO];
+                [dockPanel setFrame:[dockPanel paddedFrameWithFrame:NSMakeRect(516, 851, 480, 90)] display:NO];
 
-                SPSpotlightPanel *browsePanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 400, 924, 560)
+                SPSpotlightPanel *browsePanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 400, 844, 480)
                                                                                     styleMask:NSWindowStyleMaskBorderless
                                                                                       backing:NSBackingStoreBuffered
                                                                                         defer:NO];
                 browsePanel.fakeVisible = NO;
-                NSView *browseContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 924, 560)];
+                NSView *browseContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 844, 480)];
                 browseContent.wantsLayer = YES;
                 browsePanel.contentView = browseContent;
-                GGFlippedNavStack *browseHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(40, 40, 844, 480)];
+                GGFlippedNavStack *browseHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(0, 0, 844, 480)];
                 browseHost.wantsLayer = YES;
                 [browseContent addSubview:browseHost];
                 _TtC17SpotlightAppMacOS19SearchNavigationBar *browseNav = [[_TtC17SpotlightAppMacOS19SearchNavigationBar alloc] initWithFrame:NSMakeRect(0, 0, 844, 90)];
                 browseNav.wantsLayer = YES;
                 [browseHost addSubview:browseNav];
                 // Simulate [appBrowsePanel transferOriginFrom:dockPanel] right before dismiss
-                [browsePanel setFrame:NSMakeRect(294, 453, 924, 560) display:YES];
+                [browsePanel setFrame:NSMakeRect(294, 453, 844, 480) display:YES];
 
-                BOOL siblingDidNotStealShadow = (dockPanel.childWindows.count == 1 && browsePanel.childWindows.count == 0);
+                NSView *dockOwnTopShadow = findViewByIdentifier(dockContent, @"GGSpotlightTopShadow");
+                BOOL siblingDidNotStealShadow = (dockPanel.childWindows.count == 0
+                                                 && browsePanel.childWindows.count == 0
+                                                 && dockOwnTopShadow != nil && !dockOwnTopShadow.hidden
+                                                 && findViewByIdentifier(browseContent, @"GGSpotlightTopShadow") == nil);
                 NSView *dockMorphBacking = findViewByIdentifier(dockContent, @"GGSpotlightMorphBacking");
                 NSView *dockTopPlatter = findViewByIdentifier(dockContent, @"GGSpotlightTopPlatter");
                 __block int siblingDismissed = 0;
@@ -589,7 +733,24 @@ int main(int argc, const char *argv[]) {
                 [browseWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:^{
                     [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
                 }];
-                printf("NESTED_INVOKE_OWNER:%d\n", ownsPanel && ownsPanel((__bridge void *)dockPanel) && !ownsPanel((__bridge void *)browsePanel));
+                BOOL nestedOwnerOk = (ownsPanel && ownsPanel((__bridge void *)dockPanel) && !ownsPanel((__bridge void *)browsePanel));
+
+                // AUD-P0-05(b): Reentrant dismiss during sendState(.willShow) aborts before gOrigInvokeSpotlight
+                // so no orphaned panel is opened with isPanelActive == false.
+                dockPanel.fakeVisible = NO;
+                [dockPanel close];
+                int invokesBeforeAbort = gInvokeCallCount;
+                __block int abortedCompletionRan = 0;
+                gOnWillShowHook = ^{
+                    [dockWC dismissSpotlightWithAnimated:NO completion:nil];
+                };
+                [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:^{
+                    abortedCompletionRan += 1;
+                }];
+                BOOL abortSkipsOrigInvoke = (gInvokeCallCount == invokesBeforeAbort
+                                             && abortedCompletionRan == 1
+                                             && ownsPanel && !ownsPanel((__bridge void *)dockPanel));
+                printf("NESTED_INVOKE_OWNER:%d\n", nestedOwnerOk && abortSkipsOrigInvoke);
 
                 dockPanel.fakeVisible = NO;
                 [dockPanel orderOut:nil];
@@ -613,13 +774,13 @@ int main(int argc, const char *argv[]) {
                 setTestIsland(1, 726.5, 941.0, 59.0, 32.0, hostOnIslandState);
                 dockPanel.fakeVisible = YES;
                 [dockWC invokeSpotlightWithResetPosition:NO reason:22 animated:NO completion:nil];
+                // Option A1: in-window shadow stays VISIBLE during appsGesture == .tracking (reason 0x16 + isInvokingWithGesture:YES)
+                // so Dock scales & fades SPSpotlightPanel + shadows together seamlessly with ZERO separate child window!
+                NSView *pinchShadow = findViewByIdentifier(dockContent, @"GGSpotlightTopShadow");
+                BOOL frame0ShadowVisible = (dockPanel.childWindows.count == 0 && pinchShadow != nil && !pinchShadow.hidden);
                 dockPanel.isInvokingWithGesture = YES;
                 browsePanel.isInvokingWithGesture = NO;
-                NSView *pinchShadow = nil;
-                for (NSWindow *child in dockPanel.childWindows)
-                    if ([child.identifier isEqualToString:@"GGSpotlightShadowWindow"])
-                        pinchShadow = findViewByIdentifier(child.contentView, @"GGSpotlightTopShadow");
-                BOOL tracking = pinchShadow.hidden && dockPanel.isInvokingWithGesture;
+                BOOL tracking = frame0ShadowVisible && !pinchShadow.hidden && dockPanel.isInvokingWithGesture;
                 dockPanel.isInvokingWithGesture = NO;
                 printf("PINCH_COMMIT:%d\n", tracking && !pinchShadow.hidden && !dockPanel.isInvokingWithGesture);
                 [dockWC invokeSpotlightWithResetPosition:NO reason:22 animated:NO completion:nil];
@@ -628,7 +789,115 @@ int main(int argc, const char *argv[]) {
                 int beforeCancel = gEventSeq;
                 [dockWC dismissSpotlightWithAnimated:NO completion:^{ canceled++; }];
                 dockPanel.isInvokingWithGesture = NO;
-                printf("PINCH_CANCEL:%d\n", canceled == 1 && gLastIslandDismissedSeq == beforeCancel + 1 && gLastDismissInvokeSeq == beforeCancel + 2);
+                BOOL pinchCancelImmediate = (canceled == 1 && gLastIslandDismissedSeq == beforeCancel + 1 && gLastDismissInvokeSeq == beforeCancel + 2);
+
+                // AUD-P0-02(a): Reverse 4-finger spread calls SPAppDelegate deactivate -> dismissSpotlightWithReason:0x12
+                // without setIsInvokingWithGesture:YES; must bypass 340 ms close morph and release Island + shadows immediately.
+                SPAppDelegate *appDel = [[SPAppDelegate alloc] init];
+                appDel.activeWC = dockWC;
+                [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:nil];
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                int beforeDeactivate = gEventSeq;
+                [appDel deactivate];
+                BOOL deactivateImmediate = (gLastIslandDismissedSeq == beforeDeactivate + 1
+                                            && gLastDismissInvokeSeq == beforeDeactivate + 2
+                                            && dockPanel.childWindows.count == 0);
+
+                [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:nil];
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                __block int reason18Done = 0;
+                int beforeReason18 = gEventSeq;
+                [appDel dismissSpotlightWithReason:0x12 animated:NO completion:^{ reason18Done++; }];
+                BOOL reason18Immediate = (reason18Done == 1
+                                          && gLastIslandDismissedSeq == beforeReason18 + 1
+                                          && gLastDismissInvokeSeq == beforeReason18 + 2
+                                          && dockPanel.childWindows.count == 0);
+
+                // Non-0x12 reason (e.g. Escape = 1) still defers into normal docked close morph.
+                [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:nil];
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                __block int reason1Done = 0;
+                [appDel dismissSpotlightWithReason:1 animated:YES completion:^{ reason1Done++; }];
+                BOOL reason1Deferred = (reason1Done == 0);
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.55]];
+                BOOL reason1Settled = (reason1Deferred && reason1Done == 1 && dockPanel.childWindows.count == 0);
+
+                printf("PINCH_CANCEL:%d\n", pinchCancelImmediate && deactivateImmediate && reason18Immediate && reason1Settled);
+
+                // Rubberband close-neck & local leftMouseUp regressions through compiled GGSpotlight.dylib hooks:
+                int32_t (*isDraggingFn)(void) = dlsym(h, "gg_spotlight_is_dragging");
+                void (*setTestMouseFn)(int32_t, double, double) = dlsym(h, "gg_spotlight_set_test_mouse");
+                BOOL dockCloseNeckCleared = NO;
+                BOOL localMouseUpSnapBack = NO;
+                if (isDraggingFn && setTestMouseFn) {
+                    // (a) Rubberband drag (< 48 pt -> .draggingOut) followed by dismiss WITHOUT mouseUp:
+                    // MUST clear isDragging + panel.dragging and send .redocked on frame 0 BEFORE close morph settles.
+                    [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:nil];
+                    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                    NSRect dockedBeforeDrag = [dockPanel unpaddedFrameWithFrame:dockPanel.frame];
+                    gLastDraggingOutSeq = 0;
+                    gLastRedockedSeq = 0;
+                    gLastIslandDismissedSeq = 0;
+                    NSEvent *downEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                         location:NSMakePoint(100, 100)
+                                                    modifierFlags:0 timestamp:0 windowNumber:0
+                                                          context:nil eventNumber:1 clickCount:1 pressure:1];
+                    NSEvent *dragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                                         location:NSMakePoint(100, 80)
+                                                    modifierFlags:0 timestamp:0 windowNumber:0
+                                                          context:nil eventNumber:2 clickCount:1 pressure:1];
+                    setTestMouseFn(1, 756.0, 920.0);
+                    [dockPanel mouseDown:downEv];
+                    setTestMouseFn(1, 756.0, 900.0);
+                    [dockPanel mouseDragged:dragEv];
+                    int dragOutSeq = gLastDraggingOutSeq;
+                    BOOL wasDraggingBeforeClose = (isDraggingFn() == 1 && dockPanel.dragging && dragOutSeq > 0);
+                    __block int rbDismissed = 0;
+                    [dockWC dismissSpotlightWithAnimated:YES completion:^{ rbDismissed += 1; }];
+                    int redockSeqT0 = gLastRedockedSeq;
+                    int dismissedSeqT0 = gLastIslandDismissedSeq;
+                    BOOL clearedAtT0 = (isDraggingFn() == 0 && !dockPanel.dragging
+                                        && redockSeqT0 > dragOutSeq && dismissedSeqT0 == 0
+                                        && fabs([dockPanel unpaddedFrameWithFrame:dockPanel.frame].origin.y - dockedBeforeDrag.origin.y) < 1.0);
+                    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.55]];
+                    dockCloseNeckCleared = (wasDraggingBeforeClose && clearedAtT0
+                                            && rbDismissed == 1 && gLastIslandDismissedSeq > redockSeqT0);
+
+                    // (b) Rubberband drag followed by local leftMouseUp bypassing -[SPSpotlightPanel mouseUp:]:
+                    // MUST snap back cleanly, clear isDragging + panel.dragging, and send .redocked.
+                    [dockWC invokeSpotlightWithResetPosition:YES reason:1 animated:NO completion:nil];
+                    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                    NSRect dockedBeforeLocalUp = [dockPanel unpaddedFrameWithFrame:dockPanel.frame];
+                    gLastDraggingOutSeq = 0;
+                    gLastRedockedSeq = 0;
+                    setTestMouseFn(1, 756.0, 920.0);
+                    [dockPanel mouseDown:downEv];
+                    setTestMouseFn(1, 756.0, 896.0);
+                    [dockPanel mouseDragged:dragEv];
+                    int localDragOutSeq = gLastDraggingOutSeq;
+                    NSEvent *upEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                       location:NSMakePoint(100, 100)
+                                                  modifierFlags:0
+                                                      timestamp:0
+                                                   windowNumber:0
+                                                        context:nil
+                                                    eventNumber:1
+                                                     clickCount:1
+                                                       pressure:0];
+                    [NSApp sendEvent:upEv];
+                    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                    localMouseUpSnapBack = (localDragOutSeq > 0
+                                            && gLastRedockedSeq > localDragOutSeq
+                                            && isDraggingFn() == 0
+                                            && !dockPanel.dragging
+                                            && fabs([dockPanel unpaddedFrameWithFrame:dockPanel.frame].origin.y - dockedBeforeLocalUp.origin.y) < 1.0);
+                    [dockWC dismissSpotlightWithAnimated:NO completion:nil];
+                    setTestMouseFn(0, 0.0, 0.0);
+                }
+                printf("DOCK_CLOSE_NECK_CLEARED:%d\n", dockCloseNeckCleared ? 1 : 0);
+                printf("LOCAL_MOUSEUP_SNAPBACK:%d\n", localMouseUpSnapBack ? 1 : 0);
+                handoffOrder = handoffOrder && dockCloseNeckCleared && localMouseUpSnapBack;
+
                 dockPanel.fakeVisible = NO;
                 [dockPanel orderOut:nil];
                 browsePanel.fakeVisible = NO;
@@ -639,16 +908,16 @@ int main(int argc, const char *argv[]) {
                 // Floating close white-pill regression: floating invoke & dismiss suppress Spotlight.app's native
                 // WindowAnimationCoordinator (animated:NO), hide NSGlassEffectView on frame 0 of dismiss so WindowServer
                 // CASDFLayer cannot linger pale white for 0.88 s, fade dark layers in ~0.14 s, and restore cleanly.
-                SPSpotlightPanel *floatPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(300, 500, 600, 166)
+                SPSpotlightPanel *floatPanel = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(300, 500, 520, 86)
                                                                                    styleMask:NSWindowStyleMaskBorderless
                                                                                      backing:NSBackingStoreBuffered
                                                                                        defer:NO];
                 floatPanel.fakeVisible = YES;
                 floatPanel.fakeKeyWindow = YES;
-                NSView *floatContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 600, 166)];
+                NSView *floatContent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
                 floatContent.wantsLayer = YES;
                 floatPanel.contentView = floatContent;
-                GGFlippedNavStack *floatHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(40, 40, 520, 86)];
+                GGFlippedNavStack *floatHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(64, 64, 520, 86)];
                 floatHost.wantsLayer = YES;
                 [floatContent addSubview:floatHost];
                 _TtC17SpotlightAppMacOS19SearchNavigationBar *floatNav = [[_TtC17SpotlightAppMacOS19SearchNavigationBar alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
@@ -661,7 +930,20 @@ int main(int argc, const char *argv[]) {
                 gLastDismissOrigAnimated = -1;
                 [floatWC invokeSpotlightWithResetPosition:YES reason:1 animated:YES completion:nil];
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
-                BOOL floatInvokeNoNativeAnim = (gLastInvokeOrigAnimated == 0);
+                NSDirectionalEdgeInsets floatPad = floatPanel.windowPadding;
+                // Position floating panel 12 pt below visibleFrame.maxY and verify allowedPaddingForProposedPadding:(64,64,64,64)
+                // returns top == 64 (does NOT fall through to native visibleFrame top-clamping when proposed == desired).
+                NSScreen *fScr = floatPanel.screen ?: [NSScreen mainScreen];
+                NSRect fVF = fScr ? fScr.visibleFrame : NSMakeRect(0, 0, 1440, 875);
+                [floatPanel setFrame:[floatPanel paddedFrameWithFrame:NSMakeRect(300, NSMaxY(fVF) - 12.0 - 86.0, 520, 86)] display:NO];
+                NSDirectionalEdgeInsets allowedNearTop = [floatPanel allowedPaddingForProposedPadding:NSDirectionalEdgeInsetsMake(64, 64, 64, 64)];
+                BOOL floatPadOk = (fabs(floatPad.top - 64.0) < 0.1
+                                   && fabs(floatPad.leading - 64.0) < 0.1
+                                   && fabs(floatPad.bottom - 64.0) < 0.1
+                                   && fabs(floatPad.trailing - 64.0) < 0.1
+                                   && fabs(allowedNearTop.top - 64.0) < 0.1
+                                   && floatPanel.childWindows.count == 0);
+                BOOL floatInvokeNoNativeAnim = (gLastInvokeOrigAnimated == 0 && floatPadOk);
                 NSView *floatTopPlatter = findViewByIdentifier(floatContent, @"GGSpotlightTopPlatter");
                 NSView *floatGrad = findViewByIdentifier(floatContent, @"GGSpotlightTopGlassGradient");
                 BOOL floatOpenDarkReady = (floatTopPlatter != nil && !floatTopPlatter.hidden && floatGrad != nil && !floatGrad.hidden);
@@ -672,13 +954,21 @@ int main(int argc, const char *argv[]) {
                                                   && floatTopPlatter != nil && floatTopPlatter.hidden
                                                   && floatGrad != nil && [floatGrad.layer animationForKey:@"ggFloatingCloseFade"] != nil);
                 [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.22]];
+                // Post-dismiss async invalidation race check: trigger preferredContentSizeDidChange right before orderOut,
+                // run loop so queued dispatch_async fires after dismiss, and verify topShadow stays hidden!
+                _TtC17SpotlightAppMacOS20SearchViewController *floatSVC = [[_TtC17SpotlightAppMacOS20SearchViewController alloc] init];
+                floatSVC.view = floatHost;
+                [floatSVC resultsViewController:nil preferredContentSizeDidChange:NSMakeSize(520, 86) animated:NO];
+                floatPanel.fakeVisible = NO;
+                [floatPanel orderOut:nil];
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+                NSView *floatTopShadowAfterDismiss = findViewByIdentifier(floatContent, @"GGSpotlightTopShadow");
                 BOOL floatDismissSettled = (floatDismissed == 1
                                             && gLastDismissOrigAnimated == 0
                                             && floatPanel.childWindows.count == 0
                                             && !floatPanel.ignoresMouseEvents
+                                            && (floatTopShadowAfterDismiss == nil || floatTopShadowAfterDismiss.hidden)
                                             && floatTopPlatter != nil && !floatTopPlatter.hidden);
-                floatPanel.fakeVisible = NO;
-                [floatPanel orderOut:nil];
 
                 printf("DOCK_CLOSE_NO_RESIGN_KEY_T0:%d\n", noResignKeyT0 ? 1 : 0);
                 printf("DOCK_CLOSE_RESULTS_ANIM_T0:%d\n", resultsAnimT0 ? 1 : 0);
