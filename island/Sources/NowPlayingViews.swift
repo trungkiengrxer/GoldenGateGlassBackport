@@ -375,28 +375,33 @@ struct FlipModel {
 
     mutating func react(to image: NSImage?, backward: Bool) -> Reaction {
         guard let image else {
-            // MediaRemote can publish the title before the artwork. Keep a settled seed
-            // across that gap, but never reuse an interrupted flip's unshown target.
-            if isFlipping { seed = nil }
+            // MediaRemote can publish the title before the artwork. Keep the settled seed
+            // and any in-flight flip alive across a transient nil gap so late artwork
+            // coalesces onto the rotating face instead of popping via .firstDraw.
             pending = nil
-            shownFace = targetFace
             return .placeholder
+        }
+        if isFlipping {
+            if pending === image { return .unchanged }
+            pending = image
+            return .buffered
         }
         guard let old = seed else { seed = image; return .firstDraw }
         guard image !== old else { return .unchanged }
-        seed = image
         pending = image
-        if isFlipping { return .buffered }                                     // coalesce onto the current flip
         targetFace += NowPlayingMetrics.flipStep(backward: backward)
         return .flip
     }
 
-    /// The flip reached `face`'s swap point: returns the buffered image to reveal (nil for a duplicate boundary).
+    /// The flip reached `face`'s swap point: returns the buffered image to reveal (nil for a duplicate boundary
+    /// or when a transient nil gap reached the midpoint without replacement artwork).
     mutating func edge(_ face: Int) -> NSImage? {
         guard face == targetFace, face != shownFace else { return nil }
         shownFace = face
-        defer { pending = nil }
-        return pending
+        let next = pending
+        pending = nil
+        if let next { seed = next }
+        return next
     }
 }
 
@@ -604,12 +609,18 @@ struct NowPlayingArtwork: View {
         var f = flip
         switch f.react(to: image, backward: model.flipsBackward()) {
         case .placeholder:
-            fadingCover = shown
-            withAnimation(M.placeholderFade, completionCriteria: .logicallyComplete) {
+            if f.isFlipping {
+                // Keep the rotating outgoing face until the midpoint edge swaps cleanly to
+                // placeholder (or to replacement artwork buffered before the midpoint).
                 flip = f
-                shown = nil
-            } completion: {
-                fadingCover = nil
+            } else {
+                fadingCover = shown
+                withAnimation(M.placeholderFade, completionCriteria: .logicallyComplete) {
+                    flip = f
+                    shown = nil
+                } completion: {
+                    fadingCover = nil
+                }
             }
         case .firstDraw: flip = f; shown = image
         case .flip:
@@ -618,6 +629,7 @@ struct NowPlayingArtwork: View {
             flip = f
             withAnimation(M.flipAnimation) { angle = Double(f.targetFace) * 180 }
         case .unchanged:
+            flip = f
             if !f.isFlipping && shown == nil { shown = image }
         case .buffered: flip = f
         }
@@ -625,8 +637,11 @@ struct NowPlayingArtwork: View {
 
     /// flipEdge: the buffered image appears blurred and glowing, both fade out (case 4 of 0x2a161315c).
     private func reveal(_ face: Int) {
-        guard let image = flip.edge(face) else { return }
+        let previousFace = flip.shownFace
+        let image = flip.edge(face)
+        guard flip.shownFace != previousFace else { return }
         shown = image
+        guard image != nil else { return }
         blur = M.revealBlur
         glow = true
         withAnimation(M.revealAnimation) { blur = 0; glow = false }

@@ -67,8 +67,8 @@ private final class FakeStatusBar: NSObject {
         // showVolume:max:isEnabled: & showFocusMode:isOn:
         check(parseOSD("showVolume:max:isEnabled:", [0.4, 1.0, true]) == .level(.volume, value: 0.4, fadeMs: 1000),
               "parseOSDVolumeWithMaxEnabled")
-        check(parseOSD("showVolume:max:isEnabled:", [0.4, 1.0, false]) == nil,
-              "parseOSDVolumeDisabledIgnored")
+        check(parseOSD("showVolume:max:isEnabled:", [0.4, 1.0, false]) == .disabledLevel(.volume, value: 0.4, fadeMs: 1000),
+              "parseOSDVolumeDisabledRendersInIsland")
         check(parseOSD("showFocusMode:isOn:", ["Do Not Disturb", true]) != nil,
               "parseOSDFocusModeWithIsOn")
         check(parseOSD("showFocusMode:isOn:", ["Do Not Disturb", false]) == .focus(nil),

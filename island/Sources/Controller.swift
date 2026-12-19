@@ -11,6 +11,7 @@ struct FocusActivity: Equatable {
 
 enum IslandEvent: Equatable {
     case level(LevelKind, value: Double, fadeMs: Int)
+    case disabledLevel(LevelKind, value: Double, fadeMs: Int)
     case focus(FocusActivity?)
     case power(level: Double, isCharging: Bool, lowPowerMode: Bool)   // IOPS / Low Power Mode update (Bootstrap)
     case lowBattery(level: Double)                                    // showLowBattery: (IOPS warning Early)
@@ -29,8 +30,9 @@ enum Presentation: Equatable {
 
 private let chicletsSelector = "showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:"
 
-/// Bridge event -> island event. OSD image ids seen in ControlCenter 26.6 (M2 log): 1 display brightness, 4 volume at
-/// 0 / muted, 5 and 23 volume. Anything else returns nil and stays with 26.6.
+/// Bridge event -> island event. Verified OSDUIHelper 26.6 jump table (0x10000a660, table 0x10000a8a4):
+/// Brightness: 1, 2, 7, 8; Volume: 3, 5, 17, 22, 23; Mute: 4, 16, 21;
+/// kBright: 11, 13, 25, 27; kBrightOff: 12, 14, 26, 28. Anything else returns nil and stays with 26.6.
 func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
     func num(_ i: Int) -> Double? {
         guard i < args.count, let value = (args[i] as? NSNumber)?.doubleValue, value.isFinite else { return nil }
@@ -38,14 +40,19 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
     }
     if event == chicletsSelector {
         guard let image = num(0).flatMap(Int.init(exactly:)), let fade = num(3).flatMap(UInt32.init(exactly:)),
-              let filled = num(4), let total = num(5), total > 0, num(6) == 0 else { return nil }
+              let filled = num(4), let total = num(5), total > 0, let locked = num(6) else { return nil }
         let kind: LevelKind
         switch image {
-        case 1: kind = .displayBrightness
-        case 4, 5, 23: kind = .volume
+        case 1, 2, 7, 8: kind = .displayBrightness
+        case 3, 4, 5, 16, 17, 21, 22, 23: kind = .volume
+        case 11, 12, 13, 14, 25, 26, 27, 28:
+            guard SystemControls.keyboardBrightnessFailure() == nil else { return nil }
+            kind = .keyboardBrightness
         default: return nil
         }
-        return .level(kind, value: min(max(filled / total, 0), 1), fadeMs: Int(fade))
+        let v = min(max(filled / total, 0), 1)
+        return locked == 0 ? .level(kind, value: v, fadeMs: Int(fade))
+                           : .disabledLevel(kind, value: v, fadeMs: Int(fade))
     }
     if event == "activeActivityDidChangeForManager:" {
         if args.count == 1, args[0] is NSNull { return .focus(nil) }
@@ -55,14 +62,18 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
         return .focus(FocusActivity(identifier: id, name: name, symbol: symbol, colorName: color))
     }
     if event == "showDisplayBrightness:value:max:isEnabled:" {
-        guard let value = num(1), let maximum = num(2), maximum > 0, num(3) == 1 else { return nil }
-        return .level(.displayBrightness, value: min(max(value / maximum, 0), 1), fadeMs: 1000)
+        guard let value = num(1), let maximum = num(2), maximum > 0, let enabled = num(3) else { return nil }
+        let v = min(max(value / maximum, 0), 1)
+        return enabled != 0 ? .level(.displayBrightness, value: v, fadeMs: 1000)
+                            : .disabledLevel(.displayBrightness, value: v, fadeMs: 1000)
     }
     if event == "showKeyboardBrightness:max:isEnabled:" || event == "showVolume:max:isEnabled:" || event == "showMute:max:isEnabled:" {
-        guard let value = num(0), let maximum = num(1), maximum > 0, num(2) == 1,
+        guard let value = num(0), let maximum = num(1), maximum > 0, let enabled = num(2),
               event != "showKeyboardBrightness:max:isEnabled:" || SystemControls.keyboardBrightnessFailure() == nil else { return nil }
-        return .level(event == "showKeyboardBrightness:max:isEnabled:" ? .keyboardBrightness : .volume,
-                      value: min(max(value / maximum, 0), 1), fadeMs: 1000)
+        let kind: LevelKind = event == "showKeyboardBrightness:max:isEnabled:" ? .keyboardBrightness : .volume
+        let v = min(max(value / maximum, 0), 1)
+        return enabled != 0 ? .level(kind, value: v, fadeMs: 1000)
+                            : .disabledLevel(kind, value: v, fadeMs: 1000)
     }
     // SystemBannerService (RE-27-BEHAVIOR s20). The *WithUserInfo: and showAccessoryWithType: forms stay with 26.6:
     // their name key / type numbering is not known yet [?].
@@ -124,6 +135,7 @@ struct IslandController {
     }
     private(set) var deadline: Double? { didSet { deferred = nil } }
     private(set) var focusExpanded = false
+    private(set) var levelEnabled = true
     var nextDeadline: Double? { deferred?.expires ?? (hovering || dragging ? nil : deadline) }
 
     mutating func setPresented(_ ready: Bool, now: Double) {
@@ -144,12 +156,20 @@ struct IslandController {
     mutating func handle(_ e: IslandEvent, now: Double) -> Bool {
         switch e {
         case let .level(kind, value, fadeMs):
+            levelEnabled = true
             if dragging, case .level(kind, _)? = presentation {
                 // our own drag sets the value; the OSD echo must not make the slider jump
             } else {
                 presentation = .level(kind, value)
             }
             _ = fadeMs   // 26.6 msecUntilFade is ignored: 27.3 uses its own timeout
+            deadline = now + Self.levelDuration
+            return true
+        case let .disabledLevel(kind, value, fadeMs):
+            levelEnabled = false
+            dragging = false
+            presentation = .level(kind, value)
+            _ = fadeMs
             deadline = now + Self.levelDuration
             return true
         case let .focus(activity):
@@ -213,12 +233,13 @@ struct IslandController {
     }
 
     mutating func setDragging(_ d: Bool, now: Double) {
+        if d && !levelEnabled { return }
         dragging = d
         if !d, presentation != nil { deadline = now + Self.idleAfterInteraction }
     }
 
     @discardableResult mutating func dragged(to value: Double) -> Bool {
-        guard dragging, case let .level(kind, _)? = presentation else { return false }
+        guard dragging, levelEnabled, case let .level(kind, _)? = presentation else { return false }
         presentation = .level(kind, min(max(value, 0), 1))
         return true
     }
@@ -612,9 +633,14 @@ enum DisplayRouter {
     static func shouldForwardToClassicOSD(_ event: String, _ args: [Any],
                                           activeDisplayIDs: [CGDirectDisplayID],
                                           mainDisplayID: CGDirectDisplayID?) -> Bool {
-        guard let parsed = parseTargetedOSD(event, args), case .level = parsed.event else { return true }
-        return targetDisplay(requested: parsed.targetDisplayID, activeDisplayIDs: activeDisplayIDs,
-                             mainDisplayID: mainDisplayID) == nil
+        guard let parsed = parseTargetedOSD(event, args) else { return true }
+        switch parsed.event {
+        case .level, .disabledLevel:
+            return targetDisplay(requested: parsed.targetDisplayID, activeDisplayIDs: activeDisplayIDs,
+                                 mainDisplayID: mainDisplayID) == nil
+        default:
+            return true
+        }
     }
 }
 

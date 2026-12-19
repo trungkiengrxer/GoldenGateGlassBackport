@@ -386,10 +386,10 @@ enum NowPlayingTests {
         ok(f.edge(-1) === c && !f.isFlipping, "flipEdgeRevealsLatest")
         ok(f.edge(-1) == nil, "flipEdgeDuplicateIgnored")
         ok(f.react(to: a, backward: true) == .flip && f.targetFace == 0, "flipBackward")
-        ok(f.react(to: nil, backward: false) == .placeholder && f.react(to: b, backward: false) == .firstDraw,
-           "flipPlaceholderResetsSeed")
-        ok(!f.isFlipping && f.edge(0) == nil && f.react(to: c, backward: false) == .flip,
-           "flipInterruptedByPlaceholderCanRestart")
+        ok(f.react(to: nil, backward: false) == .placeholder && f.isFlipping && f.react(to: b, backward: false) == .buffered,
+           "flipMidFlipNilCoalescesNextArtwork")
+        ok(f.edge(0) === b && !f.isFlipping && f.edge(0) == nil && f.react(to: c, backward: false) == .flip,
+           "flipMidFlipNilFinishesCleanlyAndRestarts")
         var delayed = FlipModel()
         _ = delayed.react(to: a, backward: false)
         _ = delayed.react(to: nil, backward: false)

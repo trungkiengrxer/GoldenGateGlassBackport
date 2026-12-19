@@ -40,6 +40,10 @@ enum SystemControls {
     /// kAudioHardwareServiceDeviceProperty_VirtualMainVolume ('vmvc', AudioToolbox AudioServices.h).
     private static var volumeAddress = AudioObjectPropertyAddress(mSelector: 0x766d_7663, mScope: kAudioObjectPropertyScopeOutput,
                                                                   mElement: kAudioObjectPropertyElementMain)
+    /// kAudioDevicePropertyMute ('mute', CoreAudio AudioHardwareBase.h).
+    private static var muteAddress = AudioObjectPropertyAddress(mSelector: 0x6d75_7465, mScope: kAudioObjectPropertyScopeOutput,
+                                                                mElement: kAudioObjectPropertyElementMain)
+    static let unmuteThreshold = 0.001
 
     private static func outputDevice() -> AudioObjectID? {
         var id = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)
@@ -55,10 +59,40 @@ enum SystemControls {
         return AudioObjectGetPropertyData(d, &volumeAddress, 0, nil, &size, &v) == noErr ? Double(v) : nil
     }
 
+    static func shouldClearMute(forVolume value: Double) -> Bool {
+        value.isFinite && value > unmuteThreshold
+    }
+
+    @discardableResult
+    static func clearMuteIfNeeded(forVolume value: Double,
+                                  hasProperty: () -> Bool,
+                                  isSettable: () -> Bool,
+                                  isMuted: () -> Bool = { true },
+                                  writeUnmute: () -> OSStatus) -> Bool {
+        guard shouldClearMute(forVolume: value), hasProperty(), isMuted(), isSettable() else { return false }
+        return writeUnmute() == noErr
+    }
+
     static func setVolume(_ value: Double) {
-        guard let d = outputDevice() else { return }
+        guard value.isFinite, let d = outputDevice() else { return }
         var v = Float32(min(max(value, 0), 1))
         AudioObjectSetPropertyData(d, &volumeAddress, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
+        clearMuteIfNeeded(
+            forVolume: Double(v),
+            hasProperty: { AudioObjectHasProperty(d, &muteAddress) },
+            isSettable: {
+                var settable = DarwinBoolean(false)
+                return AudioObjectIsPropertySettable(d, &muteAddress, &settable) == noErr && settable.boolValue
+            },
+            isMuted: {
+                var muted = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
+                return AudioObjectGetPropertyData(d, &muteAddress, 0, nil, &size, &muted) == noErr && muted != 0
+            },
+            writeUnmute: {
+                var muted = UInt32(0)
+                return AudioObjectSetPropertyData(d, &muteAddress, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muted)
+            }
+        )
     }
 
     private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32

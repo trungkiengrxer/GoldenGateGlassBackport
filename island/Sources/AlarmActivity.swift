@@ -106,6 +106,15 @@ enum AlarmMetrics {
         guard let date = calendar.date(from: components) else { return "" }
         return date.formatted(.dateTime.hour().minute())
     }
+    static func compactTrailingText(for snapshot: AlarmSnapshot, at now: Date) -> String {
+        snapshot.phase == .snoozed ? TimerMetrics.formatCountdown(snapshot.remaining(at: now)) : time(snapshot)
+    }
+    static func compactTrailingWidth(for text: String) -> CGFloat {
+        let base = NSFont.monospacedDigitSystemFont(ofSize: timeFont, weight: .medium)
+        let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: timeFont) } ?? base
+        let w = (text as NSString).size(withAttributes: [.font: font]).width
+        return max(1, ceil(w) + compactPadding + 2)
+    }
 }
 
 final class AlarmViewModel: ObservableObject {
@@ -156,10 +165,10 @@ private struct FiringAlarmIcon: View {
 struct AlarmCompactTrailing: View {
     @ObservedObject var model: AlarmViewModel
     var body: some View {
-        Text(model.snapshot.phase == .snoozed
-            ? TimerMetrics.formatCountdown(model.snapshot.remaining(at: model.now)) : AlarmMetrics.time(model.snapshot))
+        Text(AlarmMetrics.compactTrailingText(for: model.snapshot, at: model.now))
             .font(.system(size: AlarmMetrics.timeFont, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundStyle(TimerMetrics.accentColor)
+            .lineLimit(1)
             .padding(.trailing, AlarmMetrics.compactPadding)
     }
 }
@@ -323,6 +332,7 @@ final class AlarmActivityClient {
     private var active = false
     private var mode: ActivityMode = .hidden
     private var timer: Timer?
+    private var lastTrailingWidth: CGFloat = 0
     private var pressed: (AlarmAction, AlarmSnapshot)?
     private let model: AlarmViewModel
     private let leading: NSHostingView<AnyView>
@@ -398,8 +408,9 @@ final class AlarmActivityClient {
         let newAlarm = !active || snapshot.id != model.snapshot.id || snapshot.firedDate != model.snapshot.firedDate
         let firing = snapshot.phase == .firing && (!active || model.snapshot.phase != .firing || newAlarm)
         if !active { onPresenceChange?(true) }
+        let now = Date()
         model.snapshot = snapshot
-        model.now = Date()
+        model.now = now
         leading.rootView = AnyView(AlarmIcon(snapshot: snapshot,
             size: snapshot.phase == .firing ? AlarmMetrics.compactIcon : AlarmMetrics.compactSnoozedIcon)
             .padding(.leading, AlarmMetrics.compactPadding))
@@ -408,13 +419,12 @@ final class AlarmActivityClient {
             .padding(.horizontal, AlarmMetrics.compactPadding))
         leading.frame.size = CGSize(width: AlarmMetrics.compactIcon + AlarmMetrics.compactPadding, height: sensorHeight)
         minimal.frame.size = CGSize(width: AlarmMetrics.minimalIcon + 2 * AlarmMetrics.compactPadding, height: 22)
-        trailing.frame.size = CGSize(width: max(1, trailing.fittingSize.width), height: sensorHeight)
+        let trailingWidth = AlarmMetrics.compactTrailingWidth(for: AlarmMetrics.compactTrailingText(for: snapshot, at: now))
+        lastTrailingWidth = trailingWidth
+        trailing.frame.size = CGSize(width: trailingWidth, height: sensorHeight)
         expanded.frame.size = AlarmMetrics.expandedSize(for: snapshot, obstruction: model.obstruction,
                                                        isRTL: expanded.userInterfaceLayoutDirection == .rightToLeft)
-        let surfaces = Dictionary(uniqueKeysWithValues: [ActivityVariant.compactLeading, .compactTrailing, .minimal, .expanded].map {
-            let view = self.viewForSurface($0)
-            return ($0.rawValue, ActivitySurface(contextID: 0, width: view.frame.width, height: view.frame.height))
-        })
+        let surfaces = self.surfaces()
         let isRTL = expanded.userInterfaceLayoutDirection == .rightToLeft
         var controls = [AlarmMetrics.dismissFrame(in: expanded.frame.size, phase: snapshot.phase, isRTL: isRTL)]
         if snapshot.phase == .firing && snapshot.allowsSnooze {
@@ -431,14 +441,31 @@ final class AlarmActivityClient {
         updateTicking()
         if firing, !isLocked(), let id = activityID { onAutoExpand?(id) }
     }
+    private func surfaces() -> [String: ActivitySurface] {
+        Dictionary(uniqueKeysWithValues: [ActivityVariant.compactLeading, .compactTrailing, .minimal, .expanded].map {
+            let view = self.viewForSurface($0)
+            return ($0.rawValue, ActivitySurface(contextID: 0, width: view.frame.width, height: view.frame.height))
+        })
+    }
     private func viewForSurface(_ variant: ActivityVariant) -> NSView {
         switch variant { case .compactLeading: return leading; case .compactTrailing: return trailing
         case .minimal: return minimal; case .expanded: return expanded }
     }
+    func tick(now: Date = Date()) {
+        guard active, model.snapshot.phase == .snoozed else { updateTicking(); return }
+        model.now = now
+        let width = AlarmMetrics.compactTrailingWidth(for: AlarmMetrics.compactTrailingText(for: model.snapshot, at: now))
+        if width != lastTrailingWidth {
+            lastTrailingWidth = width
+            trailing.frame.size = CGSize(width: width, height: sensorHeight)
+            _ = registry.handle(ActivityMessage.update.rawValue,
+                encodeActivity(UpdateRequest(token: token, activityID: Self.rawID, surfaces: surfaces())))
+        }
+    }
     private func updateTicking() {
         let needsTick = active && mode != .hidden && model.snapshot.phase == .snoozed
         if needsTick && timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: TimerMetrics.tickInterval, repeats: true) { [weak self] _ in self?.model.now = Date() }
+            timer = Timer.scheduledTimer(withTimeInterval: TimerMetrics.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
         } else if !needsTick { timer?.invalidate(); timer = nil }
     }
 }

@@ -289,7 +289,8 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(nonBlackPixels(dualShot, in: cameraInCard) == 0, "expanded.dualClearsCamera")
         if let sf = dualFrames.showInFinder {
             ok(near(sf.minX, 16) && near(dualFrames.open.maxX, 274 - 16)
-               && near(sf.width, dualFrames.open.width) && near(sf.maxY, dualSize.height - 16),
+               && near(sf.maxX + M.readyButtonSpacing, dualFrames.open.minX)
+               && sf.width > dualFrames.open.width && near(sf.maxY, dualSize.height - 16),
                "expanded.dualButtonGeometry (\(sf), \(dualFrames.open))")
             let pxSF = dualShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(sf.minX + 12), y: Int(sf.midY)) }
                 .map { (Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent), Double($0.alphaComponent)) }
@@ -301,6 +302,148 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
                "expanded.dualOpenCapsule \(String(describing: pxOpen))")
         } else {
             ok(false, "expanded.dualShowInFinderRectMissing")
+        }
+
+        // Task 1: AirDropCancelledFailedView (width 234, minHeight 60, clears camera obstruction, localized titles).
+        ok(M.cancelledFailedWidth == 234 && M.cancelledFailedDuration == 2.5, "cancelledFailed.metrics")
+        ok(M.terminalTitle(.cancelled, language: "en") == "Cancelled"
+           && M.terminalTitle(.failed, language: "en") == "Failed"
+           && M.terminalTitle(.declined, language: "en") == "Declined"
+           && M.terminalTitle(.cancelled, language: "vi") == "Đã hủy"
+           && M.terminalTitle(.failed, language: "vi") == "Thất bại"
+           && M.terminalTitle(.declined, language: "vi") == "Đã từ chối",
+           "cancelledFailed.titles")
+        let cfSize = M.cancelledFailedSize(terminalState: .failed, obstruction: .zero, language: "en")
+        ok(cfSize.width == 234 && cfSize.height >= 60, "cancelledFailed.size (\(cfSize))")
+        let cfNotch = M.cancelledFailedSize(terminalState: .cancelled, obstruction: notch, language: "en")
+        ok(cfNotch.width == 234 && cfNotch.height > cfSize.height, "cancelledFailed.lowersForObstruction (\(cfSize.height) -> \(cfNotch.height))")
+        let cfCameraInCard = CGRect(x: (234 - 59) / 2, y: 0, width: 59, height: 34)
+        let cfShot = image(AirDropCancelledFailedView(terminalState: .declined, obstruction: notch, language: "en").background(Color.black))
+        ok(nonBlackPixels(cfShot, in: cfCameraInCard) == 0, "cancelledFailed.clearsCamera")
+
+        // Task 2: ReadyForOpen 70x70 preview thumbnail (rendered when unlocked and non-nil, hidden when locked).
+        ok(M.readyPreviewSize == 70, "readyPreview.metric")
+        let redThumb = NSImage(size: NSSize(width: 70, height: 70), flipped: false) { rect in
+            NSColor(srgbRed: 1, green: 0.1, blue: 0.1, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        let thumbSize = M.expandedReadyForOpenSize(title: "Received photo.jpg", subtitle: "From Kien",
+                                                   hasShowInFinder: true, previewImage: redThumb, isLocked: false)
+        let thumbShot = image(AirDropReadyView(title: "Received photo.jpg", subtitle: "From Kien",
+                                               previewImage: redThumb, isLocked: false,
+                                               onShowInFinder: {}, onOpen: {}).background(Color.black))
+        let thumbPx = pixel(thumbShot, 274 - 16 - 35, 16 + 35)
+        ok(thumbSize.width == 274 && (thumbPx.map { $0.0 > 0.8 && $0.1 < 0.3 && $0.2 < 0.3 } ?? false),
+           "readyPreview.rendersTrailing70x70 \(String(describing: thumbPx))")
+        ok(nonBlackPixels(thumbShot, in: cameraInCard) == 0, "readyPreview.clearsCamera")
+        let lockedThumbShot = image(AirDropReadyView(title: "Received photo.jpg", subtitle: "From Kien",
+                                                     previewImage: redThumb, isLocked: true,
+                                                     onShowInFinder: {}, onOpen: {}).background(Color.black))
+        let lockedPx = pixel(lockedThumbShot, 274 - 16 - 35, 16 + 35)
+        ok(lockedPx.map { $0.0 < 0.2 } ?? true, "readyPreview.hiddenWhenLocked \(String(describing: lockedPx))")
+
+        // Task 3: ReadyForOpen .hugging fallback & asymmetric localized button hit-test rects (VI + long labels).
+        let viSize = M.expandedReadyForOpenSize(title: "Đã nhận ảnh.jpg", subtitle: "Từ Kiên",
+                                                hasShowInFinder: true, language: "vi")
+        let viFrames = M.readyButtonFrames(in: viSize, hasShowInFinder: true, language: "vi", isRTL: false)
+        let viShot = image(AirDropReadyView(title: "Đã nhận ảnh.jpg", subtitle: "Từ Kiên", language: "vi",
+                                            onShowInFinder: {}, onOpen: {}).background(Color.black))
+        if let viSF = viFrames.showInFinder {
+            // Non-50/50 check: Show in Finder in Vietnamese is wider than half (234/2 = 117), so x=155 hits showInFinder.
+            ok(viSF.width > 140 && viSF.contains(CGPoint(x: 155, y: viSF.midY)) && !viFrames.open.contains(CGPoint(x: 155, y: viSF.midY)),
+               "readyButtons.viAsymmetricRects (\(viSF), \(viFrames.open))")
+            let pxViSF = viShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(viSF.midX), y: Int(viSF.minY + 3)) }
+            let pxViOpen = viShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(viFrames.open.midX), y: Int(viFrames.open.minY + 3)) }
+            ok((pxViSF.map { near(Double($0.redComponent), 0.302, 0.04) } ?? false)
+               && (pxViOpen.map { near(Double($0.redComponent), 0.302, 0.04) } ?? false),
+               "readyButtons.viHitsCapsules")
+        } else {
+            ok(false, "readyButtons.viMissingShowInFinder")
+        }
+        let longShow = "Show in Finder Very Long Label Here"
+        let hugSize = M.expandedReadyForOpenSize(title: "Received photo.jpg", subtitle: "From Kien",
+                                                 hasShowInFinder: true, language: "en",
+                                                 showInFinderTitle: longShow, openTitle: "Open")
+        let hugFrames = M.readyButtonFrames(in: hugSize, hasShowInFinder: true, language: "en", isRTL: false,
+                                            showInFinderTitle: longShow, openTitle: "Open")
+        let hugShot = image(AirDropReadyView(title: "Received photo.jpg", subtitle: "From Kien", language: "en",
+                                             showInFinderTitle: longShow, openTitle: "Open",
+                                             onShowInFinder: {}, onOpen: {}).background(Color.black))
+        if let hugSF = hugFrames.showInFinder {
+            let pxHugSF = hugShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(hugSF.midX), y: Int(hugSF.minY + 3)) }
+            let pxHugOpen = hugShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(hugFrames.open.midX), y: Int(hugFrames.open.minY + 3)) }
+            ok(hugSF.width > hugFrames.open.width
+               && (pxHugSF.map { near(Double($0.redComponent), 0.302, 0.04) } ?? false)
+               && (pxHugOpen.map { near(Double($0.redComponent), 0.302, 0.04) } ?? false),
+               "readyButtons.huggingFallbackHitsCapsules (\(hugSF), \(hugFrames.open))")
+        } else {
+            ok(false, "readyButtons.huggingMissingShowInFinder")
+        }
+
+        // Task 4: Multi-transfer stacked rows + per-row ring hit-test helper.
+        let twoRows = AirDropState(
+            fraction: 0.5, itemCount: 2, isFinished: false, direction: .receiving,
+            peerName: "Alice", statusDescription: "5 MB of 10 MB",
+            transfers: [
+                AirDropTransferRow(id: "RX-1", direction: .receiving, fraction: 0.4, peerName: "Alice", statusDescription: "4 MB of 10 MB"),
+                AirDropTransferRow(id: "TX-1", direction: .sending, fraction: 0.6, peerName: "Bob", statusDescription: "6 MB of 10 MB"),
+            ]
+        )
+        let multiBase = M.expandedProgressSize(progress: twoRows, subtitle: nil, obstruction: .zero, language: "en")
+        let multiNotch = M.expandedProgressSize(progress: twoRows, subtitle: nil, obstruction: notch, language: "en")
+        ok(multiBase.width == 274 && multiBase.height >= 121 && multiNotch.height > multiBase.height,
+           "multiTransfer.stackedSize (\(multiBase), notch: \(multiNotch))")
+        let multiShot = image(AirDropExpandedProgress(progress: twoRows, subtitle: nil, obstruction: notch, language: "en").background(Color.black), scale: s)
+        ok(nonBlackPixels(multiShot, in: cameraInCard, scale: s) == 0, "multiTransfer.clearsCamera")
+        let ringRects = M.expandedRingFrames(in: multiNotch, rowCount: 2, contentHeight: multiBase.height, isRTL: false)
+        ok(ringRects.count == 2
+           && M.expandedRingIndex(at: CGPoint(x: ringRects[0].midX, y: ringRects[0].midY), in: multiNotch, rowCount: 2, contentHeight: multiBase.height, isRTL: false) == 0
+           && M.expandedRingIndex(at: CGPoint(x: ringRects[1].midX, y: ringRects[1].midY), in: multiNotch, rowCount: 2, contentHeight: multiBase.height, isRTL: false) == 1
+           && M.expandedRingIndex(at: CGPoint(x: 20, y: 20), in: multiNotch, rowCount: 2, contentHeight: multiBase.height, isRTL: false) == nil,
+           "multiTransfer.ringIndexHitTest (\(ringRects))")
+        let r0Stop = pixel(multiShot, ringRects[0].midX * s, ringRects[0].midY * s)
+        let r1Stop = pixel(multiShot, ringRects[1].midX * s, ringRects[1].midY * s)
+        ok((r0Stop.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false)
+           && (r1Stop.map { $0.2 > 0.8 && $0.0 < 0.3 } ?? false),
+           "multiTransfer.ringRectsHitStopSquares (\(String(describing: r0Stop)), \(String(describing: r1Stop)))")
+
+        // Task 5: compact-saving / zoom-saving / zoom-press states & AirDropInteractionModel visual feedback.
+        let savingProg = AirDropState(fraction: 0.9, itemCount: 1, isFinished: false, isSaving: true)
+        ok(M.ringState(for: half, expanded: false) == .compact
+           && M.ringState(for: savingProg, expanded: false) == .compactSaving
+           && M.ringState(for: done, expanded: false) == .compactDone
+           && M.ringState(for: half, expanded: true, isPressed: false) == .zoom
+           && M.ringState(for: half, expanded: true, isPressed: true) == .zoomPress
+           && M.ringState(for: savingProg, expanded: true, isPressed: true) == .zoomSaving
+           && M.ringState(for: done, expanded: true, isPressed: true) == .zoomDone,
+           "ringState.allMicaStates")
+        ok(near(M.zoomPressProgressScale, 2.186) && near(M.zoomPressProgressOpacity, 0.5)
+           && near(M.zoomPressStopScale, 0.75) && near(M.zoomPressStopOpacity, 0.357),
+           "ringState.zoomPressConstants")
+        let savingShot = image(AirDropRing(progress: savingProg, size: 38, expanded: true).background(Color.black), scale: s)
+        let savingCenter = pixel(savingShot, 19 * s, 19 * s)
+        ok(savingCenter.map { $0.2 < 0.1 } ?? false, "ringState.zoomSavingHidesStopSquare \(String(describing: savingCenter))")
+        let unpressedRingShot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB", obstruction: .zero,
+                                                              interaction: AirDropInteractionModel()).background(Color.black), scale: s)
+        let pressedRingShot = image(AirDropExpandedProgress(progress: p, subtitle: "12 MB", obstruction: .zero,
+                                                            interaction: AirDropInteractionModel(pressedRingIndex: 0)).background(Color.black), scale: s)
+        let unpressedStop = pixel(unpressedRingShot, er.midX * s, er.midY * s)
+        let pressedStop = pixel(pressedRingShot, er.midX * s, er.midY * s)
+        ok((unpressedStop?.2 ?? 0) > 0.8 && (pressedStop?.2 ?? 1) < 0.55 && (pressedStop?.2 ?? 0) > 0.2,
+           "interaction.zoomPressDimsStopSquare (\(String(describing: unpressedStop)) -> \(String(describing: pressedStop)))")
+        let pressedReadyModel = AirDropInteractionModel(pressedReadyButton: .open)
+        let pressedReadyShot = image(AirDropReadyView(title: "Received photo.jpg", subtitle: "From Kien",
+                                                      interaction: pressedReadyModel,
+                                                      onShowInFinder: {}, onOpen: {}).background(Color.black))
+        if let sf = dualFrames.showInFinder {
+            let unpressedSF = pressedReadyShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(sf.minX + 12), y: Int(sf.midY)) }
+            let pressedOpen = pressedReadyShot.flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: Int(dualFrames.open.minX + 12), y: Int(dualFrames.open.midY)) }
+            ok((unpressedSF.map { near(Double($0.redComponent), 0.302, 0.03) } ?? false)
+               && (pressedOpen.map { Double($0.redComponent) < Double(unpressedSF?.redComponent ?? 0) - 0.03 } ?? false),
+               "interaction.readyButtonPressDimsOpen (\(String(describing: unpressedSF?.redComponent)) vs \(String(describing: pressedOpen?.redComponent)))")
+        } else {
+            ok(false, "interaction.readyButtonPressMissingRect")
         }
     }
 
@@ -495,11 +638,38 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
             "sendTransfers": [],
         ])!
         let rx2FailedOut = tracker.apply(rx2Failed)
-        ok(rx2FailedOut.shouldEmit && rx2FailedOut.progress == nil && rx2FailedOut.sawReceiveFailure,
-           "tracker.receiveFailedClearsWithoutReady")
+        ok(rx2FailedOut.shouldEmit
+           && rx2FailedOut.progress?.terminalState == .failed
+           && rx2FailedOut.progress?.isTerminalFailure == true
+           && rx2FailedOut.progress.map(airDropShouldShowReadyForOpen) == false
+           && rx2FailedOut.sawReceiveFailure,
+           "tracker.receiveFailedRetainsTerminalWithoutReady")
+
+        // Cancelled & declined terminal parsing.
+        let rxCancelSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-C"],
+                ["receiveID": "RX-C", "askRequest": ["senderCompositeName": "Alice"], "state": ["transferFailed": ["reason": "userCancelled"]]],
+            ],
+            "sendTransfers": [],
+        ])!
+        let rxDeclineSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-D"],
+                ["receiveID": "RX-D", "askRequest": ["senderCompositeName": "Bob"], "state": ["declined": [:]]],
+            ],
+            "sendTransfers": [],
+        ])!
+        var termTracker = AirDropSnapshotTracker()
+        _ = termTracker.apply(emptySnap!)
+        let cancelOut = termTracker.apply(rxCancelSnap)
+        let declineOut = termTracker.apply(rxDeclineSnap)
+        ok(cancelOut.progress?.terminalState == .cancelled && declineOut.progress?.terminalState == .declined,
+           "tracker.parsesCancelledAndDeclinedTerminalStates")
 
         // The last KVO delivery is queued, but XPC and removal can run on main first.
         let monitor = AirDropMonitor(observeSystem: false)!
+        monitor.terminalRetentionDuration = 0.04
         var reports: [AirDropProgress?] = []
         monitor.onChange = { [weak monitor] value in
             reports.append(value)
@@ -512,17 +682,22 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         monitor.receive(rxOpen)
         monitor.remove(proxy)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
-        ok(reports.count == 2 && reports[1]?.receivedFile?.lastPathComponent == "photo.heic",
-           "monitor.queuedProgressCannotEraseReady")
+        ok(reports.count == 2 && reports[1]?.receivedFile?.lastPathComponent == "photo.heic"
+           && reports[1]?.previewImage != nil,
+           "monitor.queuedProgressCannotEraseReadyAndPopulatesPreview")
         reports.removeAll()
         let failed = Progress(totalUnitCount: 100)
         monitor.receive(rx2Active)
         monitor.add(failed)
         failed.completedUnitCount = 50
         monitor.receive(rx2Failed)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
         monitor.remove(failed)
-        ok(reports.count == 2 && reports[1] == nil, "monitor.noProxyRevivalAfterFailureAndSynchronousClear")
+        ok(reports.count == 2 && reports[1]?.terminalState == .failed,
+           "monitor.retainsTerminalFailureAndBlocksProxyRevival")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        ok(reports.count == 3 && reports[2] == nil,
+           "monitor.autoClearsTerminalFailureAfterRetention")
         reports.removeAll()
         let next = Progress(totalUnitCount: 100)
         monitor.add(next)
@@ -531,6 +706,130 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         monitor.remove(next)
         ok(reports.contains { $0?.fraction == 0.25 } && reports.last.flatMap { $0 }?.isFinished == true,
            "monitor.nextProxyStillReportsProgressAndCompletion")
+        reports.removeAll()
+        let cancelledProxy = Progress(totalUnitCount: 100)
+        monitor.add(cancelledProxy)
+        cancelledProxy.cancel()
+        monitor.remove(cancelledProxy)
+        ok(reports.last.flatMap { $0 }?.terminalState == .cancelled, "monitor.cancelledProxyRetainsCancelled")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.07))
+        ok(reports.last.flatMap { $0 } == nil, "monitor.cancelledProxyAutoClears")
+
+        // Task 5: cancel-by-index API leaves concurrent transfers untouched while cancel() cancels all.
+        let cancelMonitor = AirDropMonitor(observeSystem: false)!
+        var cancelledIDs: [String] = []
+        cancelMonitor.onCancelTransferID = { cancelledIDs.append($0) }
+        let twoActiveSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-10"],
+                ["receiveID": "RX-10", "askRequest": ["senderCompositeName": "Alice"],
+                 "state": ["transferring": ["progress": ["transferring": ["totalBytes": 100, "bytesCopied": 50]]]]],
+            ],
+            "sendTransfers": [
+                ["id": "TX-20"],
+                ["id": ["id": "TX-20"], "presenter": ["daemon": [:]], "receiverName": "Bob",
+                 "sendRequest": ["type": ["files": [:]]],
+                 "state": ["transferring": ["progress": ["transferring": ["totalBytes": 100, "bytesCopied": 20]]]]],
+            ],
+        ])!
+        cancelMonitor.receive(twoActiveSnap)
+        let c1 = cancelMonitor.cancel(at: 1)
+        let cOOB = cancelMonitor.cancel(at: 5)
+        ok(c1 && !cOOB && cancelledIDs == ["TX-20"], "monitor.cancelAtIndexTargetsSingleRow (\(cancelledIDs))")
+        cancelledIDs.removeAll()
+        cancelMonitor.cancel()
+        ok(cancelledIDs == ["RX-10", "TX-20"], "monitor.cancelAllStillCancelsEveryActiveTransfer (\(cancelledIDs))")
+
+        // Task 5: importing / saving wire states map to isSaving == true.
+        let savingSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-SAV"],
+                ["receiveID": "RX-SAV", "askRequest": ["senderCompositeName": "Alice"], "state": ["importing": ["progress": 0.8]]],
+            ],
+            "sendTransfers": [],
+        ])!
+        var savingTracker = AirDropSnapshotTracker()
+        _ = savingTracker.apply(emptySnap!)
+        let savingOut = savingTracker.apply(savingSnap)
+        ok(savingOut.progress?.isSaving == true && savingOut.progress?.transfers.first?.isSaving == true,
+           "tracker.importingMapsToSavingState")
+
+        // Task 2 & Task 6: previewImage from metadata/file + senderIsMe & multi-item copy.
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!
+        let metaPreview = airDropPreviewImage(previewData: tinyPNG, receivedFile: nil)
+        ok(metaPreview != nil && (metaPreview?.size.width ?? 0) > 0, "previewImage.fromMetadataBytes")
+
+        // File thumbnail uses CGImageSourceCreateThumbnailAtIndex capped at 210 px max dimension and falls back on corrupt images.
+        let tmpDir = FileManager.default.temporaryDirectory
+        let largeURL = tmpDir.appendingPathComponent("gg-airdrop-large-\(UUID().uuidString).png")
+        let corruptURL = tmpDir.appendingPathComponent("gg-airdrop-corrupt-\(UUID().uuidString).png")
+        defer {
+            try? FileManager.default.removeItem(at: largeURL)
+            try? FileManager.default.removeItem(at: corruptURL)
+        }
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 480,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let pngData = rep.representation(using: .png, properties: [:]) {
+            try? pngData.write(to: largeURL)
+            let thumb = airDropPreviewImage(previewData: nil, receivedFile: largeURL)
+            ok(thumb != nil && max(thumb?.size.width ?? 0, thumb?.size.height ?? 0) <= 210
+               && (thumb?.size.width ?? 0) == 210 && (thumb?.size.height ?? 0) < 210,
+               "previewImage.fileThumbnailDownsampledMax210 (\(String(describing: thumb?.size)))")
+        } else {
+            ok(false, "previewImage.createTestPNG")
+        }
+        try? Data("not-a-png".utf8).write(to: corruptURL)
+        let fallbackIcon = airDropPreviewImage(previewData: nil, receivedFile: corruptURL)
+        ok(fallbackIcon != nil && (fallbackIcon?.size.width ?? 0) > 0, "previewImage.corruptFileFallsBackToIcon")
+        let rxMetaSnap = snap([
+            "receiveTransfers": [
+                ["id": "RX-META"],
+                [
+                    "receiveID": "RX-META",
+                    "askRequest": [
+                        "senderCompositeName": "Kien",
+                        "senderIsMe": true,
+                        "previewImage": tinyPNG.base64EncodedString(),
+                    ],
+                    "state": [
+                        "waitingForOpenResponse": [
+                            "importedURLs": [
+                                "file:///tmp/a.jpg",
+                                "file:///tmp/b.jpg",
+                                "file:///tmp/c.jpg",
+                            ]
+                        ]
+                    ],
+                ],
+            ],
+            "sendTransfers": [],
+        ])!
+        var metaTracker = AirDropSnapshotTracker()
+        _ = metaTracker.apply(emptySnap!)
+        let metaOut = metaTracker.apply(rxMetaSnap)
+        ok(metaOut.progress?.senderIsMe == true
+           && metaOut.progress?.receivedItemCount == 3
+           && metaOut.progress?.previewImage != nil,
+           "tracker.parsesSenderIsMeMultiItemAndPreview")
+        ok(airDropReadyText(fileName: "Photo.heic", sender: "Kien", language: "en", senderIsMe: true).title == "Received “Photo.heic”",
+           "copy.senderIsMeEn")
+        ok(airDropReadyText(fileName: "Photo.heic", sender: "Alice", language: "en", senderIsMe: false).title == "Received “Photo.heic” from Alice",
+           "copy.senderOtherEn")
+        ok(airDropReadyText(fileName: "Photo.heic", sender: "Alice", language: "vi", senderIsMe: false).title == "Đã nhận “Photo.heic” từ Alice",
+           "copy.senderOtherVi")
+        ok(airDropReadyText(fileName: nil, sender: "Alice", language: "en", senderIsMe: false, itemCount: 3).title == "Received 3 Items from Alice"
+           && airDropReadyText(fileName: nil, sender: "Kien", language: "en", senderIsMe: true, itemCount: 3).title == "Received 3 Items"
+           && airDropReadyText(fileName: nil, sender: "Alice", language: "vi", senderIsMe: false, itemCount: 4).title == "Đã nhận 4 mục từ Alice",
+           "copy.multiItemCount")
+        ok(airDropReadyText(fileName: nil, sender: "Alice", language: "en", senderIsMe: false, itemsDescription: "a photo").title == "Received a photo from Alice",
+           "copy.itemsDescription")
+        if let metaProg = metaOut.progress {
+            ok(airDropReadyText(for: metaProg, language: "en").title == "Received 3 Items", "copy.forStateSenderIsMeMulti")
+        } else {
+            ok(false, "copy.forStateMissing")
+        }
 
         // Multi-session aggregation + outgoing completed (no ReadyForOpen).
         var sendTracker = AirDropSnapshotTracker()

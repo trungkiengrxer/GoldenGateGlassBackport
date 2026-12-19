@@ -38,9 +38,11 @@ enum ScreenRecordingMetrics {
     }
     /// The 40 pt ring, centred in the height x height frame at the trailing edge (0x10002b5a4); top-left origin [I hit
     /// area = the ring's square].
-    static func stopButtonFrame(in size: CGSize) -> CGRect {
+    static func stopButtonFrame(in size: CGSize,
+                                isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> CGRect {
         let h = size.height, inset = (h - stopRingSize) / 2
-        return CGRect(x: size.width - h + inset, y: inset, width: stopRingSize, height: stopRingSize)
+        let x = isRTL ? inset : size.width - h + inset
+        return CGRect(x: x, y: inset, width: stopRingSize, height: stopRingSize)
     }
 }
 

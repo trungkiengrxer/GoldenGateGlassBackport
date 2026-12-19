@@ -205,7 +205,9 @@ struct PackageGlyphView: NSViewRepresentable {
     func makeNSView(context: Context) -> PackageHostView { PackageHostView(file) }
 
     func updateNSView(_ v: PackageHostView, context: Context) {
-        v.apply(state: state, box: box, flipped: flipped)
+        v.apply(state: state, box: box, flipped: flipped,
+                reduceMotion: context.environment.accessibilityReduceMotion
+                    || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 }
 
@@ -232,9 +234,15 @@ final class PackageHostView: NSView {
 
     override var intrinsicContentSize: NSSize { box }
 
-    func apply(state: String, box: CGSize, flipped: Bool) {
+    static func shouldAnimateTransition(from current: String?,
+                                        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) -> Bool {
+        current != nil && !reduceMotion
+    }
+
+    func apply(state: String, box: CGSize, flipped: Bool,
+               reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) {
         if state != current {
-            glyph?.setState(state, animated: current != nil)
+            glyph?.setState(state, animated: Self.shouldAnimateTransition(from: current, reduceMotion: reduceMotion))
             current = state
         }
         guard self.box != box || mirrored != flipped else { return }

@@ -335,7 +335,7 @@ struct TimerExpandedView: View {
         let timeStr = m.formatCountdown(s.remainingTime(at: model.now),
                                         firing: s.phase == .firing,
                                         paused: s.phase == .paused)
-        let tier = m.selectExpandedTier(timeString: timeStr, label: s.title)
+        let tier = m.selectExpandedTier(timeString: timeStr, label: s.title, in: model.expandedSize.width)
         let primarySymbol: String = s.phase == .running ? "pause.fill" : (s.phase == .paused ? "play.fill" : "arrow.clockwise")
         let primaryFontSize = s.phase == .firing ? m.repeatFontSize : m.playPauseFontSize
 

@@ -102,10 +102,12 @@ enum BannerMetrics {
     static var warningTextLeading: CGFloat { expandedLeadingInset + warningTitlePadding }
     static func warningTextTrailing(height: CGFloat) -> CGFloat { (height - lowPowerButton.height) / 2 + lowPowerButton.width + bottomGap }
 
-    /// Top-left origin; right margin (H - 35) / 2, vertically centred (0x2b1ac5698) [V]. The island view hit-tests this.
-    static func lowPowerButtonFrame(in s: CGSize) -> CGRect {
+    /// Top-left origin; trailing margin (H - 35) / 2, vertically centred (0x2b1ac5698) [V]. The island view hit-tests this.
+    static func lowPowerButtonFrame(in s: CGSize,
+                                    isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> CGRect {
         let m = (s.height - lowPowerButton.height) / 2
-        return CGRect(x: s.width - m - lowPowerButton.width, y: m, width: lowPowerButton.width, height: lowPowerButton.height)
+        let x = isRTL ? m : s.width - m - lowPowerButton.width
+        return CGRect(x: x, y: m, width: lowPowerButton.width, height: lowPowerButton.height)
     }
 
     // MARK: Battery glyph (LowBatterySystemBannerView 0x2b1ac7e50; compact = expanded = minimal, banner)
@@ -300,7 +302,8 @@ struct BatteryWarningExpanded: View {
 
     var body: some View {
         typealias M = BannerMetrics
-        let size = M.batteryExpandedSize(hasBottomLine: true), button = M.lowPowerButtonFrame(in: size)
+        let size = M.batteryExpandedSize(hasBottomLine: true)
+        let trailingMargin = (size.height - M.lowPowerButton.height) / 2
         let style = M.batteryColor(state)
         return ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 0) {
@@ -317,12 +320,14 @@ struct BatteryWarningExpanded: View {
             }
             .frame(width: size.width - M.warningTextLeading - M.warningTextTrailing(height: size.height), height: size.height,
                    alignment: .leading)
-            .offset(x: M.warningTextLeading)
+            .padding(.leading, M.warningTextLeading)
             Button(action: onLowPowerMode) {
                 BatteryGlyph(state: state, variant: .expanded).padding(.trailing, -2)   // label padding (0x2b1ac73ac) [V]
             }
             .buttonStyle(LowPowerButtonStyle(color: style, isLowPowerMode: state.isLowPowerMode))
-            .offset(x: button.minX, y: button.minY)
+            .padding(.top, trailingMargin)
+            .padding(.trailing, trailingMargin)
+            .frame(width: size.width, height: size.height, alignment: .topTrailing)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }

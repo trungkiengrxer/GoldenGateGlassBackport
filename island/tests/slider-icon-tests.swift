@@ -16,19 +16,35 @@ import SwiftUI
             renderer.scale = 4
             return renderer.cgImage.map(NSBitmapImageRep.init(cgImage:))
         }
-        func bounds(_ bitmap: NSBitmapImageRep) -> CGRect? {
-            var xs: [Int] = [], ys: [Int] = []
-            // Exclude the track's center strip, not the icon's whole leading region:
-            // this also measures the glyph when SwiftUI mirrors its layout in RTL.
-            for y in 0..<bitmap.pixelsHigh where abs(CGFloat(y) + 0.5 - CGFloat(bitmap.pixelsHigh) / 2) > 12 {
-                for x in 0..<bitmap.pixelsWide {
-                    if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                       c.redComponent > 0.8, c.greenComponent > 0.8, c.blueComponent > 0.8 {
-                        xs.append(x); ys.append(y)
+        func bounds(_ bitmap: NSBitmapImageRep, direction: LayoutDirection) -> CGRect? {
+            guard let cgImage = bitmap.cgImage else { return nil }
+            let w = bitmap.pixelsWide, h = bitmap.pixelsHigh
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            // Exclude only the track + inflated 16 pt thumb knob rectangle (x in track bounds, +-40 px around vertical
+            // center at 4x scale), leaving the icon region intact in both LTR and RTL.
+            let trackMinX = Int(floor((direction == .leftToRight ? SliderMetrics.leading : SliderMetrics.trailing) * 4)) - 4
+            let trackMaxX = w - Int(floor((direction == .leftToRight ? SliderMetrics.trailing : SliderMetrics.leading) * 4)) + 4
+            let midY = CGFloat(h) / 2
+            var minX = Int.max, maxX = Int.min, minY = Int.max, maxY = Int.min
+            for y in 0..<h {
+                let inTrackY = abs(CGFloat(y) + 0.5 - midY) <= 40
+                let rowOffset = y * w * 4
+                for x in 0..<w {
+                    if inTrackY && x >= trackMinX && x <= trackMaxX { continue }
+                    let idx = rowOffset + x * 4
+                    if rgba[idx] > 204 && rgba[idx + 1] > 204 && rgba[idx + 2] > 204 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
                     }
                 }
             }
-            guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
+            guard minX <= maxX, minY <= maxY else { return nil }
             return CGRect(x: CGFloat(minX) / 4, y: CGFloat(minY) / 4,
                           width: CGFloat(maxX - minX + 1) / 4, height: CGFloat(maxY - minY + 1) / 4)
         }
@@ -64,7 +80,7 @@ import SwiftUI
                             .frame(width: size.width, height: size.height, alignment: .topLeading)
                             .offset(x: 16)
                             .background(Color.black).environment(\.layoutDirection, direction)),
-                          let a = bounds(actual), let r = bounds(reference) else {
+                          let a = bounds(actual, direction: direction), let r = bounds(reference, direction: direction) else {
                         check(false, label + ".renderMissing")
                         continue
                     }

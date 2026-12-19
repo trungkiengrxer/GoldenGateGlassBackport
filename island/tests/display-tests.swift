@@ -137,13 +137,15 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.01) -> Bool { abs(
            "routing.parseShowDisplayBrightness")
 
         let direct = "showDisplayBrightness:value:max:isEnabled:"
-        ok(DisplayRouter.shouldForwardToClassicOSD(direct, [1, 0.75, 1.0, false], activeDisplayIDs: [1], mainDisplayID: 1),
-           "routing.disabledBrightnessStaysNative")
+        // 27.3 SliderSystemBannerContent renders disabled/locked levels in-island on active displays (ticks & knob hidden).
+        ok(!DisplayRouter.shouldForwardToClassicOSD(direct, [1, 0.75, 1.0, false], activeDisplayIDs: [1], mainDisplayID: 1),
+           "routing.disabledBrightnessStaysInIslandOnActiveDisplay")
         ok(parseTargetedOSD(direct, [1, Double.nan, 1.0, true]) == nil
            && parseTargetedOSD(direct, [1, 1.0, Double.infinity, true]) == nil,
            "routing.nonFiniteBrightnessStaysNative")
-        ok(parseTargetedOSD(chiclets, [5, 1, 500, 1000, 5000, 10000, 1]) == nil,
-           "routing.lockedLevelStaysNative")
+        ok(parseTargetedOSD(chiclets, [5, 1, 500, 1000, 5000, 10000, 1])?.event
+           == .disabledLevel(.volume, value: 0.5, fadeMs: 1000),
+           "routing.lockedLevelParsesAsDisabledLevel")
         ok(parseTargetedOSD(chiclets, [5.5, 1, 500, 1000, 5000, 10000, 0]) == nil
            && parseTargetedOSD(chiclets, [5, 1, 500, 1000, Double.nan, 10000, 0]) == nil,
            "routing.invalidLevelCannotBeTruncated")

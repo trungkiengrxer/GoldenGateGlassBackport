@@ -7,6 +7,11 @@ enum SliderMetrics {
     static let width: CGFloat = 309, inflatedWidth: CGFloat = 321      // ExpandedSlider frame (0x2b1ae4394)
     // Slider row frame 0x2b1ae5c84 (isInflated ? 18 : 4); the drawn track is always 4 (TickedSliderTrack, RE-27-BEHAVIOR s16).
     static let trackHeight: CGFloat = 4, inflatedRowHeight: CGFloat = 18
+    // [I] 27.3 ExpandedSlider (0x2b1ae5970..0x2b1ae59c0) passes knobVisibility = (isInflated && isEnabled) ? .automatic : .hidden
+    // to SwiftUI.Slider inside the 18 pt inflated row; SystemBannerUI does not hardcode thumb diameter/shadow, so we size
+    // a 16 pt circular white knob cleanly inside the 18 pt row.
+    static let knobDiameter: CGFloat = 16
+    static let disabledOpacity: Double = 0.4                             // [I] dimmed icon/track opacity when !enabled
     static let cornerRadius: CGFloat = 2                                 // UnevenRoundedRectangle radii 2
     static let ticks = 16, tickWidth: CGFloat = 1                        // TickedTrackMask(tickCount: 16, tickWidth: 1)
     static let leading: CGFloat = 64, trailing: CGFloat = 31             // padding(.leading 64) / (.trailing 31)
@@ -24,14 +29,19 @@ enum SliderMetrics {
     static let inflateSpring = Animation.spring(response: Springs.contentInteraction.response, dampingFraction: Springs.contentInteraction.damping)
     static let fillEpsilon = 0.001                                       // [?] epsilon of |value - 1| in 0x2b1aeb3ec
 
-    static func rowHeight(inflated: Bool) -> CGFloat { (inflated ? inflatedRowHeight : trackHeight) + max(0, rowReference - sensorHeight) }
+    static func rowHeight(inflated: Bool, sensorHeight: CGFloat = SliderMetrics.sensorHeight) -> CGFloat {
+        (inflated ? inflatedRowHeight : trackHeight) + max(0, rowReference - sensorHeight)
+    }
 
-    static func size(inflated: Bool) -> CGSize {
-        CGSize(width: inflated ? inflatedWidth : width, height: 2 * sensorHeight + rowHeight(inflated: inflated))
+    static func size(inflated: Bool, sensorHeight: CGFloat = SliderMetrics.sensorHeight) -> CGSize {
+        CGSize(width: inflated ? inflatedWidth : width,
+               height: 2 * sensorHeight + rowHeight(inflated: inflated, sensorHeight: sensorHeight))
     }
 
     /// Bottom-left origin: the track is centered in its row, right below the notch (= at mid height).
-    static func trackFrame(inflated: Bool) -> CGRect { trackFrame(in: size(inflated: inflated)) }
+    static func trackFrame(inflated: Bool, sensorHeight: CGFloat = SliderMetrics.sensorHeight) -> CGRect {
+        trackFrame(in: size(inflated: inflated, sensorHeight: sensorHeight))
+    }
 
     /// For any island size: x 64 .. w - 31, centred vertically (notch H above, Spacer H below: the row centre is the
     /// island centre). The view lays out from its actual size, which follows the animated island during a resize.
@@ -40,13 +50,19 @@ enum SliderMetrics {
     }
 
     /// Leading region: SliderBannerImageView + padding 16 / 9, vertically centered on the whole island. Top-left origin.
-    static func iconBox(inflated: Bool) -> CGRect { iconBox(in: size(inflated: inflated)) }
+    static func iconBox(inflated: Bool, sensorHeight: CGFloat = SliderMetrics.sensorHeight) -> CGRect {
+        iconBox(in: size(inflated: inflated, sensorHeight: sensorHeight))
+    }
     static func iconBox(in s: CGSize) -> CGRect {
         CGRect(x: iconLeading, y: 0, width: leading - iconLeading - iconTrailing, height: s.height)
     }
 
     /// TickedSliderTrack tickProgress = (showTicks && \.isEnabled) ? 1 : 0; ExpandedSlider passes showTicks = !isInflated.
-    static func tickProgress(inflated: Bool) -> CGFloat { inflated ? 0 : 1 }
+    static func tickProgress(inflated: Bool, enabled: Bool) -> CGFloat { (!inflated && enabled) ? 1 : 0 }
+    static func tickProgress(inflated: Bool) -> CGFloat { tickProgress(inflated: inflated, enabled: true) }
+
+    /// ExpandedSlider (0x2b1ae5970..0x2b1ae59c0): knobVisibility = (isInflated && isEnabled) ? .automatic : .hidden.
+    static func showsKnob(inflated: Bool, enabled: Bool) -> Bool { inflated && enabled }
 
     /// TickedTrackMask(tickCount: 16, tickWidth: 1, tickProgress:) gaps (0x2b1aeba74).
     static func tickRects(width: CGFloat, height: CGFloat, progress: CGFloat) -> [CGRect] {
@@ -78,8 +94,8 @@ enum SliderMetrics {
     /// spring(0.62832, 0.73333) and interpolatingSpring(2, 300, 50) are far slower (0.11 or less on frame 1) [footage].
     static let fillSpring = Animation.spring(response: 0.2, dampingFraction: 0.85)
 
-    static func value(atX x: CGFloat, inflated: Bool) -> Double {
-        let t = trackFrame(inflated: inflated)
+    static func value(atX x: CGFloat, inflated: Bool, sensorHeight: CGFloat = SliderMetrics.sensorHeight) -> Double {
+        let t = trackFrame(inflated: inflated, sensorHeight: sensorHeight)
         return Double(min(max((x - t.minX) / t.width, 0), 1))
     }
 }
@@ -90,8 +106,13 @@ final class SliderModel: ObservableObject {
         didSet { if SliderMetrics.bouncesAtEnd(from: oldValue, to: value) { bounceSeed += 1 } }
     }
     @Published var inflated = false
+    @Published var enabled: Bool
     @Published private(set) var bounceSeed = 0
-    init(kind: LevelKind, value: Double) { self.kind = kind; self.value = value }
+    init(kind: LevelKind, value: Double, enabled: Bool = true) {
+        self.kind = kind
+        self.value = value
+        self.enabled = enabled
+    }
 }
 
 struct SliderView: View {
@@ -117,11 +138,14 @@ struct SliderView: View {
                 // Native brightness centers both sun variants; volume keeps its leading speaker anchor (0x2b1acf84c / 0x2b1ad131c).
                 .frame(width: icon.width, height: icon.height, alignment: model.kind == .displayBrightness ? .center : .leading)
                 .offset(x: icon.minX, y: icon.minY)
-            TrackView(value: model.value, tickProgress: SliderMetrics.tickProgress(inflated: model.inflated))
+            TrackView(value: model.value,
+                      tickProgress: SliderMetrics.tickProgress(inflated: model.inflated, enabled: model.enabled),
+                      showsKnob: SliderMetrics.showsKnob(inflated: model.inflated, enabled: model.enabled))
                 .animation(SliderMetrics.fillSpring, value: model.value)
                 .frame(width: track.width, height: track.height)
                 .offset(x: track.minX, y: size.height - track.maxY)
         }
+        .opacity(model.enabled ? 1 : SliderMetrics.disabledOpacity)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 }
@@ -129,18 +153,32 @@ struct SliderView: View {
 private struct TrackView: View {
     var value: Double
     var tickProgress: CGFloat
+    var showsKnob: Bool
 
     var body: some View {
         GeometryReader { g in
             let r = SliderMetrics.cornerRadius, tr = SliderMetrics.fillTrailingRadius(value: value)
+            let clamped = min(max(value, 0), 1)
+            let knob = SliderMetrics.knobDiameter
             ZStack(alignment: .leading) {
                 Capsule().fill(.tertiary)   // Capsule + HierarchicalShapeStyle.tertiary (global @0x2b1aaac98), RE-27-BEHAVIOR s16
                 UnevenRoundedRectangle(topLeadingRadius: r, bottomLeadingRadius: r, bottomTrailingRadius: tr, topTrailingRadius: tr)
                     .fill(.primary)
-                    .frame(width: max(0, g.size.width * value))
+                    .frame(width: max(0, g.size.width * clamped))
             }
             .foregroundStyle(.white)
             .mask { TickMask(progress: tickProgress).fill(style: FillStyle(eoFill: true)) }
+            .overlay {
+                if showsKnob {
+                    // [I] Circular white thumb knob inside the 18 pt inflated row (27.3 SwiftUI.Slider knobVisibility = .automatic).
+                    let travel = max(0, g.size.width - knob)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: knob, height: knob)
+                        .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
+                        .position(x: knob / 2 + travel * clamped, y: g.size.height / 2)
+                }
+            }
         }
     }
 }

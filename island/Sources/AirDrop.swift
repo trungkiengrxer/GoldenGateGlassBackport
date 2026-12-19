@@ -3,12 +3,32 @@
 // over NSXPCConnection + JSON for real sender/receiver names, multi-session counts, outgoing Share Sheet sends,
 // and transfer cancellation. Falls back cleanly to `Progress.addSubscriber(forFileURL: ~/Downloads)` for incoming
 // files whenever the private XPC contract is unavailable.
+import AppKit
 import Foundation
+import ImageIO
 import ObjectiveC
+import UniformTypeIdentifiers
 
 enum AirDropDirection: Equatable {
     case receiving
     case sending
+}
+
+enum AirDropTerminalState: Equatable {
+    case cancelled
+    case failed
+    case declined
+}
+
+struct AirDropTransferRow: Equatable, Identifiable {
+    var id: String
+    var direction: AirDropDirection
+    var fraction: Double
+    var isFinished: Bool = false
+    var isSaving: Bool = false
+    var peerName: String? = nil
+    var statusDescription: String? = nil
+    var terminalState: AirDropTerminalState? = nil
 }
 
 struct AirDropProgress: Equatable {
@@ -20,7 +40,18 @@ struct AirDropProgress: Equatable {
     var statusDescription: String? = nil
     // Never resolve an action from another transfer's most recent URL.
     var receivedFile: URL? = nil
+    var previewImage: NSImage? = nil
+    var terminalState: AirDropTerminalState? = nil
+    var isSaving: Bool = false
+    var transfers: [AirDropTransferRow] = []
+    var senderIsMe: Bool = false
+    var receivedItemCount: Int = 1
+    var itemsDescription: String? = nil
+
+    var isTerminalFailure: Bool { terminalState != nil }
 }
+
+typealias AirDropState = AirDropProgress
 
 /// Combined fraction of the files in flight, by bytes. itemCount is transfer sessions in 27.3 (0x10000cb9c), not files;
 /// fallback NSProgress publishes per file with no session id, so concurrent files count as one session.
@@ -40,9 +71,9 @@ func airDropEnd(cancelled: Bool) -> AirDropProgress? {
     cancelled ? nil : AirDropProgress(fraction: 1, itemCount: 1, isFinished: true)
 }
 
-/// ReadyForOpen (Show in Finder + Open) applies only to completed incoming receives, never outgoing sends.
+/// ReadyForOpen (Show in Finder + Open) applies only to completed incoming receives, never outgoing sends or failures.
 func airDropShouldShowReadyForOpen(_ progress: AirDropProgress) -> Bool {
-    progress.direction == .receiving && progress.isFinished
+    progress.direction == .receiving && progress.isFinished && progress.terminalState == nil
 }
 
 private func trimmedNonEmpty(_ s: String?) -> String? {
@@ -50,12 +81,93 @@ private func trimmedNonEmpty(_ s: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
-/// ReadyForOpen lines. 27.3 takes both from sharingd's SFAirDrop.PermissionRequest: AIRDROP_RECEIVED_COMPLETED_TEXT
-/// "Received %1$@" with the items description, one file as MODERN_TRANSFER '“%1$@”' (RE-27-BEHAVIOR s21.2.2).
-func airDropReadyText(fileName: String?, sender: String?, language: String) -> (title: String, subtitle: String) {
-    let vi = language.hasPrefix("vi"), file = fileName.map { "“\($0)”" } ?? "AirDrop"
-    let who = trimmedNonEmpty(sender) ?? (vi ? "Không xác định" : "Unknown")
-    return (vi ? "Đã nhận \(file)" : "Received \(file)", vi ? "Từ \(who)" : "From \(who)")
+private func airDropThumbnailImage(from url: URL, maxPixelSize: Int = 210) -> NSImage? {
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
+    let thumbOptions: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        kCGImageSourceShouldCacheImmediately: true,
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary),
+          cg.width > 0, cg.height > 0 else { return nil }
+    return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+}
+
+/// Resolves a preview thumbnail for ReadyForOpen: transfer metadata preview image first, then received image file
+/// thumbnail or macOS file/UTType icon fallback.
+func airDropPreviewImage(previewData: Data?, receivedFile: URL?) -> NSImage? {
+    if let data = previewData, !data.isEmpty,
+       let img = NSImage(data: data), img.size.width > 0, img.size.height > 0 {
+        return img
+    }
+    guard let url = receivedFile, url.isFileURL else { return nil }
+    let ext = url.pathExtension.lowercased()
+    let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "gif", "tiff", "tif", "webp", "bmp"]
+    if FileManager.default.fileExists(atPath: url.path) {
+        if imageExtensions.contains(ext), let img = airDropThumbnailImage(from: url) {
+            return img
+        }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+    if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+        return NSWorkspace.shared.icon(for: utType)
+    }
+    return nil
+}
+
+/// ReadyForOpen lines. 27.3 sharingd (0x10026a934) switches between AIRDROP_RECEIVED_COMPLETED_TEXT
+/// ("Received %1$@") when `senderIsMe == true` and AIRDROP_RECEIVED_FROM_COMPLETED_TEXT
+/// ("Received %1$@ from %2$@") when `senderIsMe == false`, plus multi-item counts ("%d Items") and
+/// MODERN_TRANSFER_* item descriptions. Leaving `senderIsMe == nil` preserves the compact 2-line form
+/// ("Received “<file>”" / "From <sender>").
+func airDropReadyText(
+    fileName: String?,
+    sender: String?,
+    language: String,
+    senderIsMe: Bool? = nil,
+    itemCount: Int = 1,
+    itemsDescription: String? = nil
+) -> (title: String, subtitle: String) {
+    let vi = language.hasPrefix("vi")
+    let item: String
+    if let desc = trimmedNonEmpty(itemsDescription) {
+        item = desc
+    } else if itemCount > 1 {
+        item = vi ? "\(itemCount) mục" : "\(itemCount) Items"
+    } else if let name = trimmedNonEmpty(fileName) {
+        item = "“\(name)”"
+    } else {
+        item = "AirDrop"
+    }
+    let trimmedSender = trimmedNonEmpty(sender)
+    let who = trimmedSender ?? (vi ? "Không xác định" : "Unknown")
+    let subtitle = vi ? "Từ \(who)" : "From \(who)"
+    if let isMe = senderIsMe {
+        if !isMe, let knownSender = trimmedSender {
+            let title = vi ? "Đã nhận \(item) từ \(knownSender)" : "Received \(item) from \(knownSender)"
+            return (title, subtitle)
+        }
+        let title = vi ? "Đã nhận \(item)" : "Received \(item)"
+        return (title, subtitle)
+    }
+    return (vi ? "Đã nhận \(item)" : "Received \(item)", subtitle)
+}
+
+func airDropReadyText(
+    for state: AirDropState,
+    fallbackSender: String? = nil,
+    language: String = BannerMetrics.language
+) -> (title: String, subtitle: String) {
+    airDropReadyText(
+        fileName: state.receivedFile?.lastPathComponent,
+        sender: state.peerName ?? fallbackSender,
+        language: language,
+        senderIsMe: state.senderIsMe,
+        itemCount: state.receivedItemCount,
+        itemsDescription: state.itemsDescription
+    )
 }
 
 /// Subtitle for expanded AirDropProgressView (27.3 AirDropUI 0x100037600..0x100037bd8):
@@ -92,6 +204,25 @@ struct AirDropTransferRecord: Equatable {
     var peerName: String?
     var statusDescription: String?
     var completedURLs: [URL]
+    var isSaving: Bool = false
+    var terminalState: AirDropTerminalState? = nil
+    var senderIsMe: Bool = false
+    var itemCount: Int = 1
+    var itemsDescription: String? = nil
+    var previewImageData: Data? = nil
+
+    func asTransferRow() -> AirDropTransferRow {
+        AirDropTransferRow(
+            id: id,
+            direction: direction,
+            fraction: fraction,
+            isFinished: phase == .finished,
+            isSaving: isSaving,
+            peerName: peerName,
+            statusDescription: statusDescription,
+            terminalState: terminalState
+        )
+    }
 }
 
 struct AirDropTransfersSnapshot: Equatable {
@@ -123,8 +254,58 @@ private func parseWireInt64(_ raw: Any?) -> Int64? {
     return nil
 }
 
+private func parseWireInt(_ raw: Any?) -> Int? {
+    if let n = raw as? NSNumber { return n.intValue }
+    return nil
+}
+
 private func parseWireDouble(_ raw: Any?) -> Double? {
     if let n = raw as? NSNumber { return n.doubleValue }
+    return nil
+}
+
+private func parseWireData(_ raw: Any?) -> Data? {
+    if let d = raw as? Data { return d.isEmpty ? nil : d }
+    if let s = raw as? String, let d = Data(base64Encoded: s), !d.isEmpty { return d }
+    if let dict = raw as? [String: Any], let inner = dict["data"] { return parseWireData(inner) }
+    return nil
+}
+
+private func parseTerminalStateFromReason(_ raw: Any?) -> AirDropTerminalState? {
+    if let s = raw as? String {
+        let lower = s.lowercased()
+        if lower.contains("declin") { return .declined }
+        if lower.contains("cancel") { return .cancelled }
+        return nil
+    }
+    if let dict = raw as? [String: Any] {
+        for (k, v) in dict {
+            let lower = k.lowercased()
+            if lower.contains("declin") { return .declined }
+            if lower.contains("cancel") { return .cancelled }
+            if let nested = parseTerminalStateFromReason(v) { return nested }
+        }
+    }
+    return nil
+}
+
+private func parseTerminalState(from state: [String: Any]) -> AirDropTerminalState? {
+    if state["declined"] != nil || state["askDeclined"] != nil || state["userDeclined"] != nil {
+        return .declined
+    }
+    if state["cancelled"] != nil || state["canceled"] != nil
+        || state["userCancelled"] != nil || state["userCanceled"] != nil {
+        return .cancelled
+    }
+    if let fail = state["transferFailed"] {
+        if let dict = fail as? [String: Any] {
+            for key in ["reason", "failureReason", "cancelReason", "error"] {
+                if let resolved = parseTerminalStateFromReason(dict[key]) { return resolved }
+            }
+            if let resolved = parseTerminalStateFromReason(dict) { return resolved }
+        }
+        return .failed
+    }
     return nil
 }
 
@@ -185,7 +366,14 @@ private func parseReceiveTransfer(keyID: String?, dict: [String: Any]) -> AirDro
         computer: ask?["senderComputerName"] as? String,
         first: ask?["senderFirstName"] as? String
     )
-    let placeholderURLs = parseWireURLs((dict["fileInfo"] as? [String: Any])?["placeholderURLs"])
+    let senderIsMe = (ask?["senderIsMe"] as? Bool) ?? (dict["senderIsMe"] as? Bool) ?? false
+    let itemsDescription = trimmedNonEmpty((ask?["itemsDescription"] as? String) ?? (dict["itemsDescription"] as? String))
+    let previewData = parseWireData(
+        ask?["previewImage"] ?? ask?["smallPreviewImage"] ?? dict["previewImage"] ?? dict["smallPreviewImage"]
+    )
+    let fileInfo = dict["fileInfo"] as? [String: Any]
+    let placeholderURLs = parseWireURLs(fileInfo?["placeholderURLs"])
+    let declaredCount = parseWireInt(ask?["itemCount"] ?? fileInfo?["itemCount"]) ?? 1
 
     if let t = state["transferring"] as? [String: Any] {
         let p = parseAirDropProgressField(t["progress"])
@@ -194,32 +382,42 @@ private func parseReceiveTransfer(keyID: String?, dict: [String: Any]) -> AirDro
             id: id, direction: .receiving, phase: .active,
             fraction: p.fraction, completedBytes: p.completedBytes, totalBytes: p.totalBytes,
             peerName: sender, statusDescription: trimmedNonEmpty(t["transferDescription"] as? String),
-            completedURLs: urls
+            completedURLs: urls, senderIsMe: senderIsMe,
+            itemCount: max(urls.count, declaredCount), itemsDescription: itemsDescription,
+            previewImageData: previewData
         )
     }
     if state["autoAccepted"] != nil {
         return AirDropTransferRecord(
             id: id, direction: .receiving, phase: .active,
             fraction: 0, completedBytes: 0, totalBytes: 0,
-            peerName: sender, statusDescription: nil, completedURLs: placeholderURLs
+            peerName: sender, statusDescription: nil, completedURLs: placeholderURLs,
+            senderIsMe: senderIsMe, itemCount: max(placeholderURLs.count, declaredCount),
+            itemsDescription: itemsDescription, previewImageData: previewData
         )
     }
     if let a = state["analyzingFullContent"] as? [String: Any] {
         let frac = min(max(parseWireDouble(a["progress"]) ?? 0, 0), 1)
         let urls = parseWireURLs(a["transferredURLs"])
+        let resolvedURLs = urls.isEmpty ? placeholderURLs : urls
         return AirDropTransferRecord(
             id: id, direction: .receiving, phase: .active,
             fraction: frac, completedBytes: 0, totalBytes: 0,
-            peerName: sender, statusDescription: nil, completedURLs: urls.isEmpty ? placeholderURLs : urls
+            peerName: sender, statusDescription: nil, completedURLs: resolvedURLs,
+            senderIsMe: senderIsMe, itemCount: max(resolvedURLs.count, declaredCount),
+            itemsDescription: itemsDescription, previewImageData: previewData
         )
     }
-    if let imp = state["importing"] as? [String: Any] {
+    if let imp = (state["importing"] as? [String: Any]) ?? (state["saving"] as? [String: Any]) {
         let frac = min(max(parseWireDouble(imp["progress"]) ?? 0, 0), 1)
         let urls = parseWireURLs(imp["transferredURLs"])
+        let resolvedURLs = urls.isEmpty ? placeholderURLs : urls
         return AirDropTransferRecord(
             id: id, direction: .receiving, phase: .active,
             fraction: frac, completedBytes: 0, totalBytes: 0,
-            peerName: sender, statusDescription: nil, completedURLs: urls.isEmpty ? placeholderURLs : urls
+            peerName: sender, statusDescription: nil, completedURLs: resolvedURLs,
+            isSaving: true, senderIsMe: senderIsMe, itemCount: max(resolvedURLs.count, declaredCount),
+            itemsDescription: itemsDescription, previewImageData: previewData
         )
     }
     for finishedKey in ["waitingForOpenResponse", "waitingForOpenDestinationResponse", "opening", "completedSuccessfully"] {
@@ -233,15 +431,20 @@ private func parseReceiveTransfer(keyID: String?, dict: [String: Any]) -> AirDro
             return AirDropTransferRecord(
                 id: id, direction: .receiving, phase: .finished,
                 fraction: 1, completedBytes: 0, totalBytes: 0,
-                peerName: sender, statusDescription: nil, completedURLs: urls
+                peerName: sender, statusDescription: nil, completedURLs: urls,
+                senderIsMe: senderIsMe, itemCount: max(urls.count, declaredCount),
+                itemsDescription: itemsDescription, previewImageData: previewData
             )
         }
     }
-    if state["transferFailed"] != nil {
+    if let terminal = parseTerminalState(from: state) {
         return AirDropTransferRecord(
             id: id, direction: .receiving, phase: .failed,
             fraction: 0, completedBytes: 0, totalBytes: 0,
-            peerName: sender, statusDescription: nil, completedURLs: []
+            peerName: sender, statusDescription: nil, completedURLs: [],
+            terminalState: terminal, senderIsMe: senderIsMe,
+            itemCount: max(placeholderURLs.count, declaredCount),
+            itemsDescription: itemsDescription, previewImageData: previewData
         )
     }
     // Pre-accept states (created, waitingForAskResponse, analyizingPreview, etc.) stay off the island.
@@ -275,6 +478,15 @@ private func parseSendTransfer(keyID: String?, dict: [String: Any]) -> AirDropTr
             peerName: receiver, statusDescription: nil, completedURLs: []
         )
     }
+    if let imp = (state["importing"] as? [String: Any]) ?? (state["saving"] as? [String: Any]) {
+        let frac = min(max(parseWireDouble(imp["progress"]) ?? 0, 0), 1)
+        return AirDropTransferRecord(
+            id: id, direction: .sending, phase: .active,
+            fraction: frac, completedBytes: 0, totalBytes: 0,
+            peerName: receiver, statusDescription: nil, completedURLs: [],
+            isSaving: true
+        )
+    }
     if state["created"] != nil || state["waitingForAskResponse"] != nil
         || state["waitingForPin"] != nil || state["pinFailure"] != nil {
         return AirDropTransferRecord(
@@ -290,11 +502,12 @@ private func parseSendTransfer(keyID: String?, dict: [String: Any]) -> AirDropTr
             peerName: receiver, statusDescription: nil, completedURLs: []
         )
     }
-    if state["transferFailed"] != nil {
+    if let terminal = parseTerminalState(from: state) {
         return AirDropTransferRecord(
             id: id, direction: .sending, phase: .failed,
             fraction: 0, completedBytes: 0, totalBytes: 0,
-            peerName: receiver, statusDescription: nil, completedURLs: []
+            peerName: receiver, statusDescription: nil, completedURLs: [],
+            terminalState: terminal
         )
     }
     return nil
@@ -337,8 +550,20 @@ struct AirDropSnapshotTracker {
     mutating func nextReceive() -> AirDropProgress? {
         guard activeIDs.isEmpty, !pendingReceives.isEmpty else { return nil }
         let receive = pendingReceives.removeFirst()
-        return AirDropProgress(fraction: 1, itemCount: 1, isFinished: true, peerName: receive.peerName,
-                               receivedFile: receive.completedURLs.last(where: { $0.isFileURL }))
+        let file = receive.completedURLs.last(where: { $0.isFileURL })
+        let preview = airDropPreviewImage(previewData: receive.previewImageData, receivedFile: file)
+        return AirDropProgress(
+            fraction: 1,
+            itemCount: 1,
+            isFinished: true,
+            direction: .receiving,
+            peerName: receive.peerName,
+            receivedFile: file,
+            previewImage: preview,
+            senderIsMe: receive.senderIsMe,
+            receivedItemCount: max(receive.completedURLs.count, receive.itemCount, 1),
+            itemsDescription: receive.itemsDescription
+        )
     }
 
     mutating func apply(_ snapshot: AirDropTransfersSnapshot) -> Output {
@@ -378,6 +603,7 @@ struct AirDropSnapshotTracker {
             let receiveRecords = active.filter { $0.direction == .receiving }
             let sender = receiveRecords.compactMap(\.peerName).first
             let file = receiveRecords.flatMap(\.completedURLs).last
+            let allSaving = active.allSatisfy(\.isSaving)
             return Output(
                 progress: AirDropProgress(
                     fraction: fraction,
@@ -385,7 +611,9 @@ struct AirDropSnapshotTracker {
                     isFinished: false,
                     direction: primary.direction,
                     peerName: primary.peerName,
-                    statusDescription: primary.statusDescription
+                    statusDescription: primary.statusDescription,
+                    isSaving: allSaving,
+                    transfers: active.map { $0.asTransferRow() }
                 ),
                 lastFile: file,
                 lastSender: sender,
@@ -407,7 +635,30 @@ struct AirDropSnapshotTracker {
                           emittedReceiveFinish: false, sawReceiveFailure: sawReceiveFail, shouldEmit: true)
         }
 
-        if hadActive || !newlyFailed.isEmpty {
+        if let failed = newlyFailed.first {
+            let terminal = failed.terminalState ?? .failed
+            let progress = AirDropProgress(
+                fraction: 0,
+                itemCount: newlyFailed.count,
+                isFinished: false,
+                direction: failed.direction,
+                peerName: failed.peerName,
+                statusDescription: failed.statusDescription,
+                terminalState: terminal,
+                transfers: newlyFailed.map { $0.asTransferRow() }
+            )
+            return Output(
+                progress: progress,
+                lastFile: nil,
+                lastSender: failed.peerName,
+                activeTransferIDs: [],
+                emittedReceiveFinish: false,
+                sawReceiveFailure: sawReceiveFail,
+                shouldEmit: true
+            )
+        }
+
+        if hadActive {
             return Output(
                 progress: nil,
                 lastFile: nil,
@@ -695,6 +946,10 @@ final class AirDropTransfersXPCClient: @unchecked Sendable {
 /// Fallback/supplement: `Progress.addSubscriber(forFileURL: ~/Downloads)` (receiving files only).
 final class AirDropMonitor: @unchecked Sendable {   // state touched on the main queue only
     var onChange: ((AirDropProgress?) -> Void)?
+    /// Optional hook for tests to observe per-ID cancellations without live sharingd side effects.
+    var onCancelTransferID: ((String) -> Void)?
+    /// Retention window for terminal .cancelled / .failed / .declined state before clearing to nil [I].
+    var terminalRetentionDuration: TimeInterval = 2.5
     /// Last incoming sender display name resolved from `SFAirDropReceive.AskRequest`.
     private(set) var lastSender: String?
     private var items: [ObjectIdentifier: (Progress, NSKeyValueObservation)] = [:]
@@ -703,6 +958,7 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     private var tracker = AirDropSnapshotTracker()
     private var xpcActiveIDs: [String] = []
     private var xpcReceiveEnded = false
+    private var terminalDismissWork: DispatchWorkItem?
 
     init?(observeSystem: Bool = true) {
         guard observeSystem else { return }
@@ -724,6 +980,7 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     }
 
     deinit {
+        terminalDismissWork?.cancel()
         subscriber.map(Progress.removeSubscriber)
         xpcClient?.stop()
     }
@@ -731,6 +988,8 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     func clearSession() {
         // UI dismissal can be synchronous inside onChange. Only the proxy lifecycle
         // may consume the XPC terminal markers, not dismissal of the visible card.
+        terminalDismissWork?.cancel()
+        terminalDismissWork = nil
         lastSender = nil
     }
 
@@ -741,8 +1000,40 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     func cancel() {
         items.values.forEach { $0.0.cancel() }
         for id in xpcActiveIDs {
-            xpcClient?.cancelTransfer(id: id)
+            cancel(transferID: id)
         }
+    }
+
+    /// Cancels a single active transfer by expanded row index (keeping concurrent transfers alive).
+    @discardableResult
+    func cancel(at index: Int) -> Bool {
+        if index >= 0 && index < xpcActiveIDs.count {
+            cancel(transferID: xpcActiveIDs[index])
+            return true
+        }
+        if xpcActiveIDs.isEmpty && index == 0 && !items.isEmpty {
+            items.values.forEach { $0.0.cancel() }
+            return true
+        }
+        return false
+    }
+
+    func cancel(transferID id: String) {
+        onCancelTransferID?(id)
+        xpcClient?.cancelTransfer(id: id)
+    }
+
+    private func emitTerminalFailure(_ state: AirDropProgress) {
+        terminalDismissWork?.cancel()
+        onChange?(state)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.terminalDismissWork = nil
+            self.lastSender = nil
+            self.onChange?(nil)
+        }
+        terminalDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(terminalRetentionDuration, 0), execute: work)
     }
 
     private func startTransfersMonitor() {
@@ -764,6 +1055,12 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
         if out.shouldEmit { lastSender = out.lastSender }
         if out.emittedReceiveFinish || out.sawReceiveFailure { xpcReceiveEnded = true }
         guard out.shouldEmit else { return }
+        if let progress = out.progress, progress.terminalState != nil {
+            emitTerminalFailure(progress)
+            return
+        }
+        terminalDismissWork?.cancel()
+        terminalDismissWork = nil
         onChange?(out.progress)
     }
 
@@ -784,11 +1081,23 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
         guard items.removeValue(forKey: ObjectIdentifier(p)) != nil, shouldReportProxy else { return }
         if items.isEmpty {   // the last item is in (or was cancelled)
             if var end = airDropEnd(cancelled: p.isCancelled) {
-                end.receivedFile = Self.receivedFile(p.userInfo)
+                terminalDismissWork?.cancel()
+                terminalDismissWork = nil
+                let file = Self.receivedFile(p.userInfo)
+                end.receivedFile = file
+                end.previewImage = airDropPreviewImage(previewData: nil, receivedFile: file)
                 end.peerName = lastSender
                 onChange?(end)
             } else {
-                onChange?(nil)
+                let cancelled = AirDropProgress(
+                    fraction: 0,
+                    itemCount: 1,
+                    isFinished: false,
+                    direction: .receiving,
+                    peerName: lastSender,
+                    terminalState: .cancelled
+                )
+                emitTerminalFailure(cancelled)
             }
         } else {
             reportNSProgress()
@@ -802,6 +1111,8 @@ final class AirDropMonitor: @unchecked Sendable {   // state touched on the main
     private func reportNSProgress() {
         guard shouldReportProxy,
               var progress = airDropProgress(items.values.map { (completed: $0.0.completedUnitCount, total: $0.0.totalUnitCount) }) else { return }
+        terminalDismissWork?.cancel()
+        terminalDismissWork = nil
         progress.peerName = lastSender
         onChange?(progress)
     }

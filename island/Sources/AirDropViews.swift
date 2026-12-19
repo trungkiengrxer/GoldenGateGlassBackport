@@ -2,7 +2,38 @@
 // airdrop-progress.ca package redrawn in SwiftUI (the package is not on 26.6 and is not copied).
 // Values and addresses: docs/RE-27-BEHAVIOR.md section 21. [V] read from the binary, [I] inferred, [?] unknown.
 import AppKit
+import Combine
 import SwiftUI
+
+enum AirDropRingState: Equatable {
+    case compact
+    case compactSaving
+    case compactDone
+    case zoom
+    case zoomSaving
+    case zoomPress
+    case zoomDone
+}
+
+enum AirDropReadyButton: Equatable {
+    case showInFinder
+    case open
+}
+
+final class AirDropInteractionModel: ObservableObject {
+    @Published var pressedRingIndex: Int?
+    @Published var pressedReadyButton: AirDropReadyButton?
+
+    init(pressedRingIndex: Int? = nil, pressedReadyButton: AirDropReadyButton? = nil) {
+        self.pressedRingIndex = pressedRingIndex
+        self.pressedReadyButton = pressedReadyButton
+    }
+
+    func reset() {
+        pressedRingIndex = nil
+        pressedReadyButton = nil
+    }
+}
 
 enum AirDropMetrics {
     /// AirDropSymbolSystemApertureIcon: Image(_internalSystemName: "airdrop") (0x10008e118), private on 26.6 [V].
@@ -26,6 +57,19 @@ enum AirDropMetrics {
     static func strokeStart(_ fraction: Double) -> Double { max(0.999 - max(fraction, 0.01), 0) }
     /// currentMicaState (0x1000a128c): "compact-done" when fractionCompleted >= 1 (0x1000a1448), else "compact".
     static func isDone(_ p: AirDropProgress) -> Bool { p.fraction >= 1 }
+    /// Maps progress + presentation + press state to 27.3 airdrop-progress.ca Mica states (0x1000a128c) [V].
+    static func ringState(for p: AirDropProgress, expanded: Bool, isPressed: Bool = false) -> AirDropRingState {
+        if p.isSaving && !p.isFinished {
+            return expanded ? .zoomSaving : .compactSaving
+        }
+        if isDone(p) {
+            return expanded ? .zoomDone : .compactDone
+        }
+        if expanded && isPressed {
+            return .zoomPress
+        }
+        return expanded ? .zoom : .compact
+    }
     /// Path centre line is a circle of radius about 21.9 of 50 [V numbers, I circle fit].
     static let diameterRatio = 0.876
     /// lineWidth 15.6, compact-done 10.6, times 0.366, over 50.
@@ -56,6 +100,18 @@ enum AirDropMetrics {
     static let checkBlurRatio = 37.5 * 0.175 * 2.405 / 3 / 50
     /// zoom-done: `stop button` opacity 1 -> 0 and gaussianBlur 0 -> 25 in the 150 layer scaled 1/3, on stateSpring [V].
     static let stopBlurRatio = 25.0 / 3 / 50
+    /// zoom-press (airdrop-progress.ca/main.caml) [V]: progress layer scale 2.596 -> 2.186 (opacity 0.5);
+    /// stop button scale 1.05 -> 0.75 (opacity 0.357).
+    static let zoomProgressBaseScale: CGFloat = 2.596
+    static let zoomPressProgressScale: CGFloat = 2.186
+    static let zoomPressProgressRelativeScale: CGFloat = zoomPressProgressScale / zoomProgressBaseScale
+    static let zoomPressProgressOpacity: Double = 0.5
+    static let zoomStopBaseScale: CGFloat = 1.05
+    static let zoomPressStopScale: CGFloat = 0.75
+    static let zoomPressStopRelativeScale: CGFloat = zoomPressStopScale / zoomStopBaseScale
+    static let zoomPressStopOpacity: Double = 0.357
+    /// Saving spinner arc fraction for compact-saving / zoom-saving [I].
+    static let savingArcFraction: Double = 0.28
 
     // MARK: Count overlay (AirDropSystemApertureProgress body 0x10009fb88) [V]
 
@@ -68,8 +124,22 @@ enum AirDropMetrics {
 
     // MARK: Expanded rows (RE-27-BEHAVIOR 21.2.1 - 21.2.4)
 
-    /// 0x1000891b8: 274 unless a single transfer failed (234); both rows here are 274 [V].
+    /// 0x1000891b8: 274 unless a single transfer failed (234) [V].
     static let expandedWidth: CGFloat = 274
+    static let cancelledFailedWidth: CGFloat = 234
+    /// Retention window for terminal .cancelled / .failed / .declined card before auto-dismiss [I].
+    static let cancelledFailedDuration: TimeInterval = 2.5
+    static let dividerHeight: CGFloat = 1
+    static let dividerHorizontalPadding: CGFloat = 16
+
+    static func terminalTitle(_ state: AirDropTerminalState, language: String = BannerMetrics.language) -> String {
+        let vi = language.hasPrefix("vi")
+        switch state {
+        case .cancelled: return vi ? "Đã hủy" : "Cancelled"
+        case .failed:    return vi ? "Thất bại" : "Failed"
+        case .declined:  return vi ? "Đã từ chối" : "Declined"
+        }
+    }
 
     /// zoom (expanded, in flight): line 13.1, zoom-done 7.7, times 0.366, over 50 (main.caml) [V numbers, I conversion].
     static func zoomLineRatio(done: Bool) -> Double { (done ? 7.7 : 13.1) * 0.366036 / 50 }
@@ -101,6 +171,8 @@ enum AirDropMetrics {
     static let readyContentSpacing: CGFloat = 8
     static let readyButtonSpacing: CGFloat = 8
     static let readyIconSize = CGSize(width: 32, height: 27)
+    static let readyPreviewSize: CGFloat = 70          // AirDropUI 0x10004b978..0x10004bb00 [V]
+    static let readyPreviewCornerRadius: CGFloat = 10  // [I]
     static let readyForOpenDuration = 7.0
     static let sendCompletedDuration = 1.5
 
@@ -116,55 +188,161 @@ enum AirDropMetrics {
     /// (0x222b37de0, 0x222b44820), Capsule(.continuous) sRGB gray 0.302 (0x222b36c04), white label, pressed 0.8 (0x222b37050).
     static let openButtonInsets = EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
     static let openButtonFillPadding: CGFloat = 10
+    /// HStack { Spacer(); label.fixedSize(); Spacer() }.padding(10) adds 2*10 padding + 2*8 default HStack spacing = 36 pt.
+    static let openButtonFillOverhead: CGFloat = 2 * openButtonFillPadding + 16
     static let openButtonMinScale: CGFloat = 0.7
     static let openButtonGray = 0.302
     static let openButtonPressedOpacity = 0.8
     static var openButtonFont: NSFont { .preferredFont(forTextStyle: .body) }
+    static func buttonLabelSize(_ title: String) -> CGSize {
+        let t = (title as NSString).size(withAttributes: [.font: openButtonFont])
+        return CGSize(width: ceil(t.width), height: ceil(t.height))
+    }
     /// Natural hugging button size at 1x (label rounded up to whole points plus hugging padding).
+    static func buttonSize(title: String) -> CGSize {
+        let t = buttonLabelSize(title)
+        return CGSize(width: t.width + openButtonInsets.leading + openButtonInsets.trailing,
+                      height: t.height + openButtonInsets.top + openButtonInsets.bottom)
+    }
     static func openButtonSize(language: String = BannerMetrics.language) -> CGSize {
-        let t = (openTitle(language: language) as NSString).size(withAttributes: [.font: openButtonFont])
-        let w = ceil(t.width), h = ceil(t.height)
-        return CGSize(width: w + openButtonInsets.leading + openButtonInsets.trailing,
-                      height: h + openButtonInsets.top + openButtonInsets.bottom)
+        buttonSize(title: openTitle(language: language))
     }
     /// Cancel hit rect, top-left origin. Only expanded AirDropSystemApertureProgress wraps Button(action: cancel)
     /// (0x10009fe2c); compact trailing (0x1000a0164) has no Button. When LowersBelowObstructionLayout lowers the
     /// content row by shift = max(size.height - contentHeight, 0), the 38 pt ring moves down by the same shift.
-    static func expandedRingFrame(in size: CGSize, contentHeight: CGFloat? = nil) -> CGRect {
+    static func expandedRingFrame(in size: CGSize, contentHeight: CGFloat? = nil,
+                                  isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> CGRect {
         let baseHeight = contentHeight ?? size.height
         let shift = max(size.height - baseHeight, 0)
-        return CGRect(x: size.width - progressInsets.trailing - expandedRingSize,
-                      y: shift + (baseHeight - expandedRingSize) / 2,
+        let x = isRTL ? progressInsets.trailing : size.width - progressInsets.trailing - expandedRingSize
+        return CGRect(x: x, y: shift + (baseHeight - expandedRingSize) / 2,
                       width: expandedRingSize, height: expandedRingSize)
     }
 
+    /// Per-row cancel ring hit rects for multi-transfer stacked rows (0x10008a650..0x10008b640), top-left origin.
+    static func expandedRingFrames(in size: CGSize, rowCount: Int, contentHeight: CGFloat? = nil,
+                                   isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> [CGRect] {
+        guard rowCount > 0 else { return [] }
+        if rowCount == 1 {
+            return [expandedRingFrame(in: size, contentHeight: contentHeight, isRTL: isRTL)]
+        }
+        let baseHeight = contentHeight ?? size.height
+        let shift = max(size.height - baseHeight, 0)
+        let totalDividerHeight = CGFloat(rowCount - 1) * dividerHeight
+        let rowHeight = max((baseHeight - totalDividerHeight) / CGFloat(rowCount), 0)
+        let x = isRTL ? progressInsets.trailing : size.width - progressInsets.trailing - expandedRingSize
+        return (0..<rowCount).map { i in
+            let rowMinY = shift + CGFloat(i) * (rowHeight + dividerHeight)
+            return CGRect(x: x, y: rowMinY + (rowHeight - expandedRingSize) / 2,
+                          width: expandedRingSize, height: expandedRingSize)
+        }
+    }
+
+    /// Returns the row index whose cancel ring contains `point`, or nil when outside all rings.
+    static func expandedRingIndex(at point: CGPoint, in size: CGSize, rowCount: Int, contentHeight: CGFloat? = nil,
+                                  isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> Int? {
+        expandedRingFrames(in: size, rowCount: rowCount, contentHeight: contentHeight, isRTL: isRTL)
+            .firstIndex { $0.contains(point) }
+    }
+
     /// Bottom action button rects, top-left origin. In 27.3 Jindo ReadyForOpen, ViewThatFits(.horizontal) prefers
-    /// .fillingFullSize spanning the inner width (size.width - 2 * readyPadding) at the bottom of VStack(16).padding(16).
-    static func openButtonFrame(in size: CGSize, language: String = BannerMetrics.language) -> CGRect {
-        readyButtonFrames(in: size, hasShowInFinder: false, language: language).open
+    /// .fillingFullSize spanning the inner width (size.width - 2 * readyPadding) and falls back to .hugging when
+    /// ideal filling widths overflow innerW (0x100052cc4, 0x100053438).
+    static func openButtonFrame(in size: CGSize, language: String = BannerMetrics.language,
+                                isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)) -> CGRect {
+        readyButtonFrames(in: size, hasShowInFinder: false, language: language, isRTL: isRTL).open
     }
 
     static func readyButtonFrames(in size: CGSize, hasShowInFinder: Bool = true,
-                                  language: String = BannerMetrics.language) -> (showInFinder: CGRect?, open: CGRect) {
-        let b = openButtonSize(language: language)
+                                  language: String = BannerMetrics.language,
+                                  isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft),
+                                  showInFinderTitle customShowTitle: String? = nil,
+                                  openTitle customOpenTitle: String? = nil) -> (showInFinder: CGRect?, open: CGRect) {
+        let openText = customOpenTitle ?? openTitle(language: language)
+        let openLabel = buttonLabelSize(openText)
+        let h = openLabel.height + openButtonInsets.top + openButtonInsets.bottom
         let innerW = max(size.width - 2 * readyPadding, 0)
-        let y = size.height - readyPadding - b.height
+        let y = size.height - readyPadding - h
         guard hasShowInFinder else {
-            return (nil, CGRect(x: readyPadding, y: y, width: innerW, height: b.height))
+            let fOpen = openLabel.width + openButtonFillOverhead
+            let w = fOpen <= innerW ? innerW : min(openLabel.width + openButtonInsets.leading + openButtonInsets.trailing, innerW)
+            var rect = CGRect(x: readyPadding, y: y, width: w, height: h)
+            if isRTL { rect.origin.x = size.width - rect.maxX }
+            return (nil, rect)
         }
-        let half = max((innerW - readyButtonSpacing) / 2, 0)
-        let showRect = CGRect(x: readyPadding, y: y, width: half, height: b.height)
-        let openRect = CGRect(x: readyPadding + half + readyButtonSpacing, y: y, width: half, height: b.height)
+        let showText = customShowTitle ?? showInFinderTitle(language: language)
+        let showLabel = buttonLabelSize(showText)
+        let available = max(innerW - readyButtonSpacing, 0)
+        let fShow = showLabel.width + openButtonFillOverhead
+        let fOpen = openLabel.width + openButtonFillOverhead
+        let showW: CGFloat
+        let openW: CGFloat
+        if fShow + fOpen <= available {
+            // ViewThatFits picks .fillingFullSize: HStack distributes equally unless one button's minimum exceeds half.
+            let half = available / 2
+            if fShow > half {
+                showW = fShow
+                openW = max(available - fShow, 0)
+            } else if fOpen > half {
+                openW = fOpen
+                showW = max(available - fOpen, 0)
+            } else {
+                showW = half
+                openW = max(available - half, 0)
+            }
+        } else {
+            // ViewThatFits falls back to .hugging: measure real hugging button widths.
+            let hShow = showLabel.width + openButtonInsets.leading + openButtonInsets.trailing
+            let hOpen = openLabel.width + openButtonInsets.leading + openButtonInsets.trailing
+            if hShow + hOpen <= available {
+                showW = hShow
+                openW = hOpen
+            } else if hOpen <= available / 2 {
+                openW = hOpen
+                showW = max(available - openW, 0)
+            } else if hShow <= available / 2 {
+                showW = hShow
+                openW = max(available - showW, 0)
+            } else {
+                let total = max(hShow + hOpen, 1)
+                showW = available * (hShow / total)
+                openW = max(available - showW, 0)
+            }
+        }
+        var showRect = CGRect(x: readyPadding, y: y, width: showW, height: h)
+        var openRect = CGRect(x: readyPadding + showW + readyButtonSpacing, y: y, width: openW, height: h)
+        if isRTL {
+            showRect.origin.x = size.width - showRect.maxX
+            openRect.origin.x = size.width - openRect.maxX
+        }
         return (showRect, openRect)
     }
 
-    /// Heights follow the content (27.3 sets no fixed height, 21.2): measured, width fixed at 274.
-    @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?, obstruction: CGRect = .zero) -> CGSize {
-        NSHostingView(rootView: AirDropExpandedProgress(progress: progress, subtitle: subtitle, obstruction: obstruction)).fittingSize
+    /// Heights follow the content (27.3 sets no fixed height, 21.2): measured, width fixed at 274 (or 234 for single failed).
+    @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?, obstruction: CGRect = .zero,
+                                                language: String = BannerMetrics.language) -> CGSize {
+        NSHostingView(rootView: AirDropExpandedProgress(
+            progress: progress, subtitle: subtitle, obstruction: obstruction, language: language
+        )).fittingSize
     }
-    @MainActor static func expandedReadyForOpenSize(title: String, subtitle: String, hasShowInFinder: Bool = false) -> CGSize {
+    @MainActor static func cancelledFailedSize(terminalState: AirDropTerminalState, subtitle: String? = nil,
+                                               obstruction: CGRect = .zero,
+                                               language: String = BannerMetrics.language) -> CGSize {
+        NSHostingView(rootView: AirDropCancelledFailedView(
+            terminalState: terminalState, subtitle: subtitle, obstruction: obstruction, language: language
+        )).fittingSize
+    }
+    @MainActor static func expandedReadyForOpenSize(title: String, subtitle: String, hasShowInFinder: Bool = false,
+                                                    previewImage: NSImage? = nil, isLocked: Bool = false,
+                                                    language: String = BannerMetrics.language,
+                                                    showInFinderTitle: String? = nil,
+                                                    openTitle: String? = nil) -> CGSize {
         NSHostingView(rootView: AirDropExpandedReadyForOpen(
             title: title, subtitle: subtitle,
+            previewImage: previewImage, isLocked: isLocked,
+            language: language,
+            showInFinderTitle: showInFinderTitle,
+            openTitle: openTitle,
             onShowInFinder: hasShowInFinder ? {} : nil, onOpen: {}
         )).fittingSize
     }
@@ -236,26 +414,37 @@ struct AirDropCompactLeading: View {
     }
 }
 
-/// The airdrop-progress package: track, fill (clockwise from 12 o'clock [I]) and, when done, the check. `expanded`
-/// selects the zoom states (thinner ring, stop square while in flight) instead of compact.
+/// The airdrop-progress package: track, fill (clockwise from 12 o'clock [I]), saving spinner, and when done, the check.
+/// `expanded` selects the zoom states (thinner ring, stop square while in flight, zoom-press when pressed) instead of compact.
 struct AirDropRing: View {
     var progress: AirDropProgress
     var size: CGFloat = AirDropMetrics.ringSize
     var expanded = false
+    var isPressed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var savingRotation: Double = 0
     private typealias M = AirDropMetrics
     var body: some View {
-        let s = size, done = M.isDone(progress)
+        let s = size
+        let state = M.ringState(for: progress, expanded: expanded, isPressed: isPressed)
+        let done = (state == .compactDone || state == .zoomDone)
+        let saving = (state == .compactSaving || state == .zoomSaving)
+        let pressed = (state == .zoomPress)
         let line = s * (expanded ? M.zoomLineRatio(done: done) : M.lineRatio(done: done))
-        let fill = 1 - M.strokeStart(progress.fraction)
+        let fill = saving ? M.savingArcFraction : (1 - M.strokeStart(progress.fraction))
         ZStack {
             Circle().stroke(rgb(M.trackRGB), lineWidth: line)
             Circle().trim(from: 0, to: fill)
                 .stroke(rgb(M.fillRGB(done: done)), style: StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round))
-                .rotationEffect(.degrees(-90))
+                .rotationEffect(.degrees(saving ? (savingRotation - 90) : -90))
         }
         .frame(width: s * M.diameterRatio, height: s * M.diameterRatio)
+        .scaleEffect(pressed ? M.zoomPressProgressRelativeScale : 1)
+        .opacity(pressed ? M.zoomPressProgressOpacity : 1)
         .frame(width: s, height: s)
-        .animation(M.stateSpring, value: done)
+        .animation(M.stateSpring, value: state)
+        .onAppear { startSavingSpinIfNeeded(saving: saving) }
+        .onChange(of: saving) { _, isSaving in startSavingSpinIfNeeded(saving: isSaving) }
         .overlay {
             // check: strokeEnd 0 -> 1, blur -> 0, blue -> white, line 25.4 -> final on stateSpring; scale on checkSpring.
             let doneLine = expanded ? M.zoomCheckLineRatio : M.checkLineRatio
@@ -276,26 +465,39 @@ struct AirDropRing: View {
                 RoundedRectangle(cornerRadius: s * M.stopCornerRatio, style: .continuous)
                     .fill(rgb(M.stopRGB))
                     .frame(width: s * M.stopSideRatio, height: s * M.stopSideRatio)
+                    .scaleEffect(pressed ? M.zoomPressStopRelativeScale : 1)
                     .blur(radius: done ? s * M.stopBlurRatio : 0)
-                    .opacity(done ? 0 : 1)
-                    .animation(M.stateSpring, value: done)
+                    .opacity((done || saving) ? 0 : (pressed ? M.zoomPressStopOpacity : 1))
+                    .animation(M.stateSpring, value: state)
             }
+        }
+    }
+
+    private func startSavingSpinIfNeeded(saving: Bool) {
+        guard saving, !reduceMotion else {
+            savingRotation = 0
+            return
+        }
+        savingRotation = 0
+        withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+            savingRotation = 360
         }
     }
 }
 
 /// AirDropSystemApertureProgress: ring plus the count. 27.3 wraps it in Button(action: cancel) with PlainButtonStyle
-/// [V]; here the Button exists only when the owner passes onCancel. The press look (PressActionsModifier) [?].
+/// [V]; here the Button exists only when the owner passes onCancel.
 private struct AirDropProgressIcon: View {
     var progress: AirDropProgress
     var size: CGFloat
     var expanded: Bool
+    var isPressed: Bool = false
     var onCancel: (() -> Void)?
     var body: some View {
         if let onCancel { Button(action: onCancel) { icon }.buttonStyle(.plain) } else { icon }
     }
     private var icon: some View {
-        AirDropRing(progress: progress, size: size, expanded: expanded)
+        AirDropRing(progress: progress, size: size, expanded: expanded, isPressed: isPressed)
             .overlay {
                 if AirDropMetrics.showsCount(progress) {
                     Text(AirDropMetrics.countText(progress.itemCount))
@@ -365,40 +567,198 @@ private struct ObstructionClearingTitleGuide: ViewModifier {
 
 /// AirDropProgressView hosted in the island (21.2.1): "AirDrop" in callout bold tight, the progress line in subheadline
 /// tight, the 38 pt ring in the zoom states, lowered below the camera obstruction via LowersBelowObstructionLayout.
+/// Concurrent transfers render stacked rows separated by Divider().padding(.horizontal, 16) (0x10008a650..0x10008b640).
 struct AirDropExpandedProgress: View {
     var progress: AirDropProgress
     var subtitle: String?
     /// Tapping the expanded ring (stop square while in flight) cancels in 27.3 (0x10009fe2c); nil keeps it passive.
     var onCancel: (() -> Void)? = nil
+    var onCancelIndex: ((Int) -> Void)? = nil
     var obstruction: CGRect = .zero
+    var language: String = BannerMetrics.language
+    @ObservedObject private var interaction: AirDropInteractionModel
     private typealias M = AirDropMetrics
+
+    init(
+        progress: AirDropProgress,
+        subtitle: String?,
+        onCancel: (() -> Void)? = nil,
+        onCancelIndex: ((Int) -> Void)? = nil,
+        obstruction: CGRect = .zero,
+        language: String = BannerMetrics.language,
+        interaction: AirDropInteractionModel = AirDropInteractionModel()
+    ) {
+        self.progress = progress
+        self.subtitle = subtitle
+        self.onCancel = onCancel
+        self.onCancelIndex = onCancelIndex
+        self.obstruction = obstruction
+        self.language = language
+        self._interaction = ObservedObject(wrappedValue: interaction)
+    }
+
+    var body: some View {
+        AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY) {
+            if progress.transfers.count > 1 {
+                VStack(alignment: .center, spacing: 0) {
+                    ForEach(Array(progress.transfers.enumerated()), id: \.offset) { index, row in
+                        if index > 0 {
+                            Divider().padding(.horizontal, M.dividerHorizontalPadding)
+                        }
+                        transferRow(
+                            progress: AirDropProgress(
+                                fraction: row.fraction,
+                                itemCount: 1,
+                                isFinished: row.isFinished,
+                                direction: row.direction,
+                                peerName: row.peerName,
+                                statusDescription: row.statusDescription,
+                                terminalState: row.terminalState,
+                                isSaving: row.isSaving
+                            ),
+                            subtitle: row.terminalState.map { M.terminalTitle($0, language: language) }
+                                ?? airDropProgressSubtitle(
+                                    direction: row.direction,
+                                    peerName: row.peerName,
+                                    statusDescription: row.statusDescription,
+                                    language: language
+                                ),
+                            index: index,
+                            clearsObstruction: index == 0,
+                            cancelAction: onCancelIndex.map { fn in { fn(index) } } ?? onCancel
+                        )
+                    }
+                }
+                .alignmentGuide(.airDropObstructionBottom) { $0[.bottom] }
+            } else {
+                transferRow(
+                    progress: progress,
+                    subtitle: subtitle,
+                    index: 0,
+                    clearsObstruction: true,
+                    cancelAction: onCancelIndex.map { fn in { fn(0) } } ?? onCancel
+                )
+                .alignmentGuide(.airDropObstructionBottom) { $0[.bottom] }
+            }
+        }
+        .frame(width: M.expandedWidth)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func transferRow(
+        progress: AirDropProgress,
+        subtitle: String?,
+        index: Int,
+        clearsObstruction: Bool,
+        cancelAction: (() -> Void)?
+    ) -> some View {
+        HStack(alignment: .center, spacing: M.progressSpacing) {
+            AirDropDescription(
+                title: M.progressTitle,
+                titleFont: .callout.leading(.tight).bold(),
+                subtitle: subtitle,
+                subtitleFont: .subheadline.leading(.tight),
+                subtitleLineLimit: 2,
+                clearsObstruction: clearsObstruction
+            )
+            AirDropProgressIcon(
+                progress: progress,
+                size: M.expandedRingSize,
+                expanded: true,
+                isPressed: interaction.pressedRingIndex == index,
+                onCancel: cancelAction
+            )
+        }
+        .padding(M.progressInsets)
+        .frame(minHeight: M.progressMinHeight)
+    }
+}
+
+/// AirDropCancelledFailedView hosted in the island (AirDropUI 0x1000a3620, width 234 via 0x1000891b8):
+/// HStack(spacing: 8), padding (11, 16, 11, 11), minHeight 60, lowered below camera obstruction.
+struct AirDropCancelledFailedView: View {
+    var terminalState: AirDropTerminalState
+    var subtitle: String? = nil
+    var obstruction: CGRect = .zero
+    var language: String = BannerMetrics.language
+    private typealias M = AirDropMetrics
+
     var body: some View {
         AirDropLowersBelowObstructionLayout(obstructionMaxY: obstruction.maxY) {
             HStack(alignment: .center, spacing: M.progressSpacing) {
-                AirDropDescription(title: M.progressTitle, titleFont: .callout.leading(.tight).bold(),
-                                   subtitle: subtitle, subtitleFont: .subheadline.leading(.tight), subtitleLineLimit: 2,
-                                   clearsObstruction: true)
-                AirDropProgressIcon(progress: progress, size: M.expandedRingSize, expanded: true, onCancel: onCancel)
+                AirDropDescription(
+                    title: M.progressTitle,
+                    titleFont: .callout.leading(.tight).bold(),
+                    subtitle: resolvedSubtitle,
+                    subtitleFont: .subheadline.leading(.tight),
+                    subtitleLineLimit: 2,
+                    clearsObstruction: true
+                )
+                symbolImage(M.symbol, pointSize: M.iconSize)
+                    .resizable()
+                    .foregroundStyle(Color.white.opacity(0.45))
+                    .frame(width: M.iconSize, height: M.iconSize)
+                    .frame(width: M.expandedRingSize, height: M.expandedRingSize)
             }
             .padding(M.progressInsets)
             .alignmentGuide(.airDropObstructionBottom) { $0[.bottom] }
             .frame(minHeight: M.progressMinHeight)
         }
-        .frame(width: M.expandedWidth)
+        .frame(width: M.cancelledFailedWidth)
         .environment(\.colorScheme, .dark)
+    }
+
+    private var resolvedSubtitle: String {
+        let trimmed = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? M.terminalTitle(terminalState, language: language) : trimmed
     }
 }
 
 /// AirDropModernReadyForOpenView, macOS liveActivitiesUI + isHostedInJindo branch (0x1000497d0..0x10004ca70):
-/// VStack(.leading, 16).padding(16) -> HStack(.top, 12) { VStack(.leading, 8) { icon(32x27); description } }
+/// VStack(.leading, 16).padding(16) -> HStack(.top, 12) { VStack(.leading, 8) { icon(32x27); description }; preview(70x70)? }
 /// -> ViewThatFits(.horizontal) { .fillingFullSize button row; .hugging button row }.
 struct AirDropExpandedReadyForOpen: View {
     var title: String
     var subtitle: String
+    var previewImage: NSImage? = nil
+    var isLocked: Bool = false
+    var language: String = BannerMetrics.language
+    var showInFinderTitle: String? = nil
+    var openTitle: String? = nil
     var onShowInFinder: (() -> Void)? = nil
     var onOpen: () -> Void
+    @ObservedObject private var interaction: AirDropInteractionModel
     private typealias M = AirDropMetrics
+
+    init(
+        title: String,
+        subtitle: String,
+        previewImage: NSImage? = nil,
+        isLocked: Bool = false,
+        language: String = BannerMetrics.language,
+        showInFinderTitle: String? = nil,
+        openTitle: String? = nil,
+        interaction: AirDropInteractionModel = AirDropInteractionModel(),
+        onShowInFinder: (() -> Void)? = nil,
+        onOpen: @escaping () -> Void
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.previewImage = previewImage
+        self.isLocked = isLocked
+        self.language = language
+        self.showInFinderTitle = showInFinderTitle
+        self.openTitle = openTitle
+        self._interaction = ObservedObject(wrappedValue: interaction)
+        self.onShowInFinder = onShowInFinder
+        self.onOpen = onOpen
+    }
+
     var body: some View {
+        let showTitle = showInFinderTitle ?? M.showInFinderTitle(language: language)
+        let openText = openTitle ?? M.openTitle(language: language)
+        let showPressed = interaction.pressedReadyButton == .showInFinder
+        let openPressed = interaction.pressedReadyButton == .open
         VStack(alignment: .leading, spacing: M.readyOuterSpacing) {
             HStack(alignment: .top, spacing: M.readySpacing) {
                 VStack(alignment: .leading, spacing: M.readyContentSpacing) {
@@ -408,26 +768,33 @@ struct AirDropExpandedReadyForOpen: View {
                     AirDropDescription(title: title, titleFont: .headline.leading(.tight), subtitle: subtitle, subtitleFont: .body.leading(.tight), subtitleLineLimit: nil)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if !isLocked, let previewImage {
+                    Image(nsImage: previewImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: M.readyPreviewSize, height: M.readyPreviewSize)
+                        .clipShape(RoundedRectangle(cornerRadius: M.readyPreviewCornerRadius, style: .continuous))
+                }
             }
             if let onShowInFinder {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                        AirDropOpenButton(title: M.showInFinderTitle(), sizing: .fillingFullSize, action: onShowInFinder)
-                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+                        AirDropOpenButton(title: showTitle, sizing: .fillingFullSize, isExternallyPressed: showPressed, action: onShowInFinder)
+                        AirDropOpenButton(title: openText, sizing: .fillingFullSize, isExternallyPressed: openPressed, action: onOpen)
                     }
                     HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                        AirDropOpenButton(title: M.showInFinderTitle(), sizing: .fillingScaled, action: onShowInFinder)
-                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingScaled, action: onOpen)
+                        AirDropOpenButton(title: showTitle, sizing: .hugging, isExternallyPressed: showPressed, action: onShowInFinder)
+                        AirDropOpenButton(title: openText, sizing: .hugging, isExternallyPressed: openPressed, action: onOpen)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingFullSize, action: onOpen)
+                        AirDropOpenButton(title: openText, sizing: .fillingFullSize, isExternallyPressed: openPressed, action: onOpen)
                     }
                     HStack(alignment: .center, spacing: M.readyButtonSpacing) {
-                        AirDropOpenButton(title: M.openTitle(), sizing: .fillingScaled, action: onOpen)
+                        AirDropOpenButton(title: openText, sizing: .hugging, isExternallyPressed: openPressed, action: onOpen)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -439,22 +806,29 @@ struct AirDropExpandedReadyForOpen: View {
     }
 }
 
-enum AirDropButtonSizing { case fillingFullSize, fillingScaled, hugging }
+typealias AirDropReadyView = AirDropExpandedReadyForOpen
+
+enum AirDropButtonSizing { case fillingFullSize, hugging }
 
 struct AirDropOpenButton: View {
     var title: String
     var sizing: AirDropButtonSizing = .hugging
+    var isExternallyPressed: Bool = false
     var action: () -> Void
-    var body: some View { Button(title, action: action).buttonStyle(AirDropOpenButtonStyle(sizing: sizing)) }
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(AirDropOpenButtonStyle(sizing: sizing, isExternallyPressed: isExternallyPressed))
+    }
 }
 
 /// DeviceDiscoveryUI AirDropUIButtonStyle(style: .jindoDefault, labelSizing:) on macOS (21.2.5), modifiers in
 /// the 27.3 order: FontStyleModifier, LabelSizingModifier, BackgroundStyleModifier, foregroundColor, Capsule clip.
 private struct AirDropOpenButtonStyle: ButtonStyle {
     var sizing: AirDropButtonSizing
+    var isExternallyPressed: Bool = false
     private typealias M = AirDropMetrics
     func makeBody(configuration: Configuration) -> some View {
-        let o = configuration.isPressed ? M.openButtonPressedOpacity : 1
+        let o = (configuration.isPressed || isExternallyPressed) ? M.openButtonPressedOpacity : 1
         sizedLabel(configuration.label.font(.body))
             .background(Color(.sRGB, red: M.openButtonGray, green: M.openButtonGray, blue: M.openButtonGray).opacity(o))
             .foregroundColor(Color(.sRGB, red: 1, green: 1, blue: 1).opacity(o))
@@ -465,12 +839,6 @@ private struct AirDropOpenButtonStyle: ButtonStyle {
         case .fillingFullSize:
             HStack { Spacer(); label.fixedSize(); Spacer() }
                 .padding(M.openButtonFillPadding)
-        case .fillingScaled:
-            label
-                .lineLimit(1)
-                .minimumScaleFactor(M.openButtonMinScale)
-                .padding(M.openButtonFillPadding)
-                .frame(maxWidth: .infinity)
         case .hugging:
             label
                 .lineLimit(1)
