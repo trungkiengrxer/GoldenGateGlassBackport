@@ -42,6 +42,7 @@ struct LockScreenTests {
         testSpoofedUnlockAndNewLock()
         testSpaceTracking()
         testCenterHUDHosting()
+        testClearWindowManagerTransform()
 
         print("lockscreen-tests: \(passed) OK, \(failed) FAIL")
         if failed > 0 { exit(1) }
@@ -303,11 +304,58 @@ struct LockScreenTests {
         check(associated == [NSNumber(value: space.spaceID)],
               "WindowServer associates panel with persistent HUD Space after collection behavior update")
         check(getLevel(connection, space.spaceID) == expected, "WindowServer stores native default level on macOS 26")
+        let lockSpace = LockScreenSpace()
+        check(lockSpace.delegate(windowNumber: panel.windowNumber), "atomic handoff from centerHUD to lockSpace succeeds")
+        space.forget(windowNumber: panel.windowNumber)
+        let onLock = copySpaces(connection, 15, windows)?.takeRetainedValue() as? [NSNumber]
+        check(onLock == [NSNumber(value: lockSpace.spaceID)] && space.delegatedWindowCount == 0,
+              "mask 15 handoff moves window atomically to lockSpace without leaving centerHUD attached")
+        check(space.delegate(windowNumber: panel.windowNumber), "atomic handoff back to centerHUD succeeds")
+        lockSpace.forget(windowNumber: panel.windowNumber)
+        let backOnHUD = copySpaces(connection, 15, windows)?.takeRetainedValue() as? [NSNumber]
+        check(backOnHUD == [NSNumber(value: space.spaceID)] && lockSpace.delegatedWindowCount == 0,
+              "mask 15 handoff returns window atomically to centerHUD")
         space.undelegate(windowNumber: panel.windowNumber)
         let detached = copySpaces(connection, 15, windows)?.takeRetainedValue() as? [NSNumber]
         check(detached?.contains(NSNumber(value: first)) == false, "undelegation removes actual server association")
         panel.close()
         check(LockScreenSpace.compatibilityFailure(target: .centerHUD, symbols: { _, _ in nil }) != nil,
               "missing HUD symbols fail without invoking server")
+    }
+
+    static func testClearWindowManagerTransform() {
+        typealias MainConnFn = @convention(c) () -> Int32
+        typealias GetTransformFn = @convention(c) (Int32, UInt32, Int32, UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<CGAffineTransform>) -> Int32
+        typealias SetTransformFn = @convention(c) (Int32, UInt32, Int32, Int32, CGAffineTransform) -> Int32
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let mainPtr = dlsym(handle, "SLSMainConnectionID"),
+              let getPtr = dlsym(handle, "SLSGetWindowTransformAtPlacement"),
+              let setPtr = dlsym(handle, "SLSSetWindowTransformAtPlacement") else {
+            check(false, "SkyLight transform symbols available for regression test")
+            return
+        }
+        let mainConn = unsafeBitCast(mainPtr, to: MainConnFn.self)
+        let getXf = unsafeBitCast(getPtr, to: GetTransformFn.self)
+        let setXf = unsafeBitCast(setPtr, to: SetTransformFn.self)
+        let cid = mainConn()
+        let panel = NSPanel(contentRect: NSRect(x: -2000, y: -2000, width: 100, height: 100),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let wid = UInt32(panel.windowNumber)
+        let placement: Int32 = 0x30000000
+        let stale = CGAffineTransform(a: 1.1111112, b: 0, c: 0, d: 1.1111112, tx: -806.6667, ty: -60.0)
+        check(setXf(cid, wid, placement, 0, stale) == 0, "inject stale 0.9x WindowManager transform")
+        var flags: Int32 = 0
+        var before = CGAffineTransform.identity
+        check(getXf(cid, wid, placement, &flags, &before) == 0 && abs(before.a - 1.0) > 0.05,
+              "read back injected stale transform before cleanup")
+        check(LockScreenSpace.clearWindowManagerTransform(windowNumber: panel.windowNumber),
+              "clearWindowManagerTransform resets stale WindowManager transform")
+        var after = CGAffineTransform.identity
+        flags = -1
+        check(getXf(cid, wid, placement, &flags, &after) == 0 && flags == 0 && after == .identity,
+              "WindowManager placement is identity with zero flags after cleanup")
+        check(!LockScreenSpace.clearWindowManagerTransform(windowNumber: panel.windowNumber),
+              "clearWindowManagerTransform is a no-op when already identity")
+        panel.close()
     }
 }

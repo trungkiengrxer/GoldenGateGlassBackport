@@ -1561,7 +1561,6 @@ final class IslandHost {
             if replacementToken != NOTIFY_TOKEN_INVALID { notify_set_state(replacementToken, 0) }
         }
         for (id, win) in panels {
-            win.orderFrontRegardless()
             wirePanelCallbacks(win, displayID: id)
         }
         activities.onBatch = { [weak self] body in
@@ -2314,23 +2313,45 @@ final class IslandHost {
     }
 
     private func updateWindowHosting(_ win: IslandPanel) {
+        let wid = win.windowNumber
         if lockMode.shouldHideIsland {
             win.orderOut(nil)
-            centerHUDSpace.undelegate(windowNumber: win.windowNumber)
-            lockScreenSpace.undelegate(windowNumber: win.windowNumber)
+            // Keep the ordered-out panel in centerHUDSpace when available so SkyLight never drops it
+            // back into managed Space 1 during blackshield -> unlock (which exposes it to WindowManager's
+            // ScaleScreenLock 0.9x transform and strands it if re-delegated mid-animation).
+            if centerHUDHostingFailure == nil && centerHUDSpace.delegate(windowNumber: wid) {
+                lockScreenSpace.forget(windowNumber: wid)
+            } else {
+                centerHUDSpace.undelegate(windowNumber: wid)
+                lockScreenSpace.undelegate(windowNumber: wid)
+            }
+            _ = LockScreenSpace.clearWindowManagerTransform(windowNumber: wid)
         } else if lockMode.shouldDelegateToLockSpace {
             // Never leave the high-level desktop HUD target attached above an unverified lock shield.
             win.orderOut(nil)
-            centerHUDSpace.undelegate(windowNumber: win.windowNumber)
-            if lockScreenSpace.delegate(windowNumber: win.windowNumber) { win.orderFrontRegardless() }
+            if lockScreenSpace.delegate(windowNumber: wid) {
+                centerHUDSpace.forget(windowNumber: wid)
+                _ = LockScreenSpace.clearWindowManagerTransform(windowNumber: wid)
+                win.orderFrontRegardless()
+            } else {
+                centerHUDSpace.undelegate(windowNumber: wid)
+            }
         } else {
-            lockScreenSpace.undelegate(windowNumber: win.windowNumber)
             win.collectionBehavior.remove(.canJoinAllSpaces)
-            if centerHUDHostingFailure != nil || !centerHUDSpace.delegate(windowNumber: win.windowNumber) {
+            if centerHUDHostingFailure == nil && centerHUDSpace.delegate(windowNumber: wid) {
+                lockScreenSpace.forget(windowNumber: wid)
+            } else {
+                lockScreenSpace.undelegate(windowNumber: wid)
                 win.collectionBehavior.insert(.canJoinAllSpaces)
                 win.level = .statusBar
             }
+            _ = LockScreenSpace.clearWindowManagerTransform(windowNumber: wid)
             win.orderFrontRegardless()
+            // WindowManager's ScaleScreenLock unlock transition runs ~580 ms; clear any residual 0x30000000 transform.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak win] in
+                guard let self, let win, self.lockMode == .unlocked else { return }
+                _ = LockScreenSpace.clearWindowManagerTransform(windowNumber: win.windowNumber)
+            }
         }
     }
 

@@ -286,7 +286,7 @@ final class LockScreenSpace {
             }
             api.show(cid, [NSNumber(value: spaceID)] as CFArray)
         }
-        api.addWindows(cid, spaceID, [NSNumber(value: windowNumber)] as CFArray, 7)
+        api.addWindows(cid, spaceID, [NSNumber(value: windowNumber)] as CFArray, 15)
         if target == .centerHUD {
             // SkyLight 26.6 0x7ff8093463af..407: mask 7 excludes unmanaged Spaces; mask 15 includes both kinds.
             let spaces = api.copySpaces?(cid, 15, [NSNumber(value: windowNumber)] as CFArray)?.takeRetainedValue() as? [NSNumber]
@@ -309,6 +309,41 @@ final class LockScreenSpace {
         api.removeWindows(cid, [NSNumber(value: windowNumber)] as CFArray, [NSNumber(value: spaceID)] as CFArray)
         delegatedWindows.remove(windowNumber)
         lockLog.info("undelegated island window \(windowNumber) from lock space")
+    }
+
+    /// Updates local tracking after another unmanaged Space atomically took ownership via mask 15.
+    func forget(windowNumber: Int) {
+        delegatedWindows.remove(windowNumber)
+    }
+
+    /// Clears any residual WindowManager placement (0x30000000) transform left by ScaleScreenLock transitions.
+    @discardableResult
+    static func clearWindowManagerTransform(windowNumber: Int) -> Bool {
+        guard windowNumber > 0,
+              let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let mainPtr = dlsym(handle, "SLSMainConnectionID"),
+              let getPtr = dlsym(handle, "SLSGetWindowTransformAtPlacement"),
+              let setPtr = dlsym(handle, "SLSSetWindowTransformAtPlacement") else {
+            return false
+        }
+        typealias GetTransformAtPlacementFn = @convention(c) (Int32, UInt32, Int32, UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<CGAffineTransform>) -> Int32
+        typealias SetTransformAtPlacementFn = @convention(c) (Int32, UInt32, Int32, Int32, CGAffineTransform) -> Int32
+        let mainConn = unsafeBitCast(mainPtr, to: MainConnFn.self)
+        let getTransform = unsafeBitCast(getPtr, to: GetTransformAtPlacementFn.self)
+        let setTransform = unsafeBitCast(setPtr, to: SetTransformAtPlacementFn.self)
+        let placement: Int32 = 0x30000000
+        let cid = mainConn()
+        var flags: Int32 = 0
+        var xf = CGAffineTransform.identity
+        guard getTransform(cid, UInt32(windowNumber), placement, &flags, &xf) == 0 else { return false }
+        let isStale = flags != 0
+            || abs(xf.a - 1) > 1e-4 || abs(xf.d - 1) > 1e-4
+            || abs(xf.b) > 1e-4 || abs(xf.c) > 1e-4
+            || abs(xf.tx) > 1e-4 || abs(xf.ty) > 1e-4
+        guard isStale else { return false }
+        let errSet = setTransform(cid, UInt32(windowNumber), placement, 0, .identity)
+        lockLog.notice("cleared stale WindowManager transform on island window \(windowNumber) (flags=\(flags), a=\(xf.a), d=\(xf.d), tx=\(xf.tx), ty=\(xf.ty), err=\(errSet))")
+        return errSet == 0
     }
 }
 
