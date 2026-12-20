@@ -318,7 +318,13 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .disabled(isIslandSubtoggleDisabled(key: effect.key, appOff: store.appOff, islandOn: store.islandEnabled))
+                .disabled(isIslandSubtoggleDisabled(
+                    key: effect.key,
+                    appOff: store.appOff,
+                    islandOn: store.islandEnabled,
+                    syncedLyricsOn: store.syncedLyricsEnabled,
+                    lyricsBackdropOn: store.lyricsBackdropEnabled
+                ))
             }
         } header: {
             Text(s.dynamicIsland)
@@ -647,8 +653,8 @@ private struct L10n {
     }
     var dynamicIslandFooter: String {
         vi
-            ? "Bao gồm Phát phương tiện, Nhận dạng nhạc (Shazam), AirDrop, cuộc gọi FaceTime, hẹn giờ, báo thức và bấm giờ Đồng hồ, điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh và Số đếm ngược cuộn áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
-            : "Includes Now Playing, Music Recognition (Shazam), AirDrop, FaceTime calls, Clock timers, alarms and stopwatch, camera and microphone controls, screen sharing, and Screenshot recording. Always Show When Idle and Timer Rolling Digits apply immediately; toggling Dynamic Island requires Restart System Interfaces."
+            ? "Bao gồm Phát phương tiện, Nhận dạng nhạc (Shazam), AirDrop, cuộc gọi FaceTime, hẹn giờ, báo thức và bấm giờ Đồng hồ, điều khiển camera và micro, chia sẻ màn hình và quay Ảnh màn hình. Luôn hiển thị khi rảnh, Số đếm ngược cuộn, Lời bài hát đồng bộ, Nền màu theo ảnh bìa lời bài hát và Che đen vùng đỉnh nền lời bài hát áp dụng ngay lập tức; bật hoặc tắt Dynamic Island cần Khởi động lại giao diện hệ thống."
+            : "Includes Now Playing, Music Recognition (Shazam), AirDrop, FaceTime calls, Clock timers, alarms and stopwatch, camera and microphone controls, screen sharing, and Screenshot recording. Always Show When Idle, Timer Rolling Digits, Synced Lyrics, Lyrics Colorful Backdrop, and Mask Top Area of Lyrics Backdrop apply immediately; toggling Dynamic Island requires Restart System Interfaces."
     }
 
     var spotlight: String { "Spotlight" }
@@ -660,8 +666,8 @@ private struct L10n {
 
     var effectsFooter: String {
         vi
-            ? "Mở lại ứng dụng để áp dụng các thay đổi hiệu ứng. Thay đổi độ trong suốt cho Dock và Trung tâm điều khiển cũng cần Khởi động lại giao diện hệ thống."
-            : "Reopen apps to apply effect changes. Dock and Control Center transparency changes also require Restart System Interfaces."
+            ? "Mở lại ứng dụng để áp dụng các thay đổi hiệu ứng. Thay đổi giao diện hệ thống (độ trong suốt Dock/Trung tâm điều khiển, Tối ưu Trung tâm điều khiển và Nút kính Trung tâm thông báo) cũng cần Khởi động lại giao diện hệ thống."
+            : "Reopen apps to apply effect changes. System interface changes (Dock and Control Center transparency, Fast Control Center, and Notification Center Glass Buttons) also require Restart System Interfaces."
     }
 
     var filter: String { vi ? "Bộ lọc" : "Filter" }

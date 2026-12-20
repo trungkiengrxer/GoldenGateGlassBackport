@@ -67,21 +67,29 @@ private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
     "flexGlassButton": ("Kiểu nút kính tương tác", "Áp dụng hiệu ứng tương tác cho các nút mang kiểu kính."),
     "trafficLights": ("Nút điều khiển cửa sổ", "Tạo hoạt ảnh cho các nút đóng, thu nhỏ và phóng to."),
     "toolbarPress": ("Nhấn nút thanh công cụ", "Hiển thị vệt sáng khi bạn nhấn vào nút trên thanh công cụ."),
+    "segmentedLens": ("Thấu kính thanh phân đoạn", "Trượt và nâng thấu kính kính trên các thanh phân đoạn được hỗ trợ."),
+    "controlLens": ("Thấu kính công tắc & thanh trượt", "Áp dụng thấu kính kính trong suốt và chuyển động của macOS 27.3 cho công tắc và thanh trượt tuyến tính."),
     "menuGlass": ("Menu tương tác", "Tạo hoạt ảnh ánh kính khi bạn di chuyển qua các mục menu."),
     "menuIcons": ("Tinh gọn biểu tượng menu", "Dùng quy tắc hiển thị biểu tượng menu của macOS 27.3, giữ lại các biểu tượng mang thông tin."),
     "sidebar": ("Thanh bên", "Áp dụng giao diện kính mới cho các thanh bên được hỗ trợ."),
     "sidebarCatalyst": ("Thanh bên Mac Catalyst", "Áp dụng giao diện thanh bên mới cho các ứng dụng Mac Catalyst được hỗ trợ."),
     "sidebarGlass": ("Kiểu kính thanh bên", "Dùng công thức kính của macOS 27 cho các thanh bên được hỗ trợ."),
     "windowCorners": ("Góc cửa sổ", "Áp dụng kiểu bo góc của macOS 27 cho các cửa sổ được hỗ trợ."),
+    "alertGlow": ("Ánh sáng kính hộp thoại cảnh báo", "Hiển thị ánh kính nhẹ theo con trỏ của macOS 27.3 trên hộp thoại và bảng cảnh báo."),
     "pocket": ("Hiệu ứng mép cuộn", "Hiển thị dải kính mờ ở nơi nội dung cuộn bên dưới các nút điều khiển."),
     "legibility": ("Độ trong suốt kính trong ứng dụng", "Áp dụng thiết lập độ trong suốt kính cho các ứng dụng được hỗ trợ."),
     "systemUI": ("Độ trong suốt kính trong Dock và Trung tâm điều khiển", "Áp dụng thiết lập độ trong suốt kính cho các giao diện hệ thống được hỗ trợ."),
+    "fastControlCenter": ("Tối ưu Trung tâm điều khiển", "Dùng điều phối yêu cầu của macOS 27.3 cho bảng Trung tâm điều khiển trên các bản dựng được hỗ trợ."),
     "appRecipes": ("Công thức theo từng bề mặt kính", "Dùng giao diện macOS 27 cho các bề mặt kính được hỗ trợ."),
+    "notificationGlassButtons": ("Nút kính Trung tâm thông báo", "Áp dụng Liquid Glass của macOS 27.3 cho các nút chữ trong Trung tâm thông báo."),
     "settingsSlider": ("Thanh trượt Liquid Glass trong Cài đặt hệ thống", "Hiển thị thanh trượt độ trong suốt kính trong Cài đặt hệ thống."),
     "appex": ("Tiện ích mở rộng ứng dụng", "Mở rộng các hiệu ứng cho các tiện ích mở rộng ứng dụng được hỗ trợ."),
     "island": ("Dynamic Island", "Hiển thị Dynamic Island của macOS 27 trong Trung tâm điều khiển."),
     "showWhenIdle": ("Luôn hiển thị khi rảnh", "Giữ thanh viên thuốc ở phía trên màn hình khi không có hoạt động nào."),
     "timerNumericTransition": ("Số đếm ngược cuộn", "Tạo hoạt ảnh cuộn số khi bộ đếm giờ của Đồng hồ chạy."),
+    "syncedLyrics": ("Lời bài hát đồng bộ", "Hiển thị lời bài hát đồng bộ kiểu Apple Music trong Now Playing thu gọn và mở rộng (Apple Music, Spotify và các ứng dụng phát nhạc khác)."),
+    "lyricsBackdrop": ("Nền màu theo ảnh bìa lời bài hát", "Hiển thị nền chuyển màu động từ ảnh bìa kiểu Apple Music phía sau lời bài hát mở rộng."),
+    "lyricsBackdropNotchMask": ("Che đen vùng đỉnh nền lời bài hát", "Giữ vùng cảm biến/đục lỗ phía trên màu đen thuần trên nền chuyển màu của lời bài hát."),
     "spotlightCampo": ("Giao diện Spotlight Campo", "Áp dụng kiểu kính và chuyển động lò xo Campo của macOS 27.3 cho Spotlight."),
     "spotlightDock": ("Gắn Spotlight vào Dynamic Island", "Gắn Spotlight vào Dynamic Island với thao tác kéo tách và ghép lại. Tắt để dùng chế độ cửa sổ nổi độc lập."),
 ]
@@ -91,18 +99,23 @@ let effects = [
     Effect(key: "flexGlassButton", title: "Interactive Glass Button Styles", detail: "Apply the interaction to glass-styled buttons.", defaultOn: true),
     Effect(key: "trafficLights", title: "Window Controls", detail: "Animate the close, minimize, and zoom buttons.", defaultOn: true),
     Effect(key: "toolbarPress", title: "Toolbar Button Press", detail: "Show a highlight when you press a toolbar button.", defaultOn: true),
+    Effect(key: "segmentedLens", title: "Segmented Control Lens", detail: "Slide and lift a glass lens over supported segmented controls.", defaultOn: true),
+    Effect(key: "controlLens", title: "Switch & Slider Lens", detail: "Apply the macOS 27.3 clear glass lens and motion to switches and linear sliders.", defaultOn: true),
     Effect(key: "pocket", title: "Scroll Edge Effect", detail: "Show a glass edge where content scrolls under controls.", defaultOn: true),
     Effect(key: "sidebar", title: "Sidebar", detail: "Apply the updated glass appearance to supported sidebars.", defaultOn: true),
     Effect(key: "sidebarCatalyst", title: "Mac Catalyst Sidebars", detail: "Apply the updated sidebar appearance to supported Mac Catalyst apps.", defaultOn: true),
     Effect(key: "sidebarGlass", title: "Sidebar Glass Recipe", detail: "Use the macOS 27 glass recipe for supported sidebars.", defaultOn: false),
     Effect(key: "windowCorners", title: "Window Corners", detail: "Apply the macOS 27 corner shape to supported windows.", defaultOn: true),
+    Effect(key: "alertGlow", title: "Alert Glass Glow", detail: "Show the macOS 27.3 subtle pointer glow on glass alert dialogs and sheets.", defaultOn: true),
     Effect(key: "menuGlass", title: "Interactive Menus", detail: "Animate glass highlights as you move through menus.", defaultOn: true),
     Effect(key: "menuIcons", title: "Simplified Menu Icons", detail: "Use macOS 27.3 menu icon visibility while keeping meaningful images.", defaultOn: true),
     Effect(key: "appex", title: "App Extensions", detail: "Extend the effects to supported app extensions.", defaultOn: true),
     Effect(key: "settingsSlider", title: "Liquid Glass Slider in System Settings", detail: "Show the glass transparency slider in System Settings.", defaultOn: true),
     Effect(key: "legibility", title: "Glass Transparency in Apps", detail: "Apply the glass transparency setting to supported apps.", defaultOn: true),
     Effect(key: "systemUI", title: "Glass Transparency in Dock and Control Center", detail: "Apply the glass transparency setting to supported system interfaces.", defaultOn: true),
+    Effect(key: "fastControlCenter", title: "Fast Control Center", detail: "Use macOS 27.3 request coordination for Control Center panels on supported builds.", defaultOn: true),
     Effect(key: "appRecipes", title: "Per-Glass Recipes", detail: "Use the macOS 27 appearance for supported glass surfaces.", defaultOn: true),
+    Effect(key: "notificationGlassButtons", title: "Notification Center Glass Buttons", detail: "Style Notification Center text buttons with macOS 27.3 Liquid Glass.", defaultOn: true),
 ]
 
 enum EffectGroup: String, CaseIterable, Identifiable {
@@ -116,11 +129,11 @@ enum EffectGroup: String, CaseIterable, Identifiable {
     var effectKeys: [String] {
         switch self {
         case .controlsAndMenus:
-            return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass", "menuIcons"]
+            return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "segmentedLens", "controlLens", "menuGlass", "menuIcons"]
         case .windowsAndSidebars:
-            return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"]
+            return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "pocket"]
         case .transparencyAndRecipes:
-            return ["legibility", "systemUI", "appRecipes", "settingsSlider"]
+            return ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"]
         case .extensions:
             return ["appex"]
         }
@@ -149,6 +162,9 @@ let islandEffects = [
     Effect(key: "island", title: "Dynamic Island", detail: "Show the macOS 27 Dynamic Island in Control Center.", defaultOn: true),
     Effect(key: "showWhenIdle", prefKey: "GGIsland.showWhenIdle", title: "Always Show When Idle", detail: "Keep the idle pill visible at the top of the screen when no activity is active.", defaultOn: false),
     Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: false),
+    Effect(key: "syncedLyrics", prefKey: "GGIsland.syncedLyrics", title: "Synced Lyrics", detail: "Show Apple Music-style synced lyrics in compact and expanded Now Playing (Apple Music, Spotify, and other players).", defaultOn: false),
+    Effect(key: "lyricsBackdrop", prefKey: "GGIsland.lyricsBackdrop", title: "Lyrics Colorful Backdrop", detail: "Show an Apple Music-style animated artwork gradient behind expanded lyrics.", defaultOn: false),
+    Effect(key: "lyricsBackdropNotchMask", prefKey: "GGIsland.lyricsBackdropNotchMask", title: "Mask Top Area of Lyrics Backdrop", detail: "Keep the top sensor/notch area pure black over the colorful lyrics backdrop.", defaultOn: false),
 ]
 
 let spotlightEffects = [
@@ -198,8 +214,11 @@ enum LogLevel: String, CaseIterable {
     }
 }
 
-func isIslandSubtoggleDisabled(key: String, appOff: Bool, islandOn: Bool) -> Bool {
-    appOff || (key != "island" && !islandOn)
+func isIslandSubtoggleDisabled(key: String, appOff: Bool, islandOn: Bool, syncedLyricsOn: Bool = true, lyricsBackdropOn: Bool = true) -> Bool {
+    appOff
+        || (key != "island" && !islandOn)
+        || (key == "lyricsBackdrop" && !syncedLyricsOn)
+        || (key == "lyricsBackdropNotchMask" && (!syncedLyricsOn || !lyricsBackdropOn))
 }
 
 func isSpotlightSubtoggleDisabled(key: String, appOff: Bool, spotlightOn: Bool, islandOn: Bool) -> Bool {
@@ -209,9 +228,13 @@ func isSpotlightSubtoggleDisabled(key: String, appOff: Bool, spotlightOn: Bool, 
 func isEffectToggleDisabled(key: String, appOff: Bool, values: [String: Bool]) -> Bool {
     appOff || (key == "flexGlassButton" && values["flex"] == false)
         || (["sidebarGlass", "sidebarCatalyst"].contains(key) && values["sidebar"] == false)
+        || (key == "fastControlCenter" && values["systemUI"] == false)
+        || (key == "notificationGlassButtons" && (values["systemUI"] == false || values["appRecipes"] == false))
 }
 
-func notifiesIslandSettings(key: String) -> Bool { key == "showWhenIdle" || key == "timerNumericTransition" }
+func notifiesIslandSettings(key: String) -> Bool {
+    key == "showWhenIdle" || key == "timerNumericTransition" || key == "syncedLyrics" || key == "lyricsBackdrop" || key == "lyricsBackdropNotchMask"
+}
 func notifiesSpotlightSettings(key: String) -> Bool { key == "spotlightDock" || key == "island" }
 
 func systemInterfaceRestarts(key: String) -> [String] {
@@ -220,6 +243,10 @@ func systemInterfaceRestarts(key: String) -> [String] {
         return ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"]
     case "systemUI":
         return ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"]
+    case "fastControlCenter":
+        return ["com.apple.controlcenter"]
+    case "notificationGlassButtons":
+        return ["com.apple.notificationcenterui.agent"]
     case "spotlightCampo":
         return ["com.apple.Spotlight"]
     case "disable":
@@ -368,6 +395,10 @@ func featureDisplayName(_ key: String, language: UILanguage = .english) -> Strin
     case ("music-recognition", .vietnamese): return "Nhận dạng nhạc (Shazam)"
     case ("spotlight-dock", .english): return "Spotlight Dynamic Island Docking"
     case ("spotlight-dock", .vietnamese): return "Gắn Spotlight vào Dynamic Island"
+    case ("spotlight-swift-hooks", .english): return "Spotlight Layout Hooks"
+    case ("spotlight-swift-hooks", .vietnamese): return "Móc bố cục Spotlight"
+    case ("notificationButtons", .english): return "Notification Center Glass Buttons"
+    case ("notificationButtons", .vietnamese): return "Nút kính Trung tâm thông báo"
     case (_, .english): return "Additional Feature"
     case (_, .vietnamese): return "Tính năng bổ sung"
     }

@@ -43,6 +43,8 @@ final class Store {
 
     var everythingOff: Bool { glassOff && appOff }
     var islandEnabled: Bool { values["island"] ?? true }
+    var syncedLyricsEnabled: Bool { values["syncedLyrics"] ?? false }
+    var lyricsBackdropEnabled: Bool { values["lyricsBackdrop"] ?? false }
     var spotlightCampoEnabled: Bool { values["spotlightCampo"] ?? true }
 
     func setLanguage(_ newLanguage: UILanguage) {

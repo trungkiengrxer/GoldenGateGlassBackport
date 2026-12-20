@@ -54,13 +54,13 @@ enum ModelTests {
               && systemInterfaceService(forExcludedName: "Spotlight.app") == "com.apple.Spotlight",
               "maps remaining system UI guards to launchd agents")
         check(systemInterfaceService(forExcludedName: "com.apple.finder") == nil, "regular app exclusion has no system restart service")
-        check(effects.count == 16 && Set(effects.map(\.key)).count == 16, "all 16 effects, no duplicate keys")
+        check(effects.count == 21 && Set(effects.map(\.key)).count == 21, "all 21 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
         check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
-        check(islandEffects.count == 3 && Set(islandEffects.map(\.key)).count == 3, "all 3 Dynamic Island settings, no duplicate keys")
+        check(islandEffects.count == 6 && Set(islandEffects.map(\.key)).count == 6, "all 6 Dynamic Island settings, no duplicate keys")
         check(spotlightEffects.count == 2 && Set(spotlightEffects.map(\.key)).count == 2, "all 2 Spotlight Campo settings, no duplicate keys")
-        check(allEffects.count == 21 && Set(allEffects.map(\.key)).count == 21 && Set(allEffects.map(\.prefKey)).count == 21, "all 21 settings have unique keys and prefKeys")
+        check(allEffects.count == 29 && Set(allEffects.map(\.key)).count == 29 && Set(allEffects.map(\.prefKey)).count == 29, "all 29 settings have unique keys and prefKeys")
         check(spotlightEffects.map(\.prefKey) == ["GGApp.spotlightCampo", "GGApp.spotlightDock"], "spotlight settings use exact GGApp keys")
         check(spotlightEffects.allSatisfy(\.defaultOn), "spotlight Campo and docking are enabled by default")
         check(!isSpotlightSubtoggleDisabled(key: "spotlightCampo", appOff: false, spotlightOn: false, islandOn: false), "spotlight master stays enabled when spotlight is off")
@@ -71,16 +71,22 @@ enum ModelTests {
         check(systemInterfaceRestarts(key: "spotlightDock").isEmpty, "spotlightDock applies live without restarting system interfaces")
         check(allEffects.allSatisfy { notifiesSpotlightSettings(key: $0.key) == ($0.key == "spotlightDock" || $0.key == "island") }, "spotlightDock and island post live spotlight settings notification")
         check(spotlightSettingsNotificationName == "com.goldengate.spotlight.settings", "matches spotlight Darwin notification name")
-        check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition"], "island settings use exact global defaults keys")
+        check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition", "GGIsland.syncedLyrics", "GGIsland.lyricsBackdrop", "GGIsland.lyricsBackdropNotchMask"], "island settings use exact global defaults keys")
         check(!allEffects.contains { $0.key == "voiceMemosWaveform" }, "Voice Memos integration is not exposed as an app setting")
-        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition"], "showWhenIdle and timerNumericTransition are off by default among island settings")
+        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition", "syncedLyrics", "lyricsBackdrop", "lyricsBackdropNotchMask"], "showWhenIdle, timerNumericTransition, syncedLyrics, lyricsBackdrop, and lyricsBackdropNotchMask are off by default among island settings")
         check(effects.allSatisfy { $0.prefKey == "GGApp." + $0.key }, "existing effects keep GGApp prefix")
         check(!isIslandSubtoggleDisabled(key: "island", appOff: false, islandOn: false), "island master stays enabled when island is off")
         check(isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: false), "island sub-toggle disabled when island is off")
         check(!isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: true), "island sub-toggle enabled when app and island are on")
         check(isIslandSubtoggleDisabled(key: "island", appOff: true, islandOn: true), "island master disabled when app is off")
-        check(allEffects.allSatisfy { systemInterfaceRestarts(key: $0.key).contains("com.apple.controlcenter") == ["island", "systemUI"].contains($0.key) },
-              "only island and system glass settings require Control Center restart")
+        check(allEffects.allSatisfy { systemInterfaceRestarts(key: $0.key).contains("com.apple.controlcenter") == ["island", "systemUI", "fastControlCenter"].contains($0.key) },
+              "only island, system glass, and fast Control Center settings require Control Center restart")
+        check(systemInterfaceRestarts(key: "fastControlCenter") == ["com.apple.controlcenter"],
+              "fastControlCenter restarts only Control Center")
+        check(systemInterfaceRestarts(key: "notificationGlassButtons") == ["com.apple.notificationcenterui.agent"],
+              "notificationGlassButtons restarts only Notification Center")
+        check(allEffects.allSatisfy { systemInterfaceRestarts(key: $0.key).contains("com.apple.notificationcenterui.agent") == ["island", "systemUI", "notificationGlassButtons"].contains($0.key) },
+              "only island, system glass, and notification glass buttons require Notification Center restart")
         check(systemInterfaceRestarts(key: "island") == ["com.apple.Dock.agent", "com.apple.WindowManager.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent"],
               "island changes reload geometry, producer, notification and presentation hosts")
         check(systemInterfaceRestarts(key: "systemUI") == ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"],
@@ -98,15 +104,81 @@ enum ModelTests {
         restarted.removeAll()
         let retried = applySystemInterfaceRestarts(remaining) { restarted.append($0); return true }
         check(retried.isEmpty && restarted == ["com.apple.WindowManager.agent"], "retry only restarts failed hosts and clears successful pending work")
-        check(["showWhenIdle", "timerNumericTransition", "sidebarCatalyst", "voiceMemosWaveform"].allSatisfy { systemInterfaceRestarts(key: $0).isEmpty },
+        check(["showWhenIdle", "timerNumericTransition", "syncedLyrics", "lyricsBackdrop", "lyricsBackdropNotchMask", "sidebarCatalyst", "voiceMemosWaveform"].allSatisfy { systemInterfaceRestarts(key: $0).isEmpty },
               "live and app-specific settings do not restart system interfaces")
         check(isEffectToggleDisabled(key: "flexGlassButton", appOff: false, values: ["flex": false]), "glass button setting requires interactions")
         check(["sidebarGlass", "sidebarCatalyst"].allSatisfy { isEffectToggleDisabled(key: $0, appOff: false, values: ["sidebar": false]) },
               "sidebar subsettings require the sidebar installer")
         check(!isEffectToggleDisabled(key: "sidebarCatalyst", appOff: false, values: [:]), "unset parent uses enabled default")
+        check(isEffectToggleDisabled(key: "fastControlCenter", appOff: false, values: ["systemUI": false]), "fastControlCenter requires systemUI")
+        check(!isEffectToggleDisabled(key: "fastControlCenter", appOff: false, values: [:]), "fastControlCenter enabled when systemUI unset")
+        check(!isEffectToggleDisabled(key: "fastControlCenter", appOff: false, values: ["systemUI": true]), "fastControlCenter enabled when systemUI on")
+        check(isEffectToggleDisabled(key: "fastControlCenter", appOff: true, values: ["systemUI": true]), "fastControlCenter disabled when app is off")
+        check(isEffectToggleDisabled(key: "notificationGlassButtons", appOff: false, values: ["systemUI": false, "appRecipes": true]), "notificationGlassButtons requires systemUI")
+        check(isEffectToggleDisabled(key: "notificationGlassButtons", appOff: false, values: ["systemUI": true, "appRecipes": false]), "notificationGlassButtons requires appRecipes")
+        check(!isEffectToggleDisabled(key: "notificationGlassButtons", appOff: false, values: [:]), "notificationGlassButtons enabled when parents unset")
+        check(!isEffectToggleDisabled(key: "notificationGlassButtons", appOff: false, values: ["systemUI": true, "appRecipes": true]), "notificationGlassButtons enabled when systemUI and appRecipes on")
+        check(isEffectToggleDisabled(key: "notificationGlassButtons", appOff: true, values: ["systemUI": true, "appRecipes": true]), "notificationGlassButtons disabled when app is off")
         check(isEffectToggleDisabled(key: "sidebar", appOff: true, values: [:]), "global app switch disables effects")
-        check(allEffects.allSatisfy { notifiesIslandSettings(key: $0.key) == ["showWhenIdle", "timerNumericTransition"].contains($0.key) }, "only live island settings post notification")
+        check(allEffects.allSatisfy { notifiesIslandSettings(key: $0.key) == ["showWhenIdle", "timerNumericTransition", "syncedLyrics", "lyricsBackdrop", "lyricsBackdropNotchMask"].contains($0.key) }, "only live island settings post notification")
         check(islandSettingsNotificationName == "com.goldengate.island.settings", "matches island Darwin notification name")
+
+        let syncedLyrics = islandEffects.first { $0.key == "syncedLyrics" }
+        check(syncedLyrics?.prefKey == "GGIsland.syncedLyrics" && syncedLyrics?.defaultOn == false,
+              "syncedLyrics uses GGIsland.syncedLyrics and defaults off")
+        check(notifiesIslandSettings(key: "syncedLyrics"), "syncedLyrics notifies island settings live")
+        check(systemInterfaceRestarts(key: "syncedLyrics").isEmpty, "syncedLyrics requires no system interface restart")
+        check(isIslandSubtoggleDisabled(key: "syncedLyrics", appOff: false, islandOn: false), "syncedLyrics disabled when island is off")
+        check(!isIslandSubtoggleDisabled(key: "syncedLyrics", appOff: false, islandOn: true), "syncedLyrics enabled when app and island are on")
+        check(isIslandSubtoggleDisabled(key: "syncedLyrics", appOff: true, islandOn: true), "syncedLyrics disabled when app is off")
+        check(syncedLyrics.map {
+            !$0.localizedTitle(.vietnamese).isEmpty &&
+            !$0.localizedDetail(.vietnamese).isEmpty &&
+            $0.localizedTitle(.vietnamese) != $0.title &&
+            $0.localizedDetail(.vietnamese) != $0.detail
+        } == true, "syncedLyrics has non-empty Vietnamese title and detail")
+
+        let lyricsBackdrop = islandEffects.first { $0.key == "lyricsBackdrop" }
+        check(lyricsBackdrop?.prefKey == "GGIsland.lyricsBackdrop" && lyricsBackdrop?.defaultOn == false,
+              "lyricsBackdrop uses GGIsland.lyricsBackdrop and defaults off")
+        check(notifiesIslandSettings(key: "lyricsBackdrop"), "lyricsBackdrop notifies island settings live")
+        check(systemInterfaceRestarts(key: "lyricsBackdrop").isEmpty, "lyricsBackdrop requires no system interface restart")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdrop", appOff: false, islandOn: false, syncedLyricsOn: true),
+              "lyricsBackdrop disabled when island is off")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdrop", appOff: false, islandOn: true, syncedLyricsOn: false),
+              "lyricsBackdrop disabled when syncedLyrics is off")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdrop", appOff: true, islandOn: true, syncedLyricsOn: true),
+              "lyricsBackdrop disabled when app is off")
+        check(!isIslandSubtoggleDisabled(key: "lyricsBackdrop", appOff: false, islandOn: true, syncedLyricsOn: true),
+              "lyricsBackdrop enabled when app, island, and syncedLyrics are on")
+        check(lyricsBackdrop.map {
+            !$0.localizedTitle(.vietnamese).isEmpty &&
+            !$0.localizedDetail(.vietnamese).isEmpty &&
+            $0.localizedTitle(.vietnamese) != $0.title &&
+            $0.localizedDetail(.vietnamese) != $0.detail
+        } == true, "lyricsBackdrop has non-empty Vietnamese title and detail")
+
+        let lyricsBackdropNotchMask = islandEffects.first { $0.key == "lyricsBackdropNotchMask" }
+        check(lyricsBackdropNotchMask?.prefKey == "GGIsland.lyricsBackdropNotchMask" && lyricsBackdropNotchMask?.defaultOn == false,
+              "lyricsBackdropNotchMask uses GGIsland.lyricsBackdropNotchMask and defaults off")
+        check(notifiesIslandSettings(key: "lyricsBackdropNotchMask"), "lyricsBackdropNotchMask notifies island settings live")
+        check(systemInterfaceRestarts(key: "lyricsBackdropNotchMask").isEmpty, "lyricsBackdropNotchMask requires no system interface restart")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: false, islandOn: false, syncedLyricsOn: true, lyricsBackdropOn: true),
+              "lyricsBackdropNotchMask disabled when island is off")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: false, islandOn: true, syncedLyricsOn: false, lyricsBackdropOn: true),
+              "lyricsBackdropNotchMask disabled when syncedLyrics is off")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: false, islandOn: true, syncedLyricsOn: true, lyricsBackdropOn: false),
+              "lyricsBackdropNotchMask disabled when lyricsBackdrop is off")
+        check(isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: true, islandOn: true, syncedLyricsOn: true, lyricsBackdropOn: true),
+              "lyricsBackdropNotchMask disabled when app is off")
+        check(!isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: false, islandOn: true, syncedLyricsOn: true, lyricsBackdropOn: true),
+              "lyricsBackdropNotchMask enabled when app, island, syncedLyrics, and lyricsBackdrop are on")
+        check(lyricsBackdropNotchMask.map {
+            !$0.localizedTitle(.vietnamese).isEmpty &&
+            !$0.localizedDetail(.vietnamese).isEmpty &&
+            $0.localizedTitle(.vietnamese) != $0.title &&
+            $0.localizedDetail(.vietnamese) != $0.detail
+        } == true, "lyricsBackdropNotchMask has non-empty Vietnamese title and detail")
 
         func featureLine(_ time: String = "08:00:00", pid: Int32 = 10, name: String = "flex",
                          state: String = "on (checks passed)") -> String {
@@ -130,6 +202,12 @@ enum ModelTests {
         check(featureDisplayName("music-recognition") == "Music Recognition (Shazam)", "music recognition has a readable name")
         check(featureDisplayName("spotlightCampo") == "Spotlight Campo UI", "spotlightCampo reuses effect title")
         check(featureDisplayName("spotlight-dock") == "Spotlight Dynamic Island Docking", "spotlight-dock has a readable name")
+        check(featureDisplayName("spotlight-swift-hooks") == "Spotlight Layout Hooks", "spotlight-swift-hooks has a readable name")
+        check(featureDisplayName("segmentedLens") == "Segmented Control Lens", "segmentedLens reuses effect title")
+        check(featureDisplayName("controlLens") == "Switch & Slider Lens", "controlLens reuses effect title")
+        check(featureDisplayName("alertGlow") == "Alert Glass Glow", "alertGlow reuses effect title")
+        check(featureDisplayName("fastControlCenter") == "Fast Control Center", "fastControlCenter reuses effect title")
+        check(featureDisplayName("notificationButtons") == "Notification Center Glass Buttons", "notificationButtons has a readable name")
         check(featureDisplayName("facetime-call") == "FaceTime Calls", "FaceTime call has a readable name")
         check(featureDisplayName("focus-controls") == "Focus Controls", "focus controls has a readable name")
         check(featureDisplayName("futureFeature") == "Additional Feature", "unknown features never expose internal identifiers")
@@ -222,19 +300,60 @@ enum ModelTests {
         check(!isEffectToggleDisabled(key: "menuIcons", appOff: false, values: ["menuGlass": false]),
               "menu icon policy remains independent of menu glass")
 
+        let segmentedLens = effects.first { $0.key == "segmentedLens" }
+        check(segmentedLens?.defaultOn == true && segmentedLens?.prefKey == "GGApp.segmentedLens",
+              "segmentedLens defaults on using GGApp.segmentedLens")
+        check(segmentedLens?.localizedTitle(.english) == "Segmented Control Lens"
+              && segmentedLens?.localizedTitle(.vietnamese) == "Thấu kính thanh phân đoạn",
+              "segmentedLens toggle is localized")
+        check(systemInterfaceRestarts(key: "segmentedLens").isEmpty,
+              "segmentedLens only requires reopening apps, not restarting system interfaces")
+
+        let fastCC = effects.first { $0.key == "fastControlCenter" }
+        check(fastCC?.defaultOn == true && fastCC?.prefKey == "GGApp.fastControlCenter",
+              "fastControlCenter defaults on using GGApp.fastControlCenter")
+        check(fastCC?.localizedTitle(.english) == "Fast Control Center"
+              && fastCC?.localizedTitle(.vietnamese) == "Tối ưu Trung tâm điều khiển",
+              "fastControlCenter toggle is localized")
+
+        let controlLens = effects.first { $0.key == "controlLens" }
+        check(controlLens?.defaultOn == true && controlLens?.prefKey == "GGApp.controlLens",
+              "controlLens defaults on using GGApp.controlLens")
+        check(controlLens?.localizedTitle(.english) == "Switch & Slider Lens"
+              && controlLens?.localizedTitle(.vietnamese) == "Thấu kính công tắc & thanh trượt",
+              "controlLens toggle is localized")
+        check(systemInterfaceRestarts(key: "controlLens").isEmpty,
+              "controlLens only requires reopening apps, not restarting system interfaces")
+
+        let alertGlow = effects.first { $0.key == "alertGlow" }
+        check(alertGlow?.defaultOn == true && alertGlow?.prefKey == "GGApp.alertGlow",
+              "alertGlow defaults on using GGApp.alertGlow")
+        check(alertGlow?.localizedTitle(.english) == "Alert Glass Glow"
+              && alertGlow?.localizedTitle(.vietnamese) == "Ánh sáng kính hộp thoại cảnh báo",
+              "alertGlow toggle is localized")
+        check(systemInterfaceRestarts(key: "alertGlow").isEmpty,
+              "alertGlow only requires reopening apps, not restarting system interfaces")
+
+        let notifButtons = effects.first { $0.key == "notificationGlassButtons" }
+        check(notifButtons?.defaultOn == true && notifButtons?.prefKey == "GGApp.notificationGlassButtons",
+              "notificationGlassButtons defaults on using GGApp.notificationGlassButtons")
+        check(notifButtons?.localizedTitle(.english) == "Notification Center Glass Buttons"
+              && notifButtons?.localizedTitle(.vietnamese) == "Nút kính Trung tâm thông báo",
+              "notificationGlassButtons toggle is localized")
+
         // Effect groups form a complete partition.
         check(EffectGroup.allCases.count == 4, "effects are organized into 4 groups")
-        check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "menuGlass", "menuIcons"],
+        check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "segmentedLens", "controlLens", "menuGlass", "menuIcons"],
               "Controls & Menus group matches exact keys")
-        check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "pocket"],
+        check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "pocket"],
               "Windows & Sidebars group matches exact keys")
-        check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "appRecipes", "settingsSlider"],
+        check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"],
               "Transparency & Recipes group matches exact keys")
         check(EffectGroup.extensions.groupedEffects.map(\.key) == ["appex"],
               "Extensions group matches exact keys")
         let groupedKeys = EffectGroup.allCases.flatMap(\.groupedEffects).map(\.key)
         check(groupedKeys.count == effects.count && Set(groupedKeys) == Set(effects.map(\.key)),
-              "effect groups form a complete partition of all 15 effects")
+              "effect groups form a complete partition of all 21 effects")
         check(EffectGroup.allCases.allSatisfy { !$0.title(in: .english).isEmpty && !$0.title(in: .vietnamese).isEmpty && $0.title(in: .english) != $0.title(in: .vietnamese) },
               "all effect group headers are localized in EN and VI")
 
@@ -250,7 +369,7 @@ enum ModelTests {
             !$0.localizedTitle(.vietnamese).isEmpty &&
             !$0.localizedDetail(.vietnamese).isEmpty &&
             $0.localizedDetail(.vietnamese) != $0.detail
-        }, "all 20 effects have complete EN and VI localization")
+        }, "all 28 effects have complete EN and VI localization")
         let customEffect = Effect(key: "customUnknown", title: "Custom Title", detail: "Custom Detail", defaultOn: false)
         check(customEffect.localizedTitle(.vietnamese) == "Custom Title" && customEffect.localizedDetail(.vietnamese) == "Custom Detail",
               "unknown effect falls back to base title and detail")
@@ -271,7 +390,8 @@ enum ModelTests {
             "now-playing-ca", "now-playing-colormatrix", "private-symbols", "display-brightness", "keyboard-brightness",
             "energy-mode", "lock-screen", "centerhud-hosting", "island-obstruction", "mission-control-policy",
             "keyline-backdrop", "client-layer-host", "menu-bar-suppression", "low-battery-notification",
-            "notification-suppression", "notification-suppression-dnd", "spotlight-dock",
+            "notification-suppression", "notification-suppression-dnd", "spotlight-dock", "spotlight-swift-hooks",
+            "notificationButtons",
         ]
         check(nonEffectFeatureKeys.allSatisfy { key in
             let en = featureDisplayName(key, language: .english)
