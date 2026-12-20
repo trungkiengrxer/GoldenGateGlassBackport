@@ -238,6 +238,8 @@ void gg_install_all(void) {
     callInstall("windowCorners", "gg_corners_install", ggSetting(@"GGApp.windowCorners"));
     callInstall("menuGlass", "gg_menu_glass_install", ggSetting(@"GGApp.menuGlass"));
     callInstall("alertGlow", "gg_alert_glow_install", ggSetting(@"GGApp.alertGlow"));
+    callInstall("servicesRollover", "gg_services_rollover_install", ggSetting(@"GGApp.servicesRollover"));
+    callInstall("toolbarConfigGlass", "gg_toolbar_config_glass_install", ggSetting(@"GGApp.toolbarConfigGlass"));
     callInstall("menuIcons", "gg_menu_icons_install", ggSetting(@"GGApp.menuIcons"));
     callInstall("appex", "gg_appex_env_install", ggSetting(@"GGApp.appex"));
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Appearance-Settings.extension"])

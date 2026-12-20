@@ -1,12 +1,15 @@
 // 27 style scroll pocket. Hooks by selector, runs after the original layout so AppKit does not overwrite our layers.
-// Top edge only.
-// Recipe choice (27: function 0x18b45aa9c, called from 0x18b47c6b8):
-// - hard style (setScrollPocketStyle 2) -> HardPocket.
+// Top and bottom edges (0 = top, 1 = bottom; NSScrollView only instantiates edges 0 and 1 on 26.6 and 27.3).
+// Recipe choice (27.3: 0x18b630940, effective style 0x18b65e794..0x18b65ea90):
+// - Reduce Transparency -> defer to native opaque pocket (GGRecipeNone).
 // - pocket over glass (scroll view in a sidebar) -> ThinFilmPocket(isOverGlass: true).
-// - title text on the toolbar (27: NSToolbarTitleStackView, element style 0, flag B) -> ThinFilmPocket; Photos 27 shows
-//   this milky band under its titled toolbar.
-// - otherwise (content scroll view) -> ConditionalPocketRecipe(base: ThinFilmPocket): in a key window with the mouse not
-//   over the bar every layer has alpha 0 (fully transparent, no divider); hover or a non-key window -> ThinFilm.
+// - hard style (setScrollPocketStyle 2) or visible NSBannerView (e.g. translucent NSTableHeaderView) / horizontal
+//   NSRulerView overlapping the pocket (27.3 behavioralVariance bit 1: 0x18b657480, 0x18b6574bc) -> HardPocket.
+// - title text on the toolbar (top edge only; 27: NSToolbarTitleStackView, element style 0, flag B) -> ThinFilmPocket;
+//   Photos 27 shows this milky band under its titled toolbar.
+// - otherwise (content scroll view / bottom edge) -> ConditionalPocketRecipe(base: ThinFilmPocket): in a key window
+//   with the mouse not over the bar every layer has alpha 0 (fully transparent, no divider); hover or a non-key window
+//   -> ThinFilm.
 // - titlebar pocket: Clear when a scroll view pocket covers it, ThinFilm with a toolbar title, otherwise Hard.
 // 27 ThinFilm (0x18b45e6d8, NSScrollPocketThinFilmUsesBlurFill branch, on by default) covers exactly the bar height without
 // spilling into the content: below is ContentBlurFill (variableBlur r 2-2.5 + blur-fill r 16 darken/lighten/normal, scale
@@ -28,6 +31,16 @@ void ggLog(NSString *fmt, ...);
 static IMP oPocketLayout;
 static NSHashTable *gPockets;
 static char kFilm, kHover, kHard, kCapture, kRecipe;
+static int gReduceTransparencyOverride = -1;
+
+static BOOL reduceTransparency(void) {
+    if (gReduceTransparencyOverride >= 0) return gReduceTransparencyOverride != 0;
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+}
+
+void gg_pocket_set_reduce_transparency_override(int mode) {
+    gReduceTransparencyOverride = mode;
+}
 
 // Clear: the titlebar pocket when the window has a scroll view pocket covering the same area (26.6 draws two pockets
 // on top of each other, 27 only one).
@@ -112,13 +125,40 @@ static BOOL scrolledFromEdge(NSView *p) {
     NSScrollView *s = [p.superview isKindOfClass:NSScrollView.class] ? (NSScrollView *)p.superview : nil;
     if (!s) return YES;   // titlebar pocket: the content below is unknown, treat as scrolled
     NSView *doc = s.documentView;
+    if (!doc) return NO;
     NSRect vis = s.documentVisibleRect;
+    if (intIvar(p, "edge", 0) == 1)
+        return doc.isFlipped ? NSMaxY(vis) < NSMaxY(doc.bounds) - 0.5 : NSMinY(vis) > NSMinY(doc.bounds) + 0.5;
     return doc.isFlipped ? NSMinY(vis) > NSMinY(doc.bounds) + 0.5 : NSMaxY(vis) < NSMaxY(doc.bounds) - 0.5;
 }
 
 static BOOL overGlass(NSView *p) {
     for (NSView *v = p.superview; v; v = v.superview)
         if ([v isKindOfClass:NSClassFromString(@"NSGlassEffectView")]) return YES;
+    return NO;
+}
+
+static BOOL viewOverlapsPocket(NSView *v, NSView *p) {
+    if (!v || v.isHidden || NSIsEmptyRect(v.bounds)) return NO;
+    return !NSIsEmptyRect(NSIntersectionRect([v convertRect:v.bounds toView:p], p.bounds));
+}
+
+/// Matches 27.3 NSScrollPocket effectiveStyle=Hard when any element with (_scrollPocketElementBehavioralVariance & 0x2) != 0
+/// (NSBannerView 0x18b657480, NSRulerView 0x18b6574bc) has a non-empty visible frame intersecting the pocket (0x18b65e794..0x18b65ea90).
+static BOOL hasHardForcingElement(NSScrollView *sv, NSView *p) {
+    if (sv.rulersVisible && sv.hasHorizontalRuler && viewOverlapsPocket(sv.horizontalRulerView, p)) return YES;
+    Class bannerCls = NSClassFromString(@"NSBannerView");
+    if (!bannerCls) return NO;
+    for (NSView *sub in sv.subviews) {
+        if (sub.isHidden || sub == sv.contentView) continue;
+        if ([sub isKindOfClass:bannerCls] && viewOverlapsPocket(sub, p)) return YES;
+        // _headerClipView is a non-content NSClipView subview; NSTableHeaderView inserts a sibling NSBannerView inside it
+        // only when _hasTranslucency && drawsBackground && !_viewOverridesDrawing (27.3 0x18a4ad614).
+        if ([sub isKindOfClass:NSClipView.class]) {
+            for (NSView *child in sub.subviews)
+                if ([child isKindOfClass:bannerCls] && viewOverlapsPocket(child, p)) return YES;
+        }
+    }
     return NO;
 }
 
@@ -137,9 +177,12 @@ static BOOL scrollPocketCovers(NSView *v, NSRect r) {
 }
 
 static GGRecipe recipeFor(NSView *p) {
-    if (intIvar(p, "edge", -1) != 0) return GGRecipeNone;   // NSScrollPocketEdge: top edge only (0 = top, measured in a test app)
+    if (reduceTransparency()) return GGRecipeNone;
+    NSInteger edge = intIvar(p, "edge", -1);
+    if (edge != 0 && edge != 1) return GGRecipeNone;   // NSScrollPocketEdge: 0 = top, 1 = bottom (NSScrollView only creates 0 & 1)
     BOOL titlebar = ![p.superview isKindOfClass:NSScrollView.class];   // NSTitlebarBackgroundView, 26.6 sets style 2
     if (titlebar) {
+        if (edge != 0) return GGRecipeNone;
         if (scrollPocketCovers(p.window.contentView, [p convertRect:p.bounds toView:nil])) return GGRecipeClear;
         // Same tree as a scroll view pocket: title -> ThinFilm, an untitled toolbar -> Conditional (a key window shows no
         // bar over content that is not scrolling, e.g. App Store while a page loads), no toolbar -> Hard.
@@ -147,8 +190,8 @@ static GGRecipe recipeFor(NSView *p) {
         return p.window.toolbar.isVisible ? GGRecipeConditional : GGRecipeHard;
     }
     if (overGlass(p)) return GGRecipeThinFilmOverGlass;
-    if (intIvar(p, "style", 0) == 2) return GGRecipeHard;
-    return titleOver(p) ? GGRecipeThinFilm : GGRecipeConditional;
+    if (intIvar(p, "style", 0) == 2 || hasHardForcingElement((NSScrollView *)p.superview, p)) return GGRecipeHard;
+    return (edge == 0 && titleOver(p)) ? GGRecipeThinFilm : GGRecipeConditional;
 }
 
 // ---- ThinFilm ----
@@ -214,17 +257,30 @@ static void layoutFilm(NSView *p, GGRecipe r) {
     float sat = glass ? 1.0f : 1.25f;
     float replayAlpha = dark ? 0.6f : 0.5f;
     float replaySat = MAX(0, sat - (sat - 1) / replayAlpha);
-    CGFloat h = p.bounds.size.height;
+    BOOL bottom = intIvar(p, "edge", 0) == 1;
+    CGFloat w = p.bounds.size.width, h = p.bounds.size.height;
     CGFloat radius = 2 + 0.5 * MIN(MAX((h - 52) / 38, 0), 1);   // 0x18b45efd0: 2 + 0.5·clamp((d10 - 52)/38)
     CGFloat replayScale = glass ? 1.0 : 0.25;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     film.hidden = NO;
-    film.frame = NSMakeRect(0, -0.5, p.bounds.size.width, h + 0.5);   // bottom 0.5 pt for the divider
+    // Non-flipped pocket/host coords (y=0 bottom, y=h top): top edge puts 0.5 pt divider below y=0;
+    // bottom edge anchors layers at (0, 0, w, h) and places 0.5 pt divider at top border y=h (27.3 0x18b638580..0x18b6389a0).
+    film.frame = bottom ? NSMakeRect(0, 0, w, h + 0.5) : NSMakeRect(0, -0.5, w, h + 0.5);
     NSArray<CALayer *> *ls = film.layer.sublayers;
-    NSRect bar = NSMakeRect(0, 0.5, p.bounds.size.width, h);
+    NSRect bar = bottom ? NSMakeRect(0, 0, w, h) : NSMakeRect(0, 0.5, w, h);
     for (CALayer *l in ls) l.frame = bar;
+    // Gradient mask orientation mirrors top vs bottom in non-flipped CA coords (27.3 0x18b63b970..0x18b63ba50:
+    // edge 0 -> (0.5, s)->(0.5, e), edge 1 -> (0.5, 1-s)->(0.5, 1-e), ThinFilm span s=0, e=1).
+    CAGradientLayer *mask = [ls[LBlur].mask isKindOfClass:CAGradientLayer.class] ? (CAGradientLayer *)ls[LBlur].mask : [CAGradientLayer layer];
+    mask.name = @"ThinFilmMask";
+    mask.frame = NSMakeRect(0, 0, w, h);
+    CGColorRef opaque = [NSColor colorWithWhite:1 alpha:1].CGColor;
+    mask.colors = @[(__bridge id)opaque, (__bridge id)opaque];
+    mask.startPoint = CGPointMake(0.5, bottom ? 1.0 : 0.0);
+    mask.endPoint = CGPointMake(0.5, bottom ? 0.0 : 1.0);
+    ls[LBlur].mask = mask;
     // Simplification: uniform background blur r 2-2.5 instead of variableBlur with mask 0.25 (0.4 with floating elements) -> 1.0
     // over the ramp; difference < 2 pt radius, add the mask if it looks off.
     [ls[LBlur] setValue:@0.5 forKey:@"scale"];
@@ -236,7 +292,7 @@ static void layoutFilm(NSView *p, GGRecipe r) {
     [ls[LReplay] setValue:captureGroup(p, replayScale) forKey:@"groupName"];
     [ls[LReplay] setValue:@(replayScale) forKey:@"scale"];
     ls[LReplay].filters = glass ? @[saturate(replaySat, 0)] : @[blur(16), saturate(replaySat, 0)];
-    ls[LSep].frame = NSMakeRect(0, 0, p.bounds.size.width, 0.5);
+    ls[LSep].frame = bottom ? NSMakeRect(0, h, w, 0.5) : NSMakeRect(0, 0, w, 0.5);
     ls[LSep].backgroundColor = [NSColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.07 : 0.1].CGColor;
     [CATransaction commit];
 
@@ -272,23 +328,24 @@ static void layoutHard(NSView *p) {
         [p addSubview:v positioned:NSWindowAbove relativeTo:nil];
         objc_setAssociatedObject(p, &kHard, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    BOOL dark = isDark(p);
+    BOOL dark = isDark(p), bottom = intIvar(p, "edge", 0) == 1;
     float sat = p.window.isKeyWindow ? 1.25f : 1.0f, alpha = 0.85f * (1 - 0.03f);
     CGFloat w = p.bounds.size.width, h = p.bounds.size.height;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     v.hidden = NO;
-    v.frame = NSMakeRect(0, -0.5, w, h + 0.5);   // bottom 0.5 pt for the divider
+    v.frame = bottom ? NSMakeRect(0, 0, w, h + 0.5) : NSMakeRect(0, -0.5, w, h + 0.5);
     NSArray<CALayer *> *ls = v.layer.sublayers;
-    for (CALayer *l in ls) l.frame = NSMakeRect(0, 0.5, w, h);
+    NSRect bar = bottom ? NSMakeRect(0, 0, w, h) : NSMakeRect(0, 0.5, w, h);
+    for (CALayer *l in ls) l.frame = bar;
     [ls[HBlur] setValue:@0.25 forKey:@"scale"];
     ls[HBlur].filters = @[blur(6), saturate(sat, 0.03f)];
     [ls[HReplay] setValue:captureGroup(p, 1.0) forKey:@"groupName"];
     [ls[HReplay] setValue:@1.0 forKey:@"scale"];
     ls[HReplay].filters = @[saturate(MAX(0, sat - (sat - 1) / alpha), 0.03f)];
     ls[HReplay].opacity = alpha;
-    ls[HSep].frame = NSMakeRect(0, 0, w, 0.5);
+    ls[HSep].frame = bottom ? NSMakeRect(0, h, w, 0.5) : NSMakeRect(0, 0, w, 0.5);
     ls[HSep].backgroundColor = [NSColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.07 : 0.1].CGColor;
     [CATransaction commit];
 }
@@ -367,6 +424,9 @@ void gg_pocket_install(void) {
         if (![clip isKindOfClass:NSClipView.class]) return;
         for (NSView *p in gPockets.allObjects) if (p.superview == clip.superview) p.needsLayout = YES;
     }];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                                                                object:nil queue:nil
+                                                            usingBlock:^(NSNotification *n) { relayout(nil); }];
     ggLog(@"pocket: NSScrollPocket %@", a ? @"hooked" : @"not hooked");
     gg_feature_log("pocket", a, "pocket swizzle failed");
 }

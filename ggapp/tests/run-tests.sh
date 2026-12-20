@@ -9,13 +9,9 @@ clang -arch x86_64 -fobjc-arc -O2 -Wall -framework Foundation $here/missioncontr
 $t/missioncontrol-tests || exit 1
 clang -arch x86_64 -O2 -Wall $here/bento.m -o $t/bento-tests || exit 1
 $t/bento-tests || exit 1
-# Optional retained 26.7.4 image: execute patches only in a private test mapping.
-assets=${GG_APPLE_BIN:-${here:h:h}/apple-bin}
-for image in "$assets"/{,pending/}macos26.7.4-25G429/bin/25G429__MacOS/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter; do
-    [[ -f $image ]] || continue
-    xcrun lipo "$image" -thin x86_64 -output "$t/cc2674" || exit 1
-    $t/bento-tests "$t/cc2674" || exit 1
-done
+# Optional retained macOS 26.5 - 26.7.4 ControlCenter images: execute patches only in private test mappings.
+zsh $here/bento-offline.sh || exit 1
+GG_APPLE_BIN=$t/nonexistent-apple-bin zsh $here/bento-offline.sh || exit 1
 clang -arch x86_64 -fobjc-arc -O2 -Wall -c ${here:h}/Legibility/BentoWindow.m -o $t/bento-window.o || exit 1
 clang -arch x86_64 -O2 -Wall -c $here/bento-window.m -o $t/bento-policy.o || exit 1
 swiftc -target x86_64-apple-macos26.0 -parse-as-library -O $here/bento-window.swift $t/bento-window.o $t/bento-policy.o -o $t/bento-window || exit 1
@@ -292,6 +288,11 @@ zsh $here/spotlight.sh || fail=1
 zsh $here/notification-buttons.sh || fail=1
 zsh $here/control-lens.sh || fail=1
 zsh $here/alert-glow.sh || fail=1
+zsh $here/flex-glass-button.sh || fail=1
+zsh $here/services-rollover.sh || fail=1
+zsh $here/toolbar-config-glass.sh || fail=1
+zsh $here/pocket-273.sh || fail=1
+zsh $here/cli.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
     DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }
