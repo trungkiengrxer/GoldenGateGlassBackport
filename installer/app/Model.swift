@@ -76,6 +76,8 @@ private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
     "sidebarGlass": ("Kiểu kính thanh bên", "Dùng công thức kính của macOS 27 cho các thanh bên được hỗ trợ."),
     "windowCorners": ("Góc cửa sổ", "Áp dụng kiểu bo góc của macOS 27 cho các cửa sổ được hỗ trợ."),
     "alertGlow": ("Ánh sáng kính hộp thoại cảnh báo", "Hiển thị ánh kính nhẹ theo con trỏ của macOS 27.3 trên hộp thoại và bảng cảnh báo."),
+    "servicesRollover": ("Nút kính Dịch vụ & Chia sẻ", "Áp dụng kiểu nút kính macOS 27.3 cho nút menu thả xuống dịch vụ và chia sẻ khi di chuột."),
+    "toolbarConfigGlass": ("Bảng tùy chỉnh thanh công cụ kính", "Áp dụng giao diện nền kính macOS 27.3 cho bảng tùy chỉnh thanh công cụ."),
     "pocket": ("Hiệu ứng mép cuộn", "Hiển thị dải kính mờ ở nơi nội dung cuộn bên dưới các nút điều khiển."),
     "legibility": ("Độ trong suốt kính trong ứng dụng", "Áp dụng thiết lập độ trong suốt kính cho các ứng dụng được hỗ trợ."),
     "systemUI": ("Độ trong suốt kính trong Dock và Trung tâm điều khiển", "Áp dụng thiết lập độ trong suốt kính cho các giao diện hệ thống được hỗ trợ."),
@@ -107,6 +109,8 @@ let effects = [
     Effect(key: "sidebarGlass", title: "Sidebar Glass Recipe", detail: "Use the macOS 27 glass recipe for supported sidebars.", defaultOn: false),
     Effect(key: "windowCorners", title: "Window Corners", detail: "Apply the macOS 27 corner shape to supported windows.", defaultOn: true),
     Effect(key: "alertGlow", title: "Alert Glass Glow", detail: "Show the macOS 27.3 subtle pointer glow on glass alert dialogs and sheets.", defaultOn: true),
+    Effect(key: "servicesRollover", title: "Services Rollover Glass Button", detail: "Apply the macOS 27.3 glass button style to hover rollover sharing and services menus.", defaultOn: true),
+    Effect(key: "toolbarConfigGlass", title: "Toolbar Customize Glass Sheet", detail: "Apply the macOS 27.3 glass surface to the Customize Toolbar sheet.", defaultOn: true),
     Effect(key: "menuGlass", title: "Interactive Menus", detail: "Animate glass highlights as you move through menus.", defaultOn: true),
     Effect(key: "menuIcons", title: "Simplified Menu Icons", detail: "Use macOS 27.3 menu icon visibility while keeping meaningful images.", defaultOn: true),
     Effect(key: "appex", title: "App Extensions", detail: "Extend the effects to supported app extensions.", defaultOn: true),
@@ -131,7 +135,7 @@ enum EffectGroup: String, CaseIterable, Identifiable {
         case .controlsAndMenus:
             return ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "segmentedLens", "controlLens", "menuGlass", "menuIcons"]
         case .windowsAndSidebars:
-            return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "pocket"]
+            return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "servicesRollover", "toolbarConfigGlass", "pocket"]
         case .transparencyAndRecipes:
             return ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"]
         case .extensions:

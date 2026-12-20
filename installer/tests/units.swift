@@ -54,13 +54,13 @@ enum ModelTests {
               && systemInterfaceService(forExcludedName: "Spotlight.app") == "com.apple.Spotlight",
               "maps remaining system UI guards to launchd agents")
         check(systemInterfaceService(forExcludedName: "com.apple.finder") == nil, "regular app exclusion has no system restart service")
-        check(effects.count == 21 && Set(effects.map(\.key)).count == 21, "all 21 effects, no duplicate keys")
+        check(effects.count == 23 && Set(effects.map(\.key)).count == 23, "all 23 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
         check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
         check(islandEffects.count == 6 && Set(islandEffects.map(\.key)).count == 6, "all 6 Dynamic Island settings, no duplicate keys")
         check(spotlightEffects.count == 2 && Set(spotlightEffects.map(\.key)).count == 2, "all 2 Spotlight Campo settings, no duplicate keys")
-        check(allEffects.count == 29 && Set(allEffects.map(\.key)).count == 29 && Set(allEffects.map(\.prefKey)).count == 29, "all 29 settings have unique keys and prefKeys")
+        check(allEffects.count == 31 && Set(allEffects.map(\.key)).count == 31 && Set(allEffects.map(\.prefKey)).count == 31, "all 31 settings have unique keys and prefKeys")
         check(spotlightEffects.map(\.prefKey) == ["GGApp.spotlightCampo", "GGApp.spotlightDock"], "spotlight settings use exact GGApp keys")
         check(spotlightEffects.allSatisfy(\.defaultOn), "spotlight Campo and docking are enabled by default")
         check(!isSpotlightSubtoggleDisabled(key: "spotlightCampo", appOff: false, spotlightOn: false, islandOn: false), "spotlight master stays enabled when spotlight is off")
@@ -206,6 +206,8 @@ enum ModelTests {
         check(featureDisplayName("segmentedLens") == "Segmented Control Lens", "segmentedLens reuses effect title")
         check(featureDisplayName("controlLens") == "Switch & Slider Lens", "controlLens reuses effect title")
         check(featureDisplayName("alertGlow") == "Alert Glass Glow", "alertGlow reuses effect title")
+        check(featureDisplayName("servicesRollover") == "Services Rollover Glass Button", "servicesRollover reuses effect title")
+        check(featureDisplayName("toolbarConfigGlass") == "Toolbar Customize Glass Sheet", "toolbarConfigGlass reuses effect title")
         check(featureDisplayName("fastControlCenter") == "Fast Control Center", "fastControlCenter reuses effect title")
         check(featureDisplayName("notificationButtons") == "Notification Center Glass Buttons", "notificationButtons has a readable name")
         check(featureDisplayName("facetime-call") == "FaceTime Calls", "FaceTime call has a readable name")
@@ -334,6 +336,24 @@ enum ModelTests {
         check(systemInterfaceRestarts(key: "alertGlow").isEmpty,
               "alertGlow only requires reopening apps, not restarting system interfaces")
 
+        let servicesRollover = effects.first { $0.key == "servicesRollover" }
+        check(servicesRollover?.defaultOn == true && servicesRollover?.prefKey == "GGApp.servicesRollover",
+              "servicesRollover defaults on using GGApp.servicesRollover")
+        check(servicesRollover?.localizedTitle(.english) == "Services Rollover Glass Button"
+              && servicesRollover?.localizedTitle(.vietnamese) == "Nút kính Dịch vụ & Chia sẻ",
+              "servicesRollover toggle is localized")
+        check(systemInterfaceRestarts(key: "servicesRollover").isEmpty,
+              "servicesRollover only requires reopening apps, not restarting system interfaces")
+
+        let toolbarConfigGlass = effects.first { $0.key == "toolbarConfigGlass" }
+        check(toolbarConfigGlass?.defaultOn == true && toolbarConfigGlass?.prefKey == "GGApp.toolbarConfigGlass",
+              "toolbarConfigGlass defaults on using GGApp.toolbarConfigGlass")
+        check(toolbarConfigGlass?.localizedTitle(.english) == "Toolbar Customize Glass Sheet"
+              && toolbarConfigGlass?.localizedTitle(.vietnamese) == "Bảng tùy chỉnh thanh công cụ kính",
+              "toolbarConfigGlass toggle is localized")
+        check(systemInterfaceRestarts(key: "toolbarConfigGlass").isEmpty,
+              "toolbarConfigGlass only requires reopening apps, not restarting system interfaces")
+
         let notifButtons = effects.first { $0.key == "notificationGlassButtons" }
         check(notifButtons?.defaultOn == true && notifButtons?.prefKey == "GGApp.notificationGlassButtons",
               "notificationGlassButtons defaults on using GGApp.notificationGlassButtons")
@@ -345,7 +365,7 @@ enum ModelTests {
         check(EffectGroup.allCases.count == 4, "effects are organized into 4 groups")
         check(EffectGroup.controlsAndMenus.groupedEffects.map(\.key) == ["flex", "flexGlassButton", "trafficLights", "toolbarPress", "segmentedLens", "controlLens", "menuGlass", "menuIcons"],
               "Controls & Menus group matches exact keys")
-        check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "pocket"],
+        check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "servicesRollover", "toolbarConfigGlass", "pocket"],
               "Windows & Sidebars group matches exact keys")
         check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"],
               "Transparency & Recipes group matches exact keys")
@@ -353,7 +373,7 @@ enum ModelTests {
               "Extensions group matches exact keys")
         let groupedKeys = EffectGroup.allCases.flatMap(\.groupedEffects).map(\.key)
         check(groupedKeys.count == effects.count && Set(groupedKeys) == Set(effects.map(\.key)),
-              "effect groups form a complete partition of all 21 effects")
+              "effect groups form a complete partition of all 23 effects")
         check(EffectGroup.allCases.allSatisfy { !$0.title(in: .english).isEmpty && !$0.title(in: .vietnamese).isEmpty && $0.title(in: .english) != $0.title(in: .vietnamese) },
               "all effect group headers are localized in EN and VI")
 
@@ -369,7 +389,7 @@ enum ModelTests {
             !$0.localizedTitle(.vietnamese).isEmpty &&
             !$0.localizedDetail(.vietnamese).isEmpty &&
             $0.localizedDetail(.vietnamese) != $0.detail
-        }, "all 28 effects have complete EN and VI localization")
+        }, "all 31 effects have complete EN and VI localization")
         let customEffect = Effect(key: "customUnknown", title: "Custom Title", detail: "Custom Detail", defaultOn: false)
         check(customEffect.localizedTitle(.vietnamese) == "Custom Title" && customEffect.localizedDetail(.vietnamese) == "Custom Detail",
               "unknown effect falls back to base title and detail")
