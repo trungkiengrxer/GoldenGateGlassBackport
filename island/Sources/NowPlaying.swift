@@ -6,6 +6,7 @@ import AppKit
 struct NowPlayingInfo: Equatable {
     var title: String?
     var artist: String?
+    var album: String?
     var duration: Double?
     var elapsed: Double
     var rate: Double
@@ -26,14 +27,16 @@ struct NowPlayingInfo: Equatable {
         let title: String? = value("Title"), artist: String? = value("Artist")
         guard title != nil || artist != nil else { return nil }
         self.init(title: title, artist: artist, duration: value("Duration"), elapsed: value("ElapsedTime") ?? 0,
-                  rate: value("PlaybackRate") ?? 0, timestamp: value("Timestamp") ?? now, artwork: value("ArtworkData"))
+                  rate: value("PlaybackRate") ?? 0, timestamp: value("Timestamp") ?? now, artwork: value("ArtworkData"),
+                  album: value("Album"))
         if let id: String = value("ContentItemIdentifier"), !id.isEmpty { contentID = id }
         if let id: NSNumber = value("UniqueIdentifier"), CFGetTypeID(id) != CFBooleanGetTypeID(),
            let number = UInt64(id.stringValue), number != 0 { uniqueID = number }
     }
 
-    init(title: String?, artist: String?, duration: Double?, elapsed: Double, rate: Double, timestamp: Date, artwork: Data?) {
-        self.title = title; self.artist = artist; self.duration = duration
+    init(title: String?, artist: String?, duration: Double?, elapsed: Double, rate: Double, timestamp: Date, artwork: Data?,
+         album: String? = nil) {
+        self.title = title; self.artist = artist; self.album = album; self.duration = duration
         self.elapsed = elapsed; self.rate = rate; self.timestamp = timestamp; self.artwork = artwork
     }
 
@@ -233,6 +236,7 @@ final class NowPlayingSource {
             resolved.info?.contentID = cur.contentID ?? old.contentID
             resolved.info?.uniqueID = cur.uniqueID ?? old.uniqueID
             if cur.artwork == nil { resolved.info?.artwork = old.artwork }
+            if cur.album == nil { resolved.info?.album = old.album }
             resolved.skipIntervals = previous.skipIntervals
         }
         return resolved
