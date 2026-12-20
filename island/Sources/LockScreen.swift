@@ -68,17 +68,24 @@ enum LockScreenAction: Equatable {
     case stopScreenRecording
     case mediaTransport
     case timerControl
+    case alarmControl
     case volumeBrightness
     case lowPowerMode
 }
 
-/// 27.3 CenterHUD lock-screen visibility, expansion (sub_1001f3270, 0x1000b21e8, 0x1000ad3f0, 0x1000b9e5c) [V]
-/// and security boundary rules (never launch apps, open files, or reveal private actions while locked).
+/// 27.3 CenterHUD lock-screen visibility, expansion (sub_1001f3270, 0x1000b21e8, 0x1000ad3f0, 0x1000b9e5c,
+/// sub_10000aebc, 0x10000bd28) [V] and security boundary rules (never launch apps, open files, or reveal private actions while locked).
 enum LockScreenPolicy {
     private static func isTimer(_ element: PassiveElement, bundleID: String?, kind: String?) -> Bool {
         guard bundleID == TimerActivityClient.bundleID, case let .client(id) = element else { return false }
         if let kind { return kind == "timer" }
         return id.hasSuffix("/" + TimerActivityClient.rawActivityID)
+    }
+
+    private static func isAlarm(_ element: PassiveElement, bundleID: String?, kind: String?) -> Bool {
+        guard bundleID == AlarmActivityClient.bundleID, case let .client(id) = element else { return false }
+        if let kind { return kind == "alarm" }
+        return AlarmActivityClient.matchesActivityID(id)
     }
 
     static func allowsBannerDisplay(mode: LockScreenMode) -> Bool {
@@ -87,7 +94,7 @@ enum LockScreenPolicy {
 
     static func allowsDisplay(_ element: PassiveElement, bundleID: String?, isAirDropFinished: Bool,
                               mode: LockScreenMode, activityKind: String? = nil, showLiveActivities: Bool = true,
-                              showsOnLockScreen: Bool = false) -> Bool {
+                              showsOnLockScreen: Bool = false, isAlerting: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
         if !mode.isLocked { return true }
         switch element {
@@ -97,6 +104,11 @@ enum LockScreenPolicy {
             return true
         case .client:
             if isTimer(element, bundleID: bundleID, kind: activityKind) { return true }
+            if isAlarm(element, bundleID: bundleID, kind: activityKind) {
+                // 27.3 0x10000bd28: firing Alarm (alertAssertion != nil) breaks through even when showLiveActivities == false;
+                // sub_10000aebc: snoozed Alarm shows on Lock Screen iff showLiveActivities == true.
+                return isAlerting || showLiveActivities
+            }
             return showLiveActivities && showsOnLockScreen
         }
     }
@@ -105,15 +117,19 @@ enum LockScreenPolicy {
                                     activityKind: String? = nil,
                                     showLiveActivities: Bool = true,
                                     showsOnLockScreen: Bool = false,
-                                    allowsLockScreenExpansion: Bool = false) -> Bool {
+                                    allowsLockScreenExpansion: Bool = false,
+                                    isAlerting: Bool = false) -> Bool {
         if mode.shouldHideIsland { return false }
         if !mode.isLocked { return true }
         switch element {
         case .nowPlaying:
             return true
         case .client:
-            // ClockAngel also owns Alarm and Stopwatch; the Timer exception must not grant their controls lock-screen access.
+            // ClockAngel also owns Stopwatch; neither Timer nor Alarm exceptions grant Stopwatch or unknown kinds lock-screen access.
             if isTimer(element, bundleID: bundleID, kind: activityKind) { return true }
+            if isAlarm(element, bundleID: bundleID, kind: activityKind) {
+                return isAlerting || showLiveActivities
+            }
             return showLiveActivities && showsOnLockScreen && allowsLockScreenExpansion
         case .airDrop, .media:
             return false
@@ -124,12 +140,14 @@ enum LockScreenPolicy {
                                      activityKind: String? = nil,
                                      showLiveActivities: Bool = true,
                                      showsOnLockScreen: Bool = false,
-                                     allowsLockScreenExpansion: Bool = false) -> Bool {
+                                     allowsLockScreenExpansion: Bool = false,
+                                     isAlerting: Bool = false) -> Bool {
         guard mode.isLocked, let expanded else { return false }
         return !allowsUserExpansion(expanded, bundleID: bundleID, mode: mode, activityKind: activityKind,
                                     showLiveActivities: showLiveActivities,
                                     showsOnLockScreen: showsOnLockScreen,
-                                    allowsLockScreenExpansion: allowsLockScreenExpansion)
+                                    allowsLockScreenExpansion: allowsLockScreenExpansion,
+                                    isAlerting: isAlerting)
     }
 
     static func allowsAction(_ action: LockScreenAction, mode: LockScreenMode) -> Bool {
@@ -137,7 +155,7 @@ enum LockScreenPolicy {
         switch action {
         case .openFile, .openApp, .stopScreenRecording:
             return false
-        case .mediaTransport, .timerControl, .volumeBrightness, .lowPowerMode:
+        case .mediaTransport, .timerControl, .alarmControl, .volumeBrightness, .lowPowerMode:
             return true
         }
     }

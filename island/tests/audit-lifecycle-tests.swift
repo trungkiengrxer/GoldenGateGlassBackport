@@ -33,13 +33,19 @@ enum AuditLifecycleTests {
         var hidden = HiddenLiveActivityStack<PassiveElement>()
         var expanded: String? = nil
 
-        // Alarm snooze -> swipe-hidden -> fires while unlocked -> must reveal and expand.
+        // Firing alarm stays hidden when screen is dark (blackshield), but breaks through on lockedLogin (27.3 0x10000bd28) and unlocked.
         hidden.hide(.client("1/alarm"))
         ok(hidden.contains(.client("1/alarm")), "autoExpand.alarmInitiallyHidden")
+        let alarmDark = applyClientAutoExpand(id: "1/alarm", trigger: .alarm, lockMode: .blackshield,
+                                              hidden: &hidden, clientExpanded: &expanded)
+        ok(!alarmDark && hidden.contains(.client("1/alarm")) && expanded == nil,
+           "autoExpand.alarmBlockedWhenScreenDarkKeepsHidden")
         let alarmLocked = applyClientAutoExpand(id: "1/alarm", trigger: .alarm, lockMode: .lockedLogin,
                                                 hidden: &hidden, clientExpanded: &expanded)
-        ok(!alarmLocked && hidden.contains(.client("1/alarm")) && expanded == nil,
-           "autoExpand.alarmBlockedWhenLockedKeepsHidden")
+        ok(alarmLocked && !hidden.contains(.client("1/alarm")) && expanded == "1/alarm",
+           "autoExpand.alarmBreaksThroughOnLockScreen")
+        expanded = nil
+        hidden.hide(.client("1/alarm"))
         let alarmUnlocked = applyClientAutoExpand(id: "1/alarm", trigger: .alarm, lockMode: .unlocked,
                                                   hidden: &hidden, clientExpanded: &expanded)
         ok(alarmUnlocked && !hidden.contains(.client("1/alarm")) && expanded == "1/alarm",

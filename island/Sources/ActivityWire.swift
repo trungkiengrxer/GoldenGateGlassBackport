@@ -110,6 +110,8 @@ struct StartRequest: Codable, Equatable, Sendable {
     var replacesMicrophoneActivity: Bool? = nil
     var interactiveRects: [String: [ActivityRect]]? = nil
     var expandedLayout: ActivityExpandedLayout? = nil
+    var isAlerting: Bool? = nil
+    var relevanceScore: Double? = nil
 }
 
 struct UpdateRequest: Codable, Equatable, Sendable {
@@ -119,6 +121,8 @@ struct UpdateRequest: Codable, Equatable, Sendable {
     var preferredMode: ActivityMode? = nil
     var interactiveRects: [String: [ActivityRect]]? = nil
     var expandedLayout: ActivityExpandedLayout? = nil
+    var isAlerting: Bool? = nil
+    var relevanceScore: Double? = nil
 }
 
 struct EndRequest: Codable, Equatable, Sendable {

@@ -20,6 +20,8 @@ struct ClientActivity: Equatable {
     var replacesMicrophoneActivity: Bool = false
     var interactiveRects: [ActivityVariant: [CGRect]] = [:]
     var expandedLayout: ActivityExpandedLayout = .automatic
+    var isAlerting: Bool = false
+    var relevanceScore: Double = 0
     var id: String { "\(token)/\(activityID)" }
 }
 
@@ -82,6 +84,8 @@ final class ActivityRegistry {
             let expandsLock = req.allowsLockScreenExpansion ?? false
             let hidesAV = req.hidesAttachedAVModule ?? false
             let replacesMic = req.replacesMicrophoneActivity ?? false
+            let alerting = req.isAlerting ?? false
+            let relevance = req.relevanceScore ?? 0
             let activityID: String
             if let idx = activities.firstIndex(where: { $0.token == req.token && $0.activityID == req.activityID }) {
                 let old = activities[idx]
@@ -98,7 +102,8 @@ final class ActivityRegistry {
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
                                              hidesAttachedAVModule: hidesAV, replacesMicrophoneActivity: replacesMic,
                                              interactiveRects: rects,
-                                             expandedLayout: req.expandedLayout ?? .automatic)
+                                             expandedLayout: req.expandedLayout ?? .automatic,
+                                             isAlerting: alerting, relevanceScore: relevance)
                 activities[idx] = updated
                 activityID = updated.id
                 sortActivities()
@@ -110,15 +115,18 @@ final class ActivityRegistry {
                    queue.count(where: { if case .ended = $0 { return true }; return false }) >= Self.eventLimit - 4 {
                     return encodeActivity(ActivityReply(ok: false, error: "poll pending events before starting"))
                 }
-                // 27.3 maximumLiveActivitiesPerApp = 1: replace any existing activity from the same bundle.
-                let replaced = activities.filter { $0.bundleID == client.bundleID }
-                if !replaced.isEmpty {
-                    activities.removeAll { $0.bundleID == client.bundleID }
-                    for old in replaced {
-                        pendingDismiss.removeValue(forKey: old.id)?.cancel()
-                        lastMode.removeValue(forKey: old.id)
-                        discardEvents(for: old)
-                        enqueue(.ended(activityID: old.activityID), for: old.token)
+                // 27.3 maximumLiveActivitiesPerApp = 1 for external bundles; ClockAngel siblings (Alarms, Timer,
+                // Stopwatch) coexist in the registry and are arbitrated by LimitLiveActivitiesPerAppStep (sub_10000e13c).
+                if client.bundleID != TimerActivityClient.bundleID {
+                    let replaced = activities.filter { $0.bundleID == client.bundleID }
+                    if !replaced.isEmpty {
+                        activities.removeAll { $0.bundleID == client.bundleID }
+                        for old in replaced {
+                            pendingDismiss.removeValue(forKey: old.id)?.cancel()
+                            lastMode.removeValue(forKey: old.id)
+                            discardEvents(for: old)
+                            enqueue(.ended(activityID: old.activityID), for: old.token)
+                        }
                     }
                 }
                 let order = nextOrder
@@ -129,7 +137,8 @@ final class ActivityRegistry {
                                              showsOnLockScreen: showsLock, allowsLockScreenExpansion: expandsLock,
                                              hidesAttachedAVModule: hidesAV, replacesMicrophoneActivity: replacesMic,
                                              interactiveRects: rects,
-                                             expandedLayout: req.expandedLayout ?? .automatic)
+                                             expandedLayout: req.expandedLayout ?? .automatic,
+                                             isAlerting: alerting, relevanceScore: relevance)
                 activities.append(created)
                 activityID = created.id
                 sortActivities()
@@ -172,6 +181,14 @@ final class ActivityRegistry {
             }
             if let layout = req.expandedLayout, activities[idx].expandedLayout != layout {
                 activities[idx].expandedLayout = layout
+                changed = true
+            }
+            if let alerting = req.isAlerting, activities[idx].isAlerting != alerting {
+                activities[idx].isAlerting = alerting
+                changed = true
+            }
+            if let relevance = req.relevanceScore, activities[idx].relevanceScore != relevance {
+                activities[idx].relevanceScore = relevance
                 changed = true
             }
             let updatedID = activities[idx].id

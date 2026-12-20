@@ -19,7 +19,8 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         colors()
         transfersBridge()
         receiveCorrelation()
-        MainActor.assumeIsolated { renders(); expanded(); animation() }
+        askRequest()
+        MainActor.assumeIsolated { renders(); expanded(); animation(); askRequestViews() }
         exit(failures == 0 ? 0 : 1)
     }
 
@@ -1173,5 +1174,407 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
            && readState("meta") == 0
            && readState("0") == 0 && readState("1") == 0 && readState("2") == 0 && readState("3") == 0,
            "corr.clearZeroesAllAndSecondClearNoOp")
+    }
+
+    static func askRequest() {
+        func snap(_ obj: [String: Any]) -> AirDropTransfersSnapshot? {
+            guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+            return parseAirDropTransfersSnapshot(data)
+        }
+
+        let askTransferID = "AA11BB22-CC33-DD44-EE55-FF6677889900"
+        let acceptUUID = UUID()
+        let acceptAppUUID = UUID()
+        let declineUUID = UUID()
+
+        // Create a real 640x480 PNG to verify ImageIO downsampling on askRequest._smallPreviewImage.
+        var largePNGData: Data? = nil
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 480,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) {
+            largePNGData = rep.representation(using: .png, properties: [:])
+        }
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!
+
+        // 1. Parse waitingForAskResponse with Single accept action + preview/senderIcon downsampling.
+        let singleAskJSON: [String: Any] = [
+            "receiveTransfers": [
+                ["id": askTransferID],
+                [
+                    "receiveID": "99999999-8888-7777-6666-555555555555",
+                    "askRequest": [
+                        "id": ["id": askTransferID],
+                        "senderCompositeName": "Alice’s iPhone",
+                        "itemsDescription": "a photo",
+                        "_smallPreviewImage": (largePNGData ?? tinyPNG).base64EncodedString(),
+                        "_senderIcon": tinyPNG.base64EncodedString(),
+                    ],
+                    "state": [
+                        "waitingForAskResponse": [
+                            "request": [
+                                "id": "REQ-1",
+                                "isAnswered": false,
+                                "style": [
+                                    "inline": [
+                                        "title": "Alice’s iPhone",
+                                        "prompt": "“Alice’s iPhone” would like to share a photo.",
+                                        "acceptActions": [
+                                            [
+                                                "single": [
+                                                    "_0": [
+                                                        "id": "accept-default",
+                                                        "buttonConfiguration": ["text": ["localizedTitle": "Accept"]],
+                                                        "prominent": true,
+                                                        "hidden": false,
+                                                        "defaultAnswer": ["default": [:]],
+                                                        "operation": ["uuid": acceptUUID.uuidString],
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        "declineAction": [
+                                            "id": "decline-default",
+                                            "buttonConfiguration": ["text": ["localizedTitle": "Decline"]],
+                                            "hidden": false,
+                                            "operation": ["uuid": declineUUID.uuidString],
+                                        ],
+                                    ]
+                                ],
+                            ]
+                        ]
+                    ],
+                ],
+            ],
+            "sendTransfers": [],
+        ]
+        let singleSnap = snap(singleAskJSON)
+        let singleRec = singleSnap?.records.first
+        ok(singleRec?.id == askTransferID
+           && singleRec?.phase == .waitingForAsk
+           && singleRec?.askRequest?.title == "Alice’s iPhone"
+           && singleRec?.askRequest?.prompt == "“Alice’s iPhone” would like to share a photo."
+           && singleRec?.askRequest?.acceptActions.count == 1
+           && singleRec?.askRequest?.acceptActions.first?.operationUUID == acceptUUID
+           && singleRec?.askRequest?.acceptActions.first?.parametersData == Data("{\"default\":{}}".utf8)
+           && singleRec?.askRequest?.declineAction.operationUUID == declineUUID
+           && singleRec?.askRequest?.declineAction.parametersData == Data("{}".utf8)
+           && singleRec?.askRequest?.isComposite == false,
+           "ask.parseSingleAction")
+
+        // 2. Parse Composite accept actions (hidden entries skipped; customApp defaultAnswer preserved).
+        let compositeAskJSON: [String: Any] = [
+            "receiveTransfers": [
+                ["id": askTransferID],
+                [
+                    "askRequest": ["id": ["id": askTransferID], "senderCompositeName": "Bob’s Mac"],
+                    "state": [
+                        "waitingForAskResponse": [
+                            "request": [
+                                "id": "REQ-COMP",
+                                "isAnswered": false,
+                                "style": [
+                                    "inline": [
+                                        "title": "Bob’s Mac",
+                                        "prompt": "“Bob’s Mac” would like to share 2 photos.",
+                                        "acceptActions": [
+                                            [
+                                                "composite": [
+                                                    "_0": [
+                                                        "buttonConfiguration": ["text": ["localizedTitle": "Accept"]],
+                                                        "actions": [
+                                                            [
+                                                                "id": "save-dl",
+                                                                "buttonConfiguration": ["text": ["localizedTitle": "Save to Downloads"]],
+                                                                "prominent": true,
+                                                                "hidden": false,
+                                                                "defaultAnswer": ["default": [:]],
+                                                                "operation": ["uuid": acceptUUID.uuidString],
+                                                            ],
+                                                            [
+                                                                "id": "hidden-opt",
+                                                                "buttonConfiguration": ["text": ["localizedTitle": "Hidden"]],
+                                                                "hidden": true,
+                                                                "defaultAnswer": ["default": [:]],
+                                                                "operation": ["uuid": UUID().uuidString],
+                                                            ],
+                                                            [
+                                                                "id": "open-photos",
+                                                                "buttonConfiguration": ["symbolText": ["systemName": "photo", "localizedTitle": "Open in Photos"]],
+                                                                "prominent": false,
+                                                                "hidden": false,
+                                                                "defaultAnswer": ["customApp": ["bundleID": "com.apple.Photos"]],
+                                                                "operation": ["uuid": acceptAppUUID.uuidString],
+                                                            ],
+                                                        ],
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        "declineAction": [
+                                            "id": "decline-comp",
+                                            "buttonConfiguration": ["text": ["localizedTitle": "Decline"]],
+                                            "hidden": false,
+                                            "operation": ["uuid": declineUUID.uuidString],
+                                        ],
+                                    ]
+                                ],
+                            ]
+                        ]
+                    ],
+                ],
+            ],
+            "sendTransfers": [],
+        ]
+        let compSnap = snap(compositeAskJSON)
+        let compReq = compSnap?.records.first?.askRequest
+        ok(compReq?.isComposite == true
+           && compReq?.acceptActions.count == 2
+           && compReq?.acceptActions[0].title == "Save to Downloads"
+           && compReq?.acceptActions[0].operationUUID == acceptUUID
+           && compReq?.acceptActions[1].title == "Open in Photos"
+           && compReq?.acceptActions[1].systemSymbolName == "photo"
+           && compReq?.acceptActions[1].operationUUID == acceptAppUUID
+           && compReq?.acceptActions[1].parametersData == Data("{\"customApp\":{\"bundleID\":\"com.apple.Photos\"}}".utf8),
+           "ask.parseCompositeActions")
+
+        // 3. Already-answered Ask or missing declineAction fails open (ignored).
+        var answeredJSON = singleAskJSON
+        if var rx = answeredJSON["receiveTransfers"] as? [Any],
+           var entry = rx[1] as? [String: Any],
+           var state = entry["state"] as? [String: Any],
+           var waiting = state["waitingForAskResponse"] as? [String: Any],
+           var req = waiting["request"] as? [String: Any] {
+            req["isAnswered"] = true
+            waiting["request"] = req
+            state["waitingForAskResponse"] = waiting
+            entry["state"] = state
+            rx[1] = entry
+            answeredJSON["receiveTransfers"] = rx
+        }
+        ok(snap(answeredJSON)?.records.isEmpty == true, "ask.answeredRequestIgnored")
+
+        // 4. Runtime _SFXPCBlockContainerProtocol encoding check + mock invocation & double-invocation guard.
+        ok(AirDropTransfersXPCClient.blockContainerEncodingValid(), "ask.xpcBlockContainerEncodingValid")
+
+        final class MockBlockContainer: NSObject {
+            var calls: [(UUID, Data)] = []
+            let sem = DispatchSemaphore(value: 0)
+            @objc(invoke:parametersData:parametersAsyncSequenceContainer:parametersBlocksContainer:sync:completion:)
+            func invoke(
+                _ uuid: UUID,
+                parametersData: Data,
+                parametersAsyncSequenceContainer: AnyObject?,
+                parametersBlocksContainer: AnyObject?,
+                sync: Bool,
+                completion: @escaping (Data?, AnyObject?, AnyObject?, AnyObject?) -> Void
+            ) {
+                calls.append((uuid, parametersData))
+                completion(Data(), nil, nil, nil)
+                sem.signal()
+            }
+        }
+        let xpcClient = AirDropTransfersXPCClient()
+        ok(!xpcClient.hasValidBlockContainer
+           && !xpcClient.invokeBlock(uuid: acceptUUID, parametersData: Data("{}".utf8)),
+           "ask.xpcMissingBlockContainerFailsOpen")
+        let invalidObj = NSObject()
+        xpcClient.installBlockContainerForTesting(invalidObj)
+        ok(!xpcClient.hasValidBlockContainer, "ask.xpcInvalidBlockContainerRejected")
+
+        let mockContainer = MockBlockContainer()
+        xpcClient.installBlockContainerForTesting(mockContainer)
+        let firstDispatched = xpcClient.invokeBlock(uuid: acceptUUID, parametersData: Data("{\"default\":{}}".utf8))
+        let waitRes = mockContainer.sem.wait(timeout: .now() + 2.0)
+        let dupDispatched = xpcClient.invokeBlock(uuid: acceptUUID, parametersData: Data("{\"default\":{}}".utf8))
+        ok(xpcClient.hasValidBlockContainer
+           && firstDispatched && waitRes == .success
+           && !dupDispatched
+           && mockContainer.calls.count == 1
+           && mockContainer.calls[0].0 == acceptUUID
+           && mockContainer.calls[0].1 == Data("{\"default\":{}}".utf8),
+           "ask.xpcInvokeBlockAndDoubleGuard")
+
+        // 5. AirDropMonitor fail-open when blockContainer unavailable; downsampling; accept/decline + double-tap & liveness guards.
+        let monitor = AirDropMonitor(observeSystem: false)!
+        var emitted: [AirDropProgress?] = []
+        monitor.onChange = { emitted.append($0) }
+        monitor.setBlockContainerAvailableForTesting(false)
+        monitor.receive(singleSnap!)
+        ok(emitted.isEmpty && !monitor.canAnswerAsk, "ask.monitorFailsOpenWithoutBlockContainer")
+
+        var invokedBlocks: [(UUID, Data)] = []
+        monitor.onInvokeAskBlock = { uuid, data in
+            invokedBlocks.append((uuid, data))
+            return true
+        }
+        monitor.setBlockContainerAvailableForTesting(nil)
+        monitor.receive(singleSnap!)
+        let askProg = emitted.last ?? nil
+        let previewDim = max(askProg?.previewImage?.size.width ?? 0, askProg?.previewImage?.size.height ?? 0)
+        ok(askProg != nil
+           && airDropShouldShowAskRequest(askProg!)
+           && askProg?.receiveTransferIDs == [askTransferID]
+           && previewDim > 0 && previewDim <= 210
+           && askProg?.senderIcon != nil,
+           "ask.monitorEmitsAskWithDownsampledPreview (dim=\(previewDim))")
+
+        // Losing blockContainer while Ask is visible immediately clears Ask (fail-open).
+        monitor.setBlockContainerAvailableForTesting(false)
+        ok((emitted.last ?? nil) == nil, "ask.monitorClearsImmediatelyWhenBlockContainerLost")
+
+        // Re-enable and test Composite accept(actionIndex: 1) + double-tap guard + stale snapshot suppression.
+        monitor.setBlockContainerAvailableForTesting(nil)
+        monitor.receive(compSnap!)
+        let accepted = monitor.accept(transferID: askTransferID, actionIndex: 1)
+        let doubleAccept = monitor.accept(transferID: askTransferID, actionIndex: 0)
+        let declineAfterAccept = monitor.decline(transferID: askTransferID)
+        ok(accepted && !doubleAccept && !declineAfterAccept
+           && invokedBlocks.count == 1
+           && invokedBlocks[0].0 == acceptAppUUID
+           && invokedBlocks[0].1 == Data("{\"customApp\":{\"bundleID\":\"com.apple.Photos\"}}".utf8)
+           && (emitted.last ?? nil) == nil,
+           "ask.monitorCompositeAcceptAndDoubleTapGuard")
+
+        // Stale snapshot still carrying answered Ask does NOT re-open Ask card.
+        let countBeforeStale = emitted.count
+        monitor.receive(compSnap!)
+        ok(emitted.count == countBeforeStale, "ask.monitorIgnoresStaleAnsweredAsk")
+
+        // Decline + sender-cancelled liveness guard.
+        let emptySnap = snap(["receiveTransfers": [], "sendTransfers": []])!
+        monitor.receive(emptySnap)
+        monitor.receive(singleSnap!)
+        let declined = monitor.decline(transferID: askTransferID)
+        let doubleDecline = monitor.decline(transferID: askTransferID)
+        ok(declined && !doubleDecline
+           && invokedBlocks.count == 2
+           && invokedBlocks[1].0 == declineUUID
+           && invokedBlocks[1].1 == Data("{}".utf8),
+           "ask.monitorDeclineAndDoubleTapGuard")
+
+        monitor.receive(emptySnap)
+        monitor.receive(singleSnap!)
+        monitor.receive(emptySnap) // Sender cancelled before user answered.
+        let staleAccept = monitor.accept(transferID: askTransferID, actionIndex: 0)
+        let staleDecline = monitor.decline(transferID: askTransferID)
+        ok(!staleAccept && !staleDecline && invokedBlocks.count == 2,
+           "ask.monitorRejectsStaleCancelledTransfer")
+
+        // 6. AirDropReceiveCorrelation publishing guard for Ask (unlocked/visible/active/blockContainer ONLY).
+        if let askProg {
+            ok(airDropPresentedReceiveIDs(
+                progress: askProg, isUnlocked: true, isPanelVisible: true, isPanelCovered: false,
+                isPresentingAirDrop: true, isPresentingAskView: true, canAnswerAsk: true
+            ) == [askTransferID], "ask.corrPublishesWhenActivelyPresentedUnlocked")
+            ok(airDropPresentedReceiveIDs(
+                progress: askProg, isUnlocked: false, isPanelVisible: true, isPanelCovered: false,
+                isPresentingAirDrop: true, isPresentingAskView: true, canAnswerAsk: true
+            ).isEmpty, "ask.corrClearedWhenLocked")
+            ok(airDropPresentedReceiveIDs(
+                progress: askProg, isUnlocked: true, isPanelVisible: true, isPanelCovered: false,
+                isPresentingAirDrop: true, isPresentingAskView: true, canAnswerAsk: false
+            ).isEmpty, "ask.corrClearedWhenBlockContainerMissing")
+            ok(airDropPresentedReceiveIDs(
+                progress: askProg, isUnlocked: true, isPanelVisible: true, isPanelCovered: false,
+                isPresentingAirDrop: true, isPresentingAskView: false, canAnswerAsk: true
+            ).isEmpty, "ask.corrClearedWhenNotPresentingAskView")
+            ok(airDropPresentedReceiveIDs(
+                progress: askProg, isUnlocked: true, isPanelVisible: true, isPanelCovered: true,
+                isPresentingAirDrop: true, isPresentingAskView: true, canAnswerAsk: true
+            ).isEmpty, "ask.corrClearedWhenPanelCovered")
+        } else {
+            ok(false, "ask.corrProgressPresent")
+        }
+    }
+
+    @MainActor static func askRequestViews() {
+        let singleReq = AirDropAskRequest(
+            transferID: "ASK-VIEW-1",
+            title: "Alice’s iPhone",
+            prompt: "“Alice’s iPhone” would like to share a photo.",
+            acceptActions: [
+                AirDropAskAction(id: "a0", title: "Accept", operationUUID: UUID(), parametersData: Data("{\"default\":{}}".utf8), isProminent: true)
+            ],
+            declineAction: AirDropAskAction(id: "d0", title: "Decline", operationUUID: UUID(), parametersData: Data("{}".utf8)),
+            isComposite: false
+        )
+        let compReq = AirDropAskRequest(
+            transferID: "ASK-VIEW-2",
+            title: "Bob’s Mac",
+            prompt: "“Bob’s Mac” would like to share 2 photos.",
+            acceptActions: [
+                AirDropAskAction(id: "a0", title: "Save to Downloads", operationUUID: UUID(), parametersData: Data("{\"default\":{}}".utf8), isProminent: true),
+                AirDropAskAction(id: "a1", title: "Open in Photos", operationUUID: UUID(), parametersData: Data("{\"customApp\":{\"bundleID\":\"com.apple.Photos\"}}".utf8)),
+            ],
+            declineAction: AirDropAskAction(id: "d0", title: "Decline", operationUUID: UUID(), parametersData: Data("{}".utf8)),
+            isComposite: true
+        )
+
+        let singleSize = M.askRequestSize(request: singleReq, language: "en")
+        let compSize = M.askRequestSize(request: compReq, language: "en")
+        let lockedSize = M.askRequestSize(request: singleReq, isLocked: true, language: "en")
+        ok(near(singleSize.width, M.expandedWidth)
+           && near(compSize.width, M.expandedWidth)
+           && singleSize.height > 80
+           && compSize.height > singleSize.height + 20
+           && lockedSize.height < singleSize.height,
+           "askView.sizesSingleCompositeAndLocked (s=\(singleSize), c=\(compSize), l=\(lockedSize))")
+
+        // LTR vs RTL hit-testing on Single and Composite Ask buttons.
+        let ltrSingle = M.askButtonFrames(in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: false)
+        let rtlSingle = M.askButtonFrames(in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: true)
+        ok(ltrSingle.decline.minX < ltrSingle.accepts[0].minX
+           && rtlSingle.decline.minX > rtlSingle.accepts[0].minX
+           && near(ltrSingle.decline.minX + rtlSingle.decline.maxX, singleSize.width)
+           && near(ltrSingle.accepts[0].minX + rtlSingle.accepts[0].maxX, singleSize.width),
+           "askView.singleLTRAndRTLMirroring")
+
+        let ltrDeclinePt = CGPoint(x: ltrSingle.decline.midX, y: ltrSingle.decline.midY)
+        let ltrAcceptPt = CGPoint(x: ltrSingle.accepts[0].midX, y: ltrSingle.accepts[0].midY)
+        let rtlDeclinePt = CGPoint(x: rtlSingle.decline.midX, y: rtlSingle.decline.midY)
+        let rtlAcceptPt = CGPoint(x: rtlSingle.accepts[0].midX, y: rtlSingle.accepts[0].midY)
+        ok(M.askButton(at: ltrDeclinePt, in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: false) == .decline
+           && M.askButton(at: ltrAcceptPt, in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: false) == .accept(0)
+           && M.askButton(at: rtlDeclinePt, in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: true) == .decline
+           && M.askButton(at: rtlAcceptPt, in: singleSize, declineTitle: "Decline", acceptTitles: ["Accept"], language: "en", isRTL: true) == .accept(0),
+           "askView.hitTestLTRAndRTL")
+
+        let compFrames = M.askButtonFrames(
+            in: compSize, declineTitle: "Decline", acceptTitles: ["Save to Downloads", "Open in Photos"], language: "en", isRTL: false
+        )
+        let secondAcceptPt = CGPoint(x: compFrames.accepts[1].midX, y: compFrames.accepts[1].midY)
+        ok(compFrames.accepts.count == 2
+           && compFrames.accepts[1].minY > compFrames.accepts[0].maxY
+           && M.askButton(at: secondAcceptPt, in: compSize, declineTitle: "Decline", acceptTitles: ["Save to Downloads", "Open in Photos"], language: "en", isRTL: false) == .accept(1),
+           "askView.compositeSecondaryButtonHitTest")
+
+        // AirDropPressTracker release-inside & lock-screen safety for Ask buttons.
+        let interaction = AirDropInteractionModel()
+        var press = AirDropPressTracker()
+        ok(press.handleAskButton(phase: .began, hitButton: .accept(0), allowsAnswer: true, interaction: interaction) == nil
+           && interaction.pressedAskButton == .accept(0),
+           "askPress.beganHighlightsButton")
+        ok(press.handleAskButton(phase: .changed, hitButton: .decline, allowsAnswer: true, interaction: interaction) == nil
+           && interaction.pressedAskButton == nil,
+           "askPress.dragOutsideClearsHighlight")
+        ok(press.handleAskButton(phase: .ended, hitButton: .decline, allowsAnswer: true, interaction: interaction) == nil
+           && press.activeTarget == nil,
+           "askPress.releaseOutsideCancels")
+        _ = press.handleAskButton(phase: .began, hitButton: .decline, allowsAnswer: true, interaction: interaction)
+        ok(press.handleAskButton(phase: .ended, hitButton: .decline, allowsAnswer: true, interaction: interaction) == .decline
+           && interaction.pressedAskButton == nil,
+           "askPress.releaseInsideCommitsDecline")
+        _ = press.handleAskButton(phase: .began, hitButton: .accept(0), allowsAnswer: false, interaction: interaction)
+        ok(interaction.pressedAskButton == nil
+           && press.handleAskButton(phase: .ended, hitButton: .accept(0), allowsAnswer: false, interaction: interaction) == nil,
+           "askPress.lockedBlocksAnswer")
+
+        // LockScreenPolicy never displays AirDrop Ask controls when locked (using isAirDropFinished: true guard).
+        ok(!LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: .lockedLogin)
+           && !LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: .blackshield)
+           && !LockScreenPolicy.allowsAction(.openFile, mode: .lockedLogin),
+           "askView.lockScreenHidesAndBlocksAsk")
     }
 }

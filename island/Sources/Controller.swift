@@ -18,6 +18,7 @@ enum IslandEvent: Equatable {
     case accessory(AccessoryInfo)
     case smartRouting(SmartRoutingInfo)
     case smartRoutingRemoved
+    case listeningMode(ListeningModeInfo)
 }
 
 enum Presentation: Equatable {
@@ -26,6 +27,7 @@ enum Presentation: Equatable {
     case battery(BatteryState)
     case accessory(AccessoryInfo)
     case smartRouting(SmartRoutingInfo)
+    case listeningMode(ListeningModeInfo)
 }
 
 private let chicletsSelector = "showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:"
@@ -33,7 +35,7 @@ private let chicletsSelector = "showImage:onDisplayID:priority:msecUntilFade:fil
 /// Bridge event -> island event. Verified OSDUIHelper 26.6 jump table (0x10000a660, table 0x10000a8a4):
 /// Brightness: 1, 2, 7, 8; Volume: 3, 5, 17, 22, 23; Mute: 4, 16, 21;
 /// kBright: 11, 13, 25, 27; kBrightOff: 12, 14, 26, 28. Anything else returns nil and stays with 26.6.
-func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
+func parseOSD(_ event: String, _ args: [Any], completionToken: UInt64 = 0) -> IslandEvent? {
     func num(_ i: Int) -> Double? {
         guard i < args.count, let value = (args[i] as? NSNumber)?.doubleValue, value.isFinite else { return nil }
         return value
@@ -75,9 +77,15 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
         return enabled != 0 ? .level(kind, value: v, fadeMs: 1000)
                             : .disabledLevel(kind, value: v, fadeMs: 1000)
     }
-    // SystemBannerService (RE-27-BEHAVIOR s20). The *WithUserInfo: and showAccessoryWithType: forms stay with 26.6:
-    // their name key / type numbering is not known yet [?].
-    let text = { (i: Int) in i < args.count ? args[i] as? String : nil }
+    // SystemBannerService (RE-27-BEHAVIOR s20 & 27.3/26.6 verified payloads).
+    let text = { (i: Int) -> String? in
+        guard i < args.count, let s = args[i] as? String else { return nil }
+        return s
+    }
+    let dict = { (i: Int) -> [AnyHashable: Any]? in
+        guard i < args.count else { return nil }
+        return args[i] as? [AnyHashable: Any]
+    }
     switch event {
     case "showFocusMode:isOn:":
         guard num(1) == 1, let name = text(0), !name.isEmpty else { return .focus(nil) }
@@ -90,14 +98,151 @@ func parseOSD(_ event: String, _ args: [Any]) -> IslandEvent? {
         let level = num(2).flatMap(fraction)
         return .accessory(AccessoryInfo(kind: accessoryKind(name), name: name, message: text(1), batteryLevel: level,
                                         isLowBattery: level.map { $0 <= 0.2 } ?? false))   // ControlCenter 0x1004a53b8
+    case "showAccessoryWithType:text:batteryLevel:":
+        guard let rawType = num(0).flatMap(Int.init(exactly:)), let kind = AccessoryKind(bannerType: rawType) else { return nil }
+        let level = num(2).flatMap(fraction)
+        let msg = text(1).flatMap { $0.isEmpty ? nil : $0 }
+        return .accessory(AccessoryInfo(kind: kind, name: kind.defaultName(), message: msg, batteryLevel: level,
+                                        isLowBattery: level.map { $0 <= 0.2 } ?? false))
+    case "showListeningModeChange:address:":
+        guard let modeRaw = num(0).flatMap(Int.init(exactly:)), let mode = ListeningModeKind(rawValue: modeRaw),
+              let address = text(1), !address.isEmpty else { return nil }
+        let cached = BluetoothBannerAssets.lookupDevice(address: address)
+        let deviceName = cached?.name ?? (BluetoothBannerAssets.looksLikeBluetoothAddress(address) ? "AirPods" : address)
+        return .listeningMode(ListeningModeInfo(
+            mode: mode, deviceName: deviceName, address: address,
+            productID: cached?.productID, colorCode: cached?.colorCode ?? 0
+        ))
     case "showSmartRoutingConnected:", "showSmartRoutingConnected:batteryLevel:":
-        guard let name = text(0) else { return nil }
+        guard let name = text(0), !name.isEmpty else { return nil }
         return .smartRouting(SmartRoutingInfo(title: name, message: nil, batteryLevel: num(1).flatMap(fraction), needsAlerting: false))
+    case "showSmartRoutingConnectedWithUserInfo:":
+        guard let info = dict(0),
+              let parsed = parseSmartRoutingUserInfo(info, event: .connected, message: nil,
+                                                     forceNeedsAlerting: nil, completionToken: 0) else { return nil }
+        return .smartRouting(parsed)
+    case "showSmartRoutingReverseRoute:text:completion:":
+        guard let name = text(0), !name.isEmpty else { return nil }
+        let msg = text(1).flatMap { $0.isEmpty ? nil : $0 }
+        return .smartRouting(SmartRoutingInfo(
+            title: name, message: msg, batteryLevel: nil, needsAlerting: false,
+            event: .reverseRoute, isLowBattery: false, completionToken: completionToken
+        ))
+    case "showSmartRoutingReverseRouteWithUserInfo:text:completion:":
+        guard let info = dict(0),
+              let parsed = parseSmartRoutingUserInfo(info, event: .reverseRoute,
+                                                     message: text(1).flatMap { $0.isEmpty ? nil : $0 },
+                                                     forceNeedsAlerting: nil,
+                                                     completionToken: completionToken) else { return nil }
+        return .smartRouting(parsed)
+    case "showSmartRoutingLowBatteryWithUserInfo:":
+        // 27.3 ControlCenter 0x1004ad978: hardcodes mov w6, #0x1 (needsAlerting = true -> starts EXPANDED).
+        guard let info = dict(0),
+              let parsed = parseSmartRoutingUserInfo(info, event: .lowBattery, message: nil,
+                                                     forceNeedsAlerting: true, completionToken: 0) else { return nil }
+        return .smartRouting(parsed)
+    case "showSmartRoutingLowBattery:productID:forCase:imageBundleIdentifier:imageName:batteryLevel:":
+        // 27.3 ControlCenter 0x1004ae980: legacy low-battery passes mov w6, #0x0 (starts COMPACT).
+        guard let name = text(0), !name.isEmpty,
+              let pidRaw = num(1), pidRaw >= 0, pidRaw <= Double(UInt32.max),
+              let forCaseRaw = num(2), let levelRaw = num(5) else { return nil }
+        let pid = UInt32(pidRaw)
+        let isCase = forCaseRaw != 0
+        let level = fraction(levelRaw)
+        let bundleID = text(3).flatMap { $0.isEmpty ? nil : $0 }
+        let imageName = text(4).flatMap { $0.isEmpty ? nil : $0 }
+        return .smartRouting(SmartRoutingInfo(
+            title: name,
+            message: BannerMetrics.smartRoutingLowBatteryText(isCase: isCase),
+            batteryLevel: level,
+            needsAlerting: false,
+            event: .lowBattery,
+            isLowBattery: true,
+            isCase: isCase,
+            productID: pid != 0 ? pid : nil,
+            colorCode: 0,
+            imageBundleIdentifier: bundleID,
+            imageName: imageName
+        ))
     case "removeSmartRoutingForEvent:":
         return .smartRoutingRemoved
     default:
         return nil
     }
+}
+
+/// Parses verified 26.6/27.3 SmartRouting `userInfo` dictionary (`productID`, `name`/`deviceName`, `bluetoothAddress`,
+/// `case`/`isCase`, `color`/`colorCode`, `batteryLevel`, `deviceType`). Fails closed (`nil`) on empty/unrecognized dicts.
+func parseSmartRoutingUserInfo(
+    _ userInfo: [AnyHashable: Any],
+    event: SmartRoutingEvent,
+    message: String?,
+    forceNeedsAlerting: Bool?,
+    completionToken: UInt64,
+    classes: GGClassLookup? = nil
+) -> SmartRoutingInfo? {
+    func number(_ keys: [String]) -> Double? {
+        for key in keys {
+            if let n = userInfo[key] as? NSNumber, n.doubleValue.isFinite { return n.doubleValue }
+        }
+        return nil
+    }
+    func string(_ keys: [String]) -> String? {
+        for key in keys {
+            if let s = userInfo[key] as? String, !s.isEmpty { return s }
+        }
+        return nil
+    }
+    func flag(_ keys: [String]) -> Bool {
+        for key in keys {
+            if let b = userInfo[key] as? Bool { return b }
+            if let n = userInfo[key] as? NSNumber { return n.boolValue }
+        }
+        return false
+    }
+
+    let pidVal = number(["productID"]).flatMap { $0 > 0 && $0 <= Double(UInt32.max) ? UInt32($0) : nil }
+    let colorVal = number(["color", "colorCode"]).flatMap { $0 >= 0 && $0 <= Double(UInt8.max) ? UInt8($0) : nil } ?? 0
+    let isCase = flag(["case", "isCase"])
+    let address = string(["bluetoothAddress", "address"])
+    let rawName = string(["name", "deviceName", "title"])
+    let resolvedTitle = rawName ?? pidVal.flatMap { BluetoothBannerAssets.productName(productID: $0, classes: classes) } ?? address
+    guard let title = resolvedTitle, !title.isEmpty else { return nil }
+
+    let deviceType = number(["deviceType"]).flatMap { $0 >= 0 && $0 <= Double(UInt32.max) ? UInt32($0) : nil }
+    let batteryLevel = number(["batteryLevel"]).flatMap(fraction)
+    let isLow: Bool
+    if event == .lowBattery {
+        isLow = true
+    } else if let batteryLevel {
+        isLow = BluetoothBannerAssets.isLowBattery(level: batteryLevel, productID: pidVal, isCase: isCase, classes: classes)
+    } else {
+        isLow = false
+    }
+    // 27.3 ControlCenter 0x1004a7b9c / 0x1004a85bc: connected/reverseRoute set needsAlerting = (deviceType == 0x33).
+    // 27.3 ControlCenter 0x1004ad978: showSmartRoutingLowBatteryWithUserInfo: forces needsAlerting = true.
+    let needsAlerting = forceNeedsAlerting ?? (deviceType == 0x33)
+    let resolvedMessage = message ?? (event == .lowBattery ? BannerMetrics.smartRoutingLowBatteryText(isCase: isCase) : nil)
+    let fallbackSym = pidVal.flatMap { BluetoothBannerAssets.productSymbolName(productID: $0, isCase: isCase, classes: classes) }
+
+    if let address {
+        BluetoothBannerAssets.recordDevice(address: address, name: title, productID: pidVal, colorCode: colorVal)
+    }
+
+    return SmartRoutingInfo(
+        title: title,
+        message: resolvedMessage,
+        batteryLevel: batteryLevel,
+        needsAlerting: needsAlerting,
+        event: event,
+        isLowBattery: isLow,
+        isCase: isCase,
+        productID: pidVal,
+        colorCode: colorVal,
+        deviceType: deviceType,
+        fallbackSymbol: fallbackSym,
+        completionToken: completionToken
+    )
 }
 
 /// Battery level as 0...1; negative means unknown. [?] 26.6 scale not observed yet: values above 1 are read as percent.
@@ -116,27 +261,79 @@ struct IslandController {
     // MBSystemBannerAssertion.TimeoutMode (docs/RE-27-BEHAVIOR.md, island-re finding (e)): short 1, standard 4, long 20 s.
     static let levelDuration = 1.0             // volume/brightness: ControlCenter 27.3 passes custom(duration 1.0)
     static let focusDuration = 4.0             // Focus: standard
-    static let bannerDuration = 4.0            // battery, accessory, SmartRouting: protocol default (nil -> standard)
+    static let bannerDuration = 4.0            // battery, accessory, listening mode, SmartRouting (completion == nil): standard
+    static let longBannerDuration = 20.0       // SmartRouting with completion != nil (SystemBannerUI 0x2b1acb3d8 = 20.0 s) [V]
     static let focusSuppression = 1.5          // [I] 26.6 posts the queued Focus banner ~0.25 s after the change
     static let idleAfterInteraction = 0.5      // pointer over the island holds it; released 0.5 s after it leaves
     // CenterHUDClientElementAutoDismissComponent (RE-27-BEHAVIOR §3). The remaining-time formula is inferred.
     private var deferred: (remaining: Double, expires: Double)?
+    private var discardedTokens: [UInt64] = []
+    private var consumedToken: UInt64 = 0
 
     private(set) var presentation: Presentation? {
         didSet {
+            if case let .smartRouting(oldInfo)? = oldValue, oldInfo.completionToken != 0 {
+                let keptSameToken: Bool = {
+                    if case let .smartRouting(curInfo)? = presentation {
+                        return curInfo.completionToken == oldInfo.completionToken
+                    }
+                    return false
+                }()
+                if !keptSameToken && oldInfo.completionToken != consumedToken {
+                    discardedTokens.append(oldInfo.completionToken)
+                }
+            }
+            consumedToken = 0
             if dragging, case let .level(previous, _)? = oldValue {
                 if case let .level(current, _)? = presentation { dragging = current == previous }
                 else { dragging = false }
             }
-            guard case let .focus(current, _)? = presentation,
-                  case let .focus(previous, _)? = oldValue,
-                  current.identifier == previous.identifier else { focusExpanded = false; return }
+            if case let .focus(current, _)? = presentation,
+               case let .focus(previous, _)? = oldValue,
+               current.identifier == previous.identifier {
+                // keep focusExpanded across On/Off updates of the same Focus
+            } else {
+                focusExpanded = false
+            }
+            switch presentation {
+            case let .smartRouting(info)?:
+                bannerExpanded = info.needsAlerting
+            case .listeningMode?, .accessory?:
+                bannerExpanded = false
+            default:
+                bannerExpanded = false
+            }
         }
     }
     private(set) var deadline: Double? { didSet { deferred = nil } }
     private(set) var focusExpanded = false
+    private(set) var bannerExpanded = false
     private(set) var levelEnabled = true
     var nextDeadline: Double? { deferred?.expires ?? (hovering || dragging ? nil : deadline) }
+
+    var isBannerExpanded: Bool {
+        guard bannerExpanded else { return false }
+        switch presentation {
+        case .listeningMode?, .smartRouting?, .accessory?: return true
+        default: return false
+        }
+    }
+
+    static func duration(for info: SmartRoutingInfo) -> Double {
+        info.hasCompletion ? longBannerDuration : bannerDuration
+    }
+
+    static func bannerTimeout(for presentation: Presentation?) -> Double {
+        if case let .smartRouting(info)? = presentation { return duration(for: info) }
+        return bannerDuration
+    }
+
+    mutating func drainDiscardedCompletionTokens() -> [UInt64] {
+        guard !discardedTokens.isEmpty else { return [] }
+        let out = discardedTokens
+        discardedTokens.removeAll()
+        return out
+    }
 
     mutating func setPresented(_ ready: Bool, now: Double) {
         guard let deadline, presentation != nil else { return }
@@ -196,21 +393,25 @@ struct IslandController {
             present(.battery(BatteryState(level: level, isCharging: false, isLowPowerMode: power?.lowPowerMode ?? false, isWarning: true)), now)
             return true
         case let .accessory(info):
-            present(.accessory(info), now)
+            present(.accessory(info), now, duration: Self.bannerDuration)
             return true
         case let .smartRouting(info):
-            present(.smartRouting(info), now)
+            present(.smartRouting(info), now, duration: Self.duration(for: info))
             return true
         case .smartRoutingRemoved:
             if case .smartRouting? = presentation { presentation = nil; deadline = nil }
             return false
+        case let .listeningMode(info):
+            present(.listeningMode(info), now, duration: Self.bannerDuration)
+            return true
         }
     }
 
-    /// System banners (kind 2, 4, 6): standard timeout, and the 26.6 banner window for the same event is suppressed.
-    private mutating func present(_ p: Presentation, _ now: Double) {
+    /// System banners (kind 2, 3, 4, 6): standard (4 s) or long (20 s for Reverse Route with completion),
+    /// and the 26.6 banner window for the same event is suppressed.
+    private mutating func present(_ p: Presentation, _ now: Double, duration: Double = IslandController.bannerDuration) {
         presentation = p
-        deadline = now + Self.bannerDuration
+        deadline = now + duration
         suppressUntil = now + Self.focusSuppression
     }
 
@@ -250,6 +451,29 @@ struct IslandController {
         focusExpanded.toggle()
         deadline = now + Self.focusDuration
         return true
+    }
+
+    @discardableResult
+    mutating func toggleBannerExpansion(now: Double) -> Bool {
+        switch presentation {
+        case .listeningMode?, .smartRouting?, .accessory?:
+            bannerExpanded.toggle()
+            deadline = now + Self.bannerTimeout(for: presentation)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Atomically consumes the active Reverse Route completion token on explicit user tap and dismisses the banner.
+    /// Returns nil when no Reverse Route banner is active; returns 0 if active without a completion block.
+    mutating func consumeReverseRouteCompletion() -> UInt64? {
+        guard case let .smartRouting(info)? = presentation, info.event == .reverseRoute else { return nil }
+        let token = info.completionToken
+        consumedToken = token
+        presentation = nil
+        deadline = nil
+        return token
     }
 
     func suppressesBanner(now: Double) -> Bool {
@@ -370,8 +594,8 @@ struct PressHoldState<Target: Equatable> {
 
 /// 27.3 CenterHUDRootStateMachineComponent.Output.armsOutsideClickDismissal: expanded content collapses on outside clicks.
 enum OutsideClickDismissal {
-    static func shouldArm(isPassiveOrLiveExpanded: Bool, isFocusExpanded: Bool) -> Bool {
-        isPassiveOrLiveExpanded || isFocusExpanded
+    static func shouldArm(isPassiveOrLiveExpanded: Bool, isFocusExpanded: Bool, isBannerExpanded: Bool = false) -> Bool {
+        isPassiveOrLiveExpanded || isFocusExpanded || isBannerExpanded
     }
 }
 
@@ -614,8 +838,8 @@ func parseOSDTargetDisplayID(_ event: String, _ args: [Any]) -> CGDirectDisplayI
 }
 
 /// Parses OSD bridge event together with its explicit targetDisplayID (RouteSystemBannersStep 0x100018c6c).
-func parseTargetedOSD(_ event: String, _ args: [Any]) -> TargetedIslandEvent? {
-    guard let e = parseOSD(event, args) else { return nil }
+func parseTargetedOSD(_ event: String, _ args: [Any], completionToken: UInt64 = 0) -> TargetedIslandEvent? {
+    guard let e = parseOSD(event, args, completionToken: completionToken) else { return nil }
     return TargetedIslandEvent(event: e, targetDisplayID: parseOSDTargetDisplayID(event, args))
 }
 
@@ -635,7 +859,7 @@ enum DisplayRouter {
                                           mainDisplayID: CGDirectDisplayID?) -> Bool {
         guard let parsed = parseTargetedOSD(event, args) else { return true }
         switch parsed.event {
-        case .level, .disabledLevel:
+        case .level, .disabledLevel, .listeningMode, .smartRouting, .accessory:
             return targetDisplay(requested: parsed.targetDisplayID, activeDisplayIDs: activeDisplayIDs,
                                  mainDisplayID: mainDisplayID) == nil
         default:
@@ -658,6 +882,7 @@ struct MultiDisplayController {
     private(set) var activeDisplayIDs: [CGDirectDisplayID] = []
     private(set) var mainDisplayID: CGDirectDisplayID?
     private var controllers: [CGDirectDisplayID: IslandController] = [:]
+    private var pendingDiscardedTokens: [UInt64] = []
 
     init(disabled: Bool = false, emulate: Bool = true) {
         self.disabled = disabled
@@ -674,7 +899,12 @@ struct MultiDisplayController {
         let removed = activeDisplayIDs.filter { !nextSet.contains($0) }
         for id in removed {
             metricsByDisplay.removeValue(forKey: id)
-            controllers.removeValue(forKey: id)
+            if var old = controllers.removeValue(forKey: id) {
+                pendingDiscardedTokens.append(contentsOf: old.drainDiscardedCompletionTokens())
+                if case let .smartRouting(info)? = old.presentation, info.completionToken != 0 {
+                    pendingDiscardedTokens.append(info.completionToken)
+                }
+            }
         }
         for m in resolved {
             if let old = metricsByDisplay[m.displayID] {
@@ -701,13 +931,24 @@ struct MultiDisplayController {
     }
 
     @discardableResult
-    mutating func handleOSD(_ event: String, _ args: [Any], now: Double) -> CGDirectDisplayID? {
-        guard let parsed = parseTargetedOSD(event, args),
+    mutating func handleOSD(_ event: String, _ args: [Any], completionToken: UInt64 = 0, now: Double) -> CGDirectDisplayID? {
+        guard let parsed = parseTargetedOSD(event, args, completionToken: completionToken),
               let target = DisplayRouter.targetDisplay(requested: parsed.targetDisplayID,
                                                        activeDisplayIDs: activeDisplayIDs,
                                                        mainDisplayID: mainDisplayID) else { return nil }
         _ = controllers[target]?.handle(parsed.event, now: now)
         return target
+    }
+
+    mutating func drainDiscardedCompletionTokens() -> [UInt64] {
+        var tokens = pendingDiscardedTokens
+        pendingDiscardedTokens.removeAll()
+        for id in Array(controllers.keys) {
+            if let drained = controllers[id]?.drainDiscardedCompletionTokens() {
+                tokens.append(contentsOf: drained)
+            }
+        }
+        return tokens
     }
 
     var nearestDeadline: Double? {

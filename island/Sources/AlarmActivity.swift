@@ -33,16 +33,102 @@ enum AlarmStateMapper {
     }
 }
 
+/// Exact 27.3 MenuBarAgent `LimitLiveActivitiesPerAppStep` sibling standing (`0x1000ad428`, `sub_10000e13c`,
+/// `sub_10000f634`, `sub_10000f92c`) [V].
+enum ClockAngelSiblingStanding: Int, Equatable {
+    case mostRelevant = 1
+    case alerting = 2
+    case lessRelevant = 3
+    case displacedByAlert = 4
+
+    /// `0x1000ad428`: suppressed iff standing > 2 (`.lessRelevant` or `.displacedByAlert`).
+    var isSuppressed: Bool { rawValue > 2 }
+}
+
+/// Exact 27.3 `MobileTimerSupport` relevanceScore (`0x2444448a8`, `0x244444b84`, `0x24444db90`, `0x24444ded4`) and
+/// `MenuBarAgent` `LimitLiveActivitiesPerAppStep` across `com.apple.ClockAngel` siblings (Alarms, Timer, Stopwatch) [V].
+enum ClockAngelRelevance {
+    static func score(for alarm: AlarmSnapshot) -> Double {
+        if alarm.phase == .firing { return .greatestFiniteMagnitude }
+        guard let snoozeDate = alarm.snoozeDate, snoozeDate.timeIntervalSinceReferenceDate.isFinite else { return 0 }
+        return max(0, Date.distantFuture.timeIntervalSinceReferenceDate - snoozeDate.timeIntervalSinceReferenceDate)
+    }
+
+    static func score(for timer: TimerSnapshot, now: Date = Date()) -> Double {
+        switch timer.phase {
+        case .firing:
+            return .greatestFiniteMagnitude
+        case .paused:
+            return 0
+        case .running:
+            let fire = timer.fireDate ?? now.addingTimeInterval(max(0, timer.remaining))
+            guard fire.timeIntervalSinceReferenceDate.isFinite else { return 0 }
+            return max(0, Date.distantFuture.timeIntervalSinceReferenceDate - fire.timeIntervalSinceReferenceDate)
+        }
+    }
+
+    static func scoreForStopwatch() -> Double { 0 }
+
+    static func kindRank(_ kind: String) -> Int {
+        switch kind {
+        case "alarm": return 2
+        case "timer": return 1
+        case "stopwatch": return 0
+        default: return -1
+        }
+    }
+
+    static func siblingStandings(in activities: [ClientActivity]) -> [String: ClockAngelSiblingStanding] {
+        let siblings = activities.filter { $0.bundleID == TimerActivityClient.bundleID }
+        guard !siblings.isEmpty else { return [:] }
+        let sorted = siblings.sorted { lhs, rhs in
+            if lhs.isAlerting != rhs.isAlerting { return lhs.isAlerting }
+            if lhs.relevanceScore != rhs.relevanceScore { return lhs.relevanceScore > rhs.relevanceScore }
+            let lk = kindRank(lhs.kind), rk = kindRank(rhs.kind)
+            if lk != rk { return lk > rk }
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.id < rhs.id
+        }
+        let hasAlerting = sorted.contains(where: \.isAlerting)
+        var out: [String: ClockAngelSiblingStanding] = [:]
+        out.reserveCapacity(sorted.count)
+        if hasAlerting {
+            for act in sorted {
+                out[act.id] = act.isAlerting ? .alerting : .displacedByAlert
+            }
+        } else {
+            for (index, act) in sorted.enumerated() {
+                out[act.id] = index == 0 ? .mostRelevant : .lessRelevant
+            }
+        }
+        return out
+    }
+
+    static func unsuppressedActivities(from activities: [ClientActivity]) -> [ClientActivity] {
+        let standings = siblingStandings(in: activities)
+        return activities.filter { act in
+            guard let standing = standings[act.id] else { return true }
+            return !standing.isSuppressed
+        }
+    }
+}
+
 enum AlarmSelection {
-    static func active(from alarms: [AlarmSnapshot]) -> AlarmSnapshot? {
-        guard Set(alarms.map(\.id)).count == alarms.count else { return nil }
-        // One ClockAngel activity per app. A ringing alarm takes precedence over a snoozed countdown [I].
+    static func ranked(from alarms: [AlarmSnapshot]) -> [AlarmSnapshot] {
+        guard Set(alarms.map(\.id)).count == alarms.count else { return [] }
         return alarms.sorted {
             if $0.phase != $1.phase { return $0.phase == .firing }
+            let sa = ClockAngelRelevance.score(for: $0)
+            let sb = ClockAngelRelevance.score(for: $1)
+            if sa != sb { return sa > sb }
             let a = $0.snoozeDate ?? $0.firedDate ?? .distantPast
             let b = $1.snoozeDate ?? $1.firedDate ?? .distantPast
             return a == b ? $0.id < $1.id : a < b
-        }.first
+        }
+    }
+
+    static func active(from alarms: [AlarmSnapshot]) -> AlarmSnapshot? {
+        ranked(from: alarms).first
     }
 }
 
@@ -244,6 +330,7 @@ final class MobileAlarmBridge {
     private var generation: UInt64 = 0
     var onChange: (([AlarmSnapshot]) -> Void)?
     var isLocked: () -> Bool = { true }
+    var allowsAction: ((AlarmAction, AlarmSnapshot) -> Bool)?
 
     init?() {
         guard Self.compatibilityFailure() == nil, let cls = NSClassFromString("MTAlarmManager") as? NSObject.Type else { return nil }
@@ -294,10 +381,14 @@ final class MobileAlarmBridge {
             self.onChange?(alarms?.compactMap(Self.snapshot) ?? [])
         }
     }
+    private func canPerform(_ action: AlarmAction, expected: AlarmSnapshot) -> Bool {
+        if let allowsAction { return allowsAction(action, expected) }
+        return LockScreenPolicy.allowsAction(.alarmControl, mode: isLocked() ? .lockedLogin : .unlocked)
+    }
     func perform(_ action: AlarmAction, expected: AlarmSnapshot) {
-        guard !isLocked() else { return }
+        guard canPerform(action, expected: expected) else { return }
         read { [weak self] alarms in
-            guard let self, !self.isLocked(), let alarms else { return }
+            guard let self, self.canPerform(action, expected: expected), let alarms else { return }
             let matches = alarms.compactMap(Self.snapshot).filter { $0.id == expected.id }
             guard matches.count == 1, let current = matches.first,
                   AlarmActionPolicy.allows(action, expected: expected, current: current) else { return }
@@ -321,149 +412,289 @@ final class MobileAlarmBridge {
     }
 }
 
-/// In-process client using the existing generic registry, like TimerActivityClient. No extra windows or IPC.
+/// In-process client using the existing generic registry, creating one ClockAngel activity per distinct `alarmId`
+/// (27.3 MobileTimerSupport AlarmActivityProvider `sub_244442674`). No extra windows or IPC.
 final class AlarmActivityClient {
     static let bundleID = TimerActivityClient.bundleID
-    private static let rawID = "clock-alarm"
+    static let rawID = "clock-alarm"
+    static let rawIDPrefix = "clock-alarm."
+    static func rawActivityID(for alarmID: String) -> String { "\(rawIDPrefix)\(alarmID)" }
+    static func matchesActivityID(_ id: String) -> Bool {
+        guard let slash = id.firstIndex(of: "/") else { return false }
+        let raw = id[id.index(after: slash)...]
+        return raw == rawID || raw.hasPrefix(rawIDPrefix)
+    }
+
+    private final class AlarmSlot {
+        let alarmID: String
+        let rawActivityID: String
+        let fullActivityID: String
+        let model: AlarmViewModel
+        let leading: NSHostingView<AnyView>
+        let trailing: NSHostingView<AlarmCompactTrailing>
+        let minimal: NSHostingView<AnyView>
+        let expanded: NSHostingView<AlarmExpanded>
+        var mode: ActivityMode = .hidden
+        var lastTrailingWidth: CGFloat = 0
+        var pressed: (AlarmAction, AlarmSnapshot)?
+
+        init(alarmID: String, token: UInt64, snapshot: AlarmSnapshot, obstruction: CGRect?) {
+            self.alarmID = alarmID
+            self.rawActivityID = AlarmActivityClient.rawActivityID(for: alarmID)
+            self.fullActivityID = "\(token)/\(self.rawActivityID)"
+            let model = AlarmViewModel(snapshot)
+            model.obstruction = obstruction
+            self.model = model
+            self.leading = NSHostingView(rootView: AnyView(EmptyView()))
+            self.minimal = NSHostingView(rootView: AnyView(EmptyView()))
+            self.trailing = NSHostingView(rootView: AlarmCompactTrailing(model: model))
+            self.expanded = NSHostingView(rootView: AlarmExpanded(model: model))
+            self.expanded.frame.size = AlarmMetrics.expandedSize
+        }
+
+        func view(for variant: ActivityVariant) -> NSView {
+            switch variant {
+            case .compactLeading: return leading
+            case .compactTrailing: return trailing
+            case .minimal: return minimal
+            case .expanded: return expanded
+            }
+        }
+
+        func surfaces() -> [String: ActivitySurface] {
+            Dictionary(uniqueKeysWithValues: [ActivityVariant.compactLeading, .compactTrailing, .minimal, .expanded].map {
+                let view = self.view(for: $0)
+                return ($0.rawValue, ActivitySurface(contextID: 0, width: view.frame.width, height: view.frame.height))
+            })
+        }
+    }
+
     private let registry: ActivityRegistry
     private let bridge: MobileAlarmBridge?
     private let sensorHeight: CGFloat
     private var token: UInt64 = 0
-    private var active = false
-    private var mode: ActivityMode = .hidden
+    private var slots: [String: AlarmSlot] = [:]
+    private var orderedAlarmIDs: [String] = []
+    private var obstruction: CGRect?
     private var timer: Timer?
-    private var lastTrailingWidth: CGFloat = 0
-    private var pressed: (AlarmAction, AlarmSnapshot)?
-    private let model: AlarmViewModel
-    private let leading: NSHostingView<AnyView>
-    private let trailing: NSHostingView<AlarmCompactTrailing>
-    private let minimal: NSHostingView<AnyView>
-    private let expanded: NSHostingView<AlarmExpanded>
     var onPresenceChange: ((Bool) -> Void)?
     var onAutoExpand: ((String) -> Void)?
+    var onAction: ((AlarmAction, AlarmSnapshot) -> Void)?
     var isLocked: () -> Bool = { true }
-    var activityID: String? { active ? "\(token)/\(Self.rawID)" : nil }
-    var activePhase: AlarmPhase? { active ? model.snapshot.phase : nil }
+    var lockMode: (() -> LockScreenMode)?
+    var showLiveActivitiesOnLockScreen: () -> Bool = { true }
+    var activityIDs: [String] { orderedAlarmIDs.compactMap { slots[$0]?.fullActivityID } }
+    var activeSnapshots: [AlarmSnapshot] { orderedAlarmIDs.compactMap { slots[$0]?.model.snapshot } }
+    var activityID: String? { orderedAlarmIDs.first.flatMap { slots[$0]?.fullActivityID } }
+    var activePhase: AlarmPhase? { orderedAlarmIDs.first.flatMap { slots[$0]?.model.snapshot.phase } }
 
     init(registry: ActivityRegistry, sensorHeight: CGFloat, connectBridge: Bool = true) {
         self.registry = registry
         self.sensorHeight = sensorHeight
-        let initial = AlarmSnapshot(id: "", hour: 0, minute: 0, title: "Alarm", phase: .firing,
-            allowsSnooze: false, firedDate: nil, snoozeDate: nil)
-        let model = AlarmViewModel(initial)
-        self.model = model
-        leading = NSHostingView(rootView: AnyView(EmptyView()))
-        minimal = NSHostingView(rootView: AnyView(EmptyView()))
-        trailing = NSHostingView(rootView: AlarmCompactTrailing(model: model))
-        expanded = NSHostingView(rootView: AlarmExpanded(model: model))
-        expanded.frame.size = AlarmMetrics.expandedSize
         bridge = connectBridge ? MobileAlarmBridge() : nil
         if let reply = registry.handle(ActivityMessage.hello.rawValue,
             encodeActivity(HelloRequest(version: activityProtocolVersion, pid: getpid(), bundleID: Self.bundleID))),
            let hello = decodeActivity(HelloReply.self, reply) { token = hello.token }
         bridge?.isLocked = { [weak self] in self?.isLocked() ?? true }
-        bridge?.onChange = { [weak self] alarms in self?.apply(AlarmSelection.active(from: alarms)) }
+        bridge?.allowsAction = { [weak self] _, snapshot in self?.allowsControl(for: snapshot) ?? false }
+        bridge?.onChange = { [weak self] alarms in self?.apply(alarms) }
     }
     deinit { timer?.invalidate() }
     func refresh() { bridge?.refresh() }
-    func updateExpandedGeometry(_ geometry: IslandGeometry) {
-        let obstruction = geometry.clientObstruction
-        guard model.obstruction != obstruction else { return }
-        pressed = nil
-        model.obstruction = obstruction
-        if active { apply(model.snapshot) }
+
+    private func currentLockMode() -> LockScreenMode {
+        if let lockMode { return lockMode() }
+        return isLocked() ? .lockedLogin : .unlocked
     }
-    func view(for variant: ActivityVariant) -> NSView? { active ? viewForSurface(variant) : nil }
-    func setMode(_ mode: ActivityMode) { self.mode = mode; updateTicking() }
-    func cancelPointer() { pressed = nil }
+
+    private func allowsControl(for snapshot: AlarmSnapshot) -> Bool {
+        let mode = currentLockMode()
+        guard !mode.shouldHideIsland, LockScreenPolicy.allowsAction(.alarmControl, mode: mode) else { return false }
+        if !mode.isLocked { return true }
+        return snapshot.phase == .firing || showLiveActivitiesOnLockScreen()
+    }
+
+    private func slot(forActivityID id: String) -> AlarmSlot? {
+        slots.values.first { $0.fullActivityID == id }
+    }
+
+    func owns(activityID id: String) -> Bool { slot(forActivityID: id) != nil }
+    func phase(forActivityID id: String) -> AlarmPhase? { slot(forActivityID: id)?.model.snapshot.phase }
+    func isFiring(activityID id: String) -> Bool { phase(forActivityID: id) == .firing }
+
+    func updateExpandedGeometry(_ geometry: IslandGeometry) {
+        let nextObstruction = geometry.clientObstruction
+        guard obstruction != nextObstruction else { return }
+        obstruction = nextObstruction
+        cancelPointer()
+        for slot in slots.values { slot.model.obstruction = nextObstruction }
+        if !orderedAlarmIDs.isEmpty {
+            apply(activeSnapshots)
+        }
+    }
+
+    func view(forActivityID id: String, variant: ActivityVariant) -> NSView? {
+        slot(forActivityID: id)?.view(for: variant)
+    }
+    func view(for variant: ActivityVariant) -> NSView? {
+        orderedAlarmIDs.first.flatMap { slots[$0]?.view(for: variant) }
+    }
+
+    func setMode(_ mode: ActivityMode, forActivityID id: String) {
+        guard let slot = slot(forActivityID: id) else { return }
+        slot.mode = mode
+        updateTicking()
+    }
+    func setMode(_ mode: ActivityMode) {
+        if let first = orderedAlarmIDs.first, let slot = slots[first] {
+            slot.mode = mode
+        }
+        updateTicking()
+    }
+
+    func cancelPointer() {
+        for slot in slots.values { slot.pressed = nil }
+    }
+
+    func handlePointer(activityID id: String, at point: CGPoint, phase: IslandPanel.DragPhase) -> Bool {
+        guard let slot = slot(forActivityID: id) else { return false }
+        return handlePointer(in: slot, at: point, phase: phase)
+    }
+
     func handlePointer(at point: CGPoint, phase: IslandPanel.DragPhase) -> Bool {
+        guard let first = orderedAlarmIDs.first, let slot = slots[first] else { return false }
+        return handlePointer(in: slot, at: point, phase: phase)
+    }
+
+    private func handlePointer(in slot: AlarmSlot, at point: CGPoint, phase: IslandPanel.DragPhase) -> Bool {
+        let isRTL = slot.expanded.userInterfaceLayoutDirection == .rightToLeft
         if phase == .began {
-            guard active, let action = AlarmMetrics.action(at: point, snapshot: model.snapshot, isRTL: expanded.userInterfaceLayoutDirection == .rightToLeft, in: expanded.frame.size) else { return false }
-            pressed = isLocked() ? nil : (action, model.snapshot)
+            guard let action = AlarmMetrics.action(at: point, snapshot: slot.model.snapshot, isRTL: isRTL, in: slot.expanded.frame.size) else { return false }
+            slot.pressed = allowsControl(for: slot.model.snapshot) ? (action, slot.model.snapshot) : nil
             return true
         }
-        guard let (action, expected) = pressed else { return false }
+        guard let (action, expected) = slot.pressed else { return false }
         if phase == .ended {
-            pressed = nil
-            if !isLocked(), AlarmMetrics.action(at: point, snapshot: model.snapshot, isRTL: expanded.userInterfaceLayoutDirection == .rightToLeft, in: expanded.frame.size) == action {
+            slot.pressed = nil
+            if allowsControl(for: slot.model.snapshot),
+               AlarmMetrics.action(at: point, snapshot: slot.model.snapshot, isRTL: isRTL, in: slot.expanded.frame.size) == action {
+                onAction?(action, expected)
                 bridge?.perform(action, expected: expected)
             }
         }
         return true
     }
+
     // The bridge and maintained tests use the same state path, never a fake daemon or scheduled firing.
     func apply(_ snapshot: AlarmSnapshot?) {
+        apply(snapshot.map { [$0] } ?? [])
+    }
+
+    func apply(_ snapshots: [AlarmSnapshot]) {
         guard token > 0 else { return }
-        if snapshot != model.snapshot { pressed = nil }
-        guard let snapshot else {
-            if active {
-                active = false
+        let ranked = AlarmSelection.ranked(from: snapshots)
+        let wasPresent = !slots.isEmpty
+        let nextIDs = Set(ranked.map(\.id))
+
+        for oldID in Array(slots.keys) where !nextIDs.contains(oldID) {
+            if let old = slots.removeValue(forKey: oldID) {
+                old.pressed = nil
                 _ = registry.handle(ActivityMessage.end.rawValue,
-                    encodeActivity(EndRequest(token: token, activityID: Self.rawID, dismissAfter: 0)))
-                updateTicking()
-                onPresenceChange?(false)
+                    encodeActivity(EndRequest(token: token, activityID: old.rawActivityID, dismissAfter: 0)))
             }
+        }
+
+        if ranked.isEmpty {
+            orderedAlarmIDs = []
+            updateTicking()
+            if wasPresent { onPresenceChange?(false) }
             return
         }
-        let newAlarm = !active || snapshot.id != model.snapshot.id || snapshot.firedDate != model.snapshot.firedDate
-        let firing = snapshot.phase == .firing && (!active || model.snapshot.phase != .firing || newAlarm)
-        if !active { onPresenceChange?(true) }
+
+        if !wasPresent { onPresenceChange?(true) }
         let now = Date()
-        model.snapshot = snapshot
-        model.now = now
-        leading.rootView = AnyView(AlarmIcon(snapshot: snapshot,
+        var newlyFiringIDs: [String] = []
+        for snapshot in ranked {
+            let slot: AlarmSlot
+            let becameFiring: Bool
+            if let existing = slots[snapshot.id] {
+                if existing.model.snapshot != snapshot { existing.pressed = nil }
+                let newOccurrence = existing.model.snapshot.firedDate != snapshot.firedDate
+                becameFiring = snapshot.phase == .firing && (existing.model.snapshot.phase != .firing || newOccurrence)
+                slot = existing
+            } else {
+                slot = AlarmSlot(alarmID: snapshot.id, token: token, snapshot: snapshot, obstruction: obstruction)
+                slots[snapshot.id] = slot
+                becameFiring = snapshot.phase == .firing
+            }
+            publish(snapshot, in: slot, at: now)
+            if becameFiring { newlyFiringIDs.append(slot.fullActivityID) }
+        }
+        orderedAlarmIDs = ranked.map(\.id)
+        updateTicking()
+        if let expandID = newlyFiringIDs.first, !currentLockMode().shouldHideIsland {
+            onAutoExpand?(expandID)
+        }
+    }
+
+    private func publish(_ snapshot: AlarmSnapshot, in slot: AlarmSlot, at now: Date) {
+        slot.model.snapshot = snapshot
+        slot.model.now = now
+        slot.leading.rootView = AnyView(AlarmIcon(snapshot: snapshot,
             size: snapshot.phase == .firing ? AlarmMetrics.compactIcon : AlarmMetrics.compactSnoozedIcon)
             .padding(.leading, AlarmMetrics.compactPadding))
-        minimal.rootView = AnyView(AlarmIcon(snapshot: snapshot,
+        slot.minimal.rootView = AnyView(AlarmIcon(snapshot: snapshot,
             size: snapshot.phase == .firing ? AlarmMetrics.minimalIcon : AlarmMetrics.minimalSnoozedIcon)
             .padding(.horizontal, AlarmMetrics.compactPadding))
-        leading.frame.size = CGSize(width: AlarmMetrics.compactIcon + AlarmMetrics.compactPadding, height: sensorHeight)
-        minimal.frame.size = CGSize(width: AlarmMetrics.minimalIcon + 2 * AlarmMetrics.compactPadding, height: 22)
+        slot.leading.frame.size = CGSize(width: AlarmMetrics.compactIcon + AlarmMetrics.compactPadding, height: sensorHeight)
+        slot.minimal.frame.size = CGSize(width: AlarmMetrics.minimalIcon + 2 * AlarmMetrics.compactPadding, height: 22)
         let trailingWidth = AlarmMetrics.compactTrailingWidth(for: AlarmMetrics.compactTrailingText(for: snapshot, at: now))
-        lastTrailingWidth = trailingWidth
-        trailing.frame.size = CGSize(width: trailingWidth, height: sensorHeight)
-        expanded.frame.size = AlarmMetrics.expandedSize(for: snapshot, obstruction: model.obstruction,
-                                                       isRTL: expanded.userInterfaceLayoutDirection == .rightToLeft)
-        let surfaces = self.surfaces()
-        let isRTL = expanded.userInterfaceLayoutDirection == .rightToLeft
-        var controls = [AlarmMetrics.dismissFrame(in: expanded.frame.size, phase: snapshot.phase, isRTL: isRTL)]
+        slot.lastTrailingWidth = trailingWidth
+        slot.trailing.frame.size = CGSize(width: trailingWidth, height: sensorHeight)
+        let isRTL = slot.expanded.userInterfaceLayoutDirection == .rightToLeft
+        slot.expanded.frame.size = AlarmMetrics.expandedSize(for: snapshot, obstruction: slot.model.obstruction, isRTL: isRTL)
+        let surfaces = slot.surfaces()
+        var controls = [AlarmMetrics.dismissFrame(in: slot.expanded.frame.size, phase: snapshot.phase, isRTL: isRTL)]
         if snapshot.phase == .firing && snapshot.allowsSnooze {
-            controls.append(AlarmMetrics.snoozeFrame(in: expanded.frame.size, isRTL: isRTL))
+            controls.append(AlarmMetrics.snoozeFrame(in: slot.expanded.frame.size, isRTL: isRTL))
         }
         // Capture the actual mouse-down, not a synthesized tap at mouse-up after state may have changed.
         let rects = controls.map { ActivityRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
-        // The host enforces one ClockAngel activity; relinquish Timer first, then claim this slot.
-        active = true
-        _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(StartRequest(token: token,
-            activityID: Self.rawID, kind: "alarm", priority: .high, surfaces: surfaces,
-            showsOnLockScreen: false, allowsLockScreenExpansion: false,
-            interactiveRects: [ActivityVariant.expanded.rawValue: rects])))
-        updateTicking()
-        if firing, !isLocked(), let id = activityID { onAutoExpand?(id) }
+        let isFiring = snapshot.phase == .firing
+        _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(StartRequest(
+            token: token,
+            activityID: slot.rawActivityID,
+            kind: "alarm",
+            priority: isFiring ? .high : .standard,
+            surfaces: surfaces,
+            showsOnLockScreen: true,
+            allowsLockScreenExpansion: true,
+            interactiveRects: [ActivityVariant.expanded.rawValue: rects],
+            isAlerting: isFiring,
+            relevanceScore: ClockAngelRelevance.score(for: snapshot)
+        )))
     }
-    private func surfaces() -> [String: ActivitySurface] {
-        Dictionary(uniqueKeysWithValues: [ActivityVariant.compactLeading, .compactTrailing, .minimal, .expanded].map {
-            let view = self.viewForSurface($0)
-            return ($0.rawValue, ActivitySurface(contextID: 0, width: view.frame.width, height: view.frame.height))
-        })
-    }
-    private func viewForSurface(_ variant: ActivityVariant) -> NSView {
-        switch variant { case .compactLeading: return leading; case .compactTrailing: return trailing
-        case .minimal: return minimal; case .expanded: return expanded }
-    }
+
     func tick(now: Date = Date()) {
-        guard active, model.snapshot.phase == .snoozed else { updateTicking(); return }
-        model.now = now
-        let width = AlarmMetrics.compactTrailingWidth(for: AlarmMetrics.compactTrailingText(for: model.snapshot, at: now))
-        if width != lastTrailingWidth {
-            lastTrailingWidth = width
-            trailing.frame.size = CGSize(width: width, height: sensorHeight)
-            _ = registry.handle(ActivityMessage.update.rawValue,
-                encodeActivity(UpdateRequest(token: token, activityID: Self.rawID, surfaces: surfaces())))
+        var anySnoozed = false
+        for id in orderedAlarmIDs {
+            guard let slot = slots[id], slot.model.snapshot.phase == .snoozed else { continue }
+            anySnoozed = true
+            guard slot.mode != .hidden else { continue }
+            slot.model.now = now
+            let width = AlarmMetrics.compactTrailingWidth(for: AlarmMetrics.compactTrailingText(for: slot.model.snapshot, at: now))
+            if width != slot.lastTrailingWidth {
+                slot.lastTrailingWidth = width
+                slot.trailing.frame.size = CGSize(width: width, height: sensorHeight)
+                _ = registry.handle(ActivityMessage.update.rawValue,
+                    encodeActivity(UpdateRequest(token: token, activityID: slot.rawActivityID, surfaces: slot.surfaces())))
+            }
         }
+        if !anySnoozed { updateTicking() }
     }
+
     private func updateTicking() {
-        let needsTick = active && mode != .hidden && model.snapshot.phase == .snoozed
+        let needsTick = slots.values.contains { $0.mode != .hidden && $0.model.snapshot.phase == .snoozed }
         if needsTick && timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: TimerMetrics.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
         } else if !needsTick { timer?.invalidate(); timer = nil }

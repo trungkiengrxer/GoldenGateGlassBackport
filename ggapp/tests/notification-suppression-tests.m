@@ -219,6 +219,18 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, const 
                                          @{@"__airdrop__": @YES}, nil, NO);
     void *adMatchReq = gg_notification_suppression_filter_xpc((__bridge void *)adMatch, "req", rawXpcGetValue);
     void *adOtherReq = gg_notification_suppression_filter_xpc((__bridge void *)adOther, "req", rawXpcGetValue);
+    xpc_object_t adAskMatch = makeXPCRecord(0xF5, "_system_center_:com.apple.sharingd", nil,
+                                            "550E8400-E29B-41D4-A716-446655440000",
+                                            "AirDrop", "iPhone would like to share a photo",
+                                            @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                            "texttone:Air Drop Invitation", YES);
+    xpc_object_t adAskOther = makeXPCRecord(0xF6, "_system_center_:com.apple.sharingd", nil,
+                                            "A1B2C3D4-E5F6-4789-ABCD-0123456789AB",
+                                            "AirDrop", "Other iPhone would like to share a photo",
+                                            @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                            "texttone:Air Drop Invitation", YES);
+    void *adAskMatchReq = gg_notification_suppression_filter_xpc((__bridge void *)adAskMatch, "req", rawXpcGetValue);
+    void *adAskOtherReq = gg_notification_suppression_filter_xpc((__bridge void *)adAskOther, "req", rawXpcGetValue);
     if (expectAlive) {
         if (!unsSuppressed || !xpcSuppressed) {
             fprintf(stderr, "sandbox probe (Foundation-only) failed to suppress live peer %d: uns=%d xpc=%d\n",
@@ -230,6 +242,13 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, const 
                     peerPID, adMatchReq, adOtherReq);
             return 18;
         }
+        if (adAskMatchReq == NULL || xpcHasAlertContent(adAskMatchReq) ||
+            gg_notification_suppression_filter_xpc(adAskMatchReq, "soun", rawXpcGetValue) == NULL ||
+            adAskOtherReq == NULL || !xpcHasAlertContent(adAskOtherReq)) {
+            fprintf(stderr, "sandbox probe AirDrop Ask correlation failed for live peer %d: askMatch=%p askOther=%p\n",
+                    peerPID, adAskMatchReq, adAskOtherReq);
+            return 20;
+        }
     } else {
         if (unsSuppressed || !(req != NULL && xpcHasAlertContent(req))) {
             fprintf(stderr, "sandbox probe (Foundation-only) falsely suppressed dead peer %d: uns=%d xpc=%d\n",
@@ -239,6 +258,10 @@ static int runSandboxChildProbe(BOOL expectAlive, const char *notifyName, const 
         if (adMatchReq == NULL || !xpcHasAlertContent(adMatchReq)) {
             fprintf(stderr, "sandbox probe falsely suppressed AirDrop rx for dead peer %d\n", peerPID);
             return 19;
+        }
+        if (adAskMatchReq == NULL || !xpcHasAlertContent(adAskMatchReq)) {
+            fprintf(stderr, "sandbox probe falsely suppressed AirDrop Ask for dead peer %d\n", peerPID);
+            return 21;
         }
     }
 
@@ -994,15 +1017,73 @@ int main(int argc, const char **argv) {
         expect(corrNoIdenReq != NULL && xpcHasAlertContent(corrNoIdenReq),
                @"xpc.airDropRxMissingIdenFailsOpen");
 
-        // Ask prompt (__alwaysShowTwoActions__ == YES) with MATCHING UUID in slot 0 -> STILL PRESERVED!
+        // Ask prompt (__alwaysShowTwoActions__ == YES): suppressed ONLY on exact authoritative AirDropReceiveCorrelation match + live PID!
         xpc_object_t corrAsk = makeXPCRecord(0xB6, "_system_center_:com.apple.sharingd", nil, rxUUID1,
                                              "AirDrop", "iPhone would like to share a photo",
                                              @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
                                              "texttone:Air Drop Invitation", YES);
         void *corrAskReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAsk, "req", rawXpcGetValue);
-        expect(corrAskReq != NULL && xpcHasAlertContent(corrAskReq) &&
+        expect(corrAskReq != NULL && !xpcHasAlertContent(corrAskReq) &&
                gg_notification_suppression_filter_xpc(corrAskReq, "soun", rawXpcGetValue) != NULL,
-               @"xpc.airDropRxAskPromptPreservedEvenWhenUUIDMatches");
+               @"xpc.airDropRxAskMatchingUUIDSuppressedWithSoundIntact");
+
+        // Silent Ask prompt matching slot 0 -> dropped; lowercase UUID also matches.
+        xpc_object_t corrAskSilent = makeXPCRecord(0xD0, "_system_center_:com.apple.sharingd", nil, rxUUID1Lower,
+                                                   "AirDrop", "iPhone would like to share a photo",
+                                                   @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                   nil, NO);
+        expect(gg_notification_suppression_filter_xpc((__bridge void *)corrAskSilent, "req", rawXpcGetValue) == NULL,
+               @"xpc.airDropRxAskSilentMatchingUUIDDropped");
+
+        // Ask prompt with UNMATCHED UUID (rxUUID2 not in slots) -> PRESERVED (fail open)!
+        xpc_object_t corrAskMismatch = makeXPCRecord(0xD1, "_system_center_:com.apple.sharingd", nil, rxUUID2,
+                                                     "AirDrop", "Other iPhone would like to share a photo",
+                                                     @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                     "texttone:Air Drop Invitation", YES);
+        void *corrAskMismatchReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskMismatch, "req", rawXpcGetValue);
+        expect(corrAskMismatchReq != NULL && xpcHasAlertContent(corrAskMismatchReq) &&
+               gg_notification_suppression_filter_xpc(corrAskMismatchReq, "soun", rawXpcGetValue) != NULL,
+               @"xpc.airDropRxAskMismatchUUIDPreserved");
+
+        // Non-AirDrop two-action notifications (Mail, or non-AirDrop sharingd Wi-Fi Sharing) NEVER suppressed even with matching iden!
+        xpc_object_t mailTwoAct = makeXPCRecord(0xD2, "com.apple.mail", nil, rxUUID1,
+                                                "Mail", "Confirm action",
+                                                @{@"__alwaysShowTwoActions__": @YES}, nil, NO);
+        void *mailTwoActReq = gg_notification_suppression_filter_xpc((__bridge void *)mailTwoAct, "req", rawXpcGetValue);
+        expect(mailTwoActReq != NULL && xpcHasAlertContent(mailTwoActReq),
+               @"xpc.nonAirDropTwoActionPreservedEvenIfIdenMatchesSlot");
+
+        xpc_object_t wifiTwoAct = makeXPCRecord(0xD3, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                "Wi-Fi Sharing", "Share Wi-Fi password?",
+                                                @{@"__alwaysShowTwoActions__": @YES}, nil, NO);
+        void *wifiTwoActReq = gg_notification_suppression_filter_xpc((__bridge void *)wifiTwoAct, "req", rawXpcGetValue);
+        expect(wifiTwoActReq != NULL && xpcHasAlertContent(wifiTwoActReq),
+               @"xpc.sharingdNonAirDropTwoActionPreserved");
+
+        // UNSNotificationRecord path: AirDrop Ask suppressed ONLY when exact slot matches; preserved on mismatch.
+        dnd.identifier = @(rxUUID1);
+        dnd.bundleIdentifier = @"_system_center_:com.apple.sharingd";
+        FakeUNSRecord *unsAskMatch = makeRecord(@(rxUUID1), nil, @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES}, YES);
+        unsAskMatch.title = @"AirDrop";
+        expect(isSuppressed(unsAskMatch, settings, NO), @"uns.airDropAskMatchingUUIDSuppressed");
+        FakeUNSRecord *unsAskMismatch = makeRecord(@(rxUUID2), nil, @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES}, YES);
+        unsAskMismatch.iconApplicationIdentifier = @"_system_center_:com.apple.sharingd";
+        unsAskMismatch.title = @"AirDrop";
+        expect([unsAskMismatch shouldPresentAlert] == 1 && [unsAskMismatch allowsLockScreenDestination] == 1,
+               @"uns.airDropAskMismatchUUIDPreserved");
+
+        // Audible Ask whose rx.meta drops to 0 (legacy) before "titl" read must FAIL OPEN (not hide title).
+        xpc_object_t corrAskMidDrop = makeXPCRecord(0xD4, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                    "AirDrop", "Mid-drop Ask",
+                                                    @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                    "texttone:Air Drop Invitation", YES);
+        void *corrAskMidDropReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskMidDrop, "req", rawXpcGetValue);
+        notify_set_state(rxMetaTok, 0);
+        expect(corrAskMidDropReq != NULL && xpcHasAlertContent(corrAskMidDropReq),
+               @"xpc.airDropRxAskFailsOpenIfMetaDropsToLegacyMidDelivery");
+        // Restore authoritative slot 0 = rxUUID1 for subsequent tests.
+        notify_set_state(rxSlotToks[0], rxTag1);
+        notify_set_state(rxMetaTok, owner | 1);
 
         // Concurrent 2nd transfer matching slot 1 -> SUPPRESSED (both live and in restore array with slot 0 + unmatched 3rd).
         notify_set_state(rxSlotToks[1], rxTag2);
@@ -1137,20 +1218,34 @@ int main(int argc, const char **argv) {
                @"xpc.airDropRxArraySingleSnapshotPreventsHostDropTOCTOU");
         notify_set_state(token, owner | 32);
 
-        // overflow == 1 -> FAILS OPEN (preserved even if slot 0 still holds a matching tag).
+        // overflow == 1 -> FAILS OPEN (preserved even if slot 0 still holds a matching tag, including Ask).
         notify_set_state(rxSlotToks[0], rxTag1);
         notify_set_state(rxMetaTok, owner | 0x10000ULL);
         void *corrOverflowReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
         expect(corrOverflowReq != NULL && xpcHasAlertContent(corrOverflowReq),
                @"xpc.airDropRxOverflowFailsOpen");
+        xpc_object_t corrAskOverflow = makeXPCRecord(0xD5, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                     "AirDrop", "Ask overflow",
+                                                     @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                     "texttone:Air Drop Invitation", YES);
+        void *corrAskOverflowReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskOverflow, "req", rawXpcGetValue);
+        expect(corrAskOverflowReq != NULL && xpcHasAlertContent(corrAskOverflowReq),
+               @"xpc.airDropRxAskOverflowFailsOpen");
 
-        // Explicit count == 0 from same ownerPID -> PRESERVED (0 presented receive UUIDs).
+        // Explicit count == 0 from same ownerPID -> PRESERVED (0 presented receive UUIDs, including Ask).
         notify_set_state(rxMetaTok, owner | 0);
         void *corrZeroCountReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
         expect(corrZeroCountReq != NULL && xpcHasAlertContent(corrZeroCountReq),
                @"xpc.airDropRxOwnerZeroCountPreserves");
+        xpc_object_t corrAskZero = makeXPCRecord(0xD6, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                 "AirDrop", "Ask zero count",
+                                                 @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                 "texttone:Air Drop Invitation", YES);
+        void *corrAskZeroReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskZero, "req", rawXpcGetValue);
+        expect(corrAskZeroReq != NULL && xpcHasAlertContent(corrAskZeroReq),
+               @"xpc.airDropRxAskZeroCountPreserves");
 
-        // Dead ownerPID in presented.v2 + rx.meta -> PRESERVED; mismatched rx.meta PID with live host -> legacy fallback.
+        // Dead ownerPID in presented.v2 + rx.meta -> PRESERVED; mismatched rx.meta PID -> non-Ask falls back to legacy, Ask STILL PRESERVED!
         uint64_t deadOwner = ((uint64_t)99999999ULL) << 32;
         notify_set_state(rxSlotToks[0], rxTag1);
         notify_set_state(rxMetaTok, deadOwner | 1);
@@ -1158,11 +1253,25 @@ int main(int argc, const char **argv) {
         void *corrDeadReq = gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue);
         expect(corrDeadReq != NULL && xpcHasAlertContent(corrDeadReq),
                @"xpc.airDropRxDeadOwnerPreserves");
+        xpc_object_t corrAskDead = makeXPCRecord(0xD7, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                 "AirDrop", "Ask dead PID",
+                                                 @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                 "texttone:Air Drop Invitation", YES);
+        void *corrAskDeadReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskDead, "req", rawXpcGetValue);
+        expect(corrAskDeadReq != NULL && xpcHasAlertContent(corrAskDeadReq),
+               @"xpc.airDropRxAskDeadOwnerPreserves");
 
         notify_set_state(token, owner | 32);
-        // rx.meta still has deadOwner != owner -> legacy bit-32 fallback suppresses.
+        // rx.meta still has deadOwner != owner -> legacy bit-32 fallback suppresses non-Ask, but Ask NEVER uses legacy fallback!
         expect(gg_notification_suppression_filter_xpc((__bridge void *)corrMatchSilent, "req", rawXpcGetValue) == NULL,
                @"xpc.airDropRxMismatchedMetaPIDFallsBackToLegacy");
+        xpc_object_t corrAskLegacy = makeXPCRecord(0xD8, "_system_center_:com.apple.sharingd", nil, rxUUID1,
+                                                   "AirDrop", "Ask mismatched meta PID",
+                                                   @{@"__airdrop__": @YES, @"__alwaysShowTwoActions__": @YES},
+                                                   "texttone:Air Drop Invitation", YES);
+        void *corrAskLegacyReq = gg_notification_suppression_filter_xpc((__bridge void *)corrAskLegacy, "req", rawXpcGetValue);
+        expect(corrAskLegacyReq != NULL && xpcHasAlertContent(corrAskLegacyReq),
+               @"xpc.airDropRxAskNeverUsesLegacyFallback");
 
         // Clean up rx correlation test tokens and restore full replacement mask for live GOT test.
         notify_set_state(rxMetaTok, 0);

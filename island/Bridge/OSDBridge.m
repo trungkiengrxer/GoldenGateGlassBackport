@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <os/log.h>
 
 extern void gg_island_log_feature(const char *, const char *) __attribute__((weak_import));
@@ -76,6 +77,53 @@ __attribute__((visibility("default"))) GGIslandForward gg_island_should_forward;
 typedef BOOL (*GGIslandSuppress)(void);
 __attribute__((visibility("default"))) GGIslandSuppress gg_island_suppress_banner;
 __attribute__((visibility("default"))) GGIslandSuppress gg_island_suppress_low_battery;
+/// 27.3 Reverse Route: delivers consumed reverse-route events together with an opaque heap-copied completion token (0 = nil).
+typedef void (*GGIslandReverseRouteSink)(NSString *event, NSArray *args, uint64_t completionToken);
+__attribute__((visibility("default"))) GGIslandReverseRouteSink gg_island_reverse_route_sink;
+
+typedef void (^Done)(void);
+static os_unfair_lock gg_reverse_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gg_reverse_next_token = 0;
+static NSMutableDictionary<NSNumber *, Done> *gg_reverse_completions;
+
+static uint64_t gg_store_reverse_route_completion(Done done) {
+    if (!done) return 0;
+    Done copied = [done copy];
+    os_unfair_lock_lock(&gg_reverse_lock);
+    if (!gg_reverse_completions) gg_reverse_completions = [NSMutableDictionary new];
+    uint64_t token = ++gg_reverse_next_token;
+    if (token == 0) token = ++gg_reverse_next_token;
+    gg_reverse_completions[@(token)] = copied;
+    os_unfair_lock_unlock(&gg_reverse_lock);
+    return token;
+}
+
+__attribute__((visibility("default"))) BOOL gg_island_invoke_reverse_route_completion(uint64_t token) {
+    if (token == 0) return NO;
+    Done block = nil;
+    os_unfair_lock_lock(&gg_reverse_lock);
+    NSNumber *key = @(token);
+    block = gg_reverse_completions[key];
+    if (block) [gg_reverse_completions removeObjectForKey:key];
+    os_unfair_lock_unlock(&gg_reverse_lock);
+    if (!block) return NO;
+    block();
+    return YES;
+}
+
+__attribute__((visibility("default"))) void gg_island_discard_reverse_route_completion(uint64_t token) {
+    if (token == 0) return;
+    os_unfair_lock_lock(&gg_reverse_lock);
+    [gg_reverse_completions removeObjectForKey:@(token)];
+    os_unfair_lock_unlock(&gg_reverse_lock);
+}
+
+__attribute__((visibility("default"))) NSUInteger gg_island_pending_reverse_route_count(void) {
+    os_unfair_lock_lock(&gg_reverse_lock);
+    NSUInteger count = gg_reverse_completions.count;
+    os_unfair_lock_unlock(&gg_reverse_lock);
+    return count;
+}
 
 /// Reports the call; returns whether the original must run.
 static BOOL emit(SEL sel, NSArray *args) {
@@ -102,7 +150,6 @@ static IMP swap(Class c, SEL sel, id block) {
     return method_setImplementation(m, imp_implementationWithBlock(block));
 }
 
-typedef void (^Done)(void);
 static void (*o_image)(id, SEL, long long, unsigned, unsigned, unsigned);
 static void (*o_imageText)(id, SEL, long long, unsigned, unsigned, unsigned, id);
 static void (*o_imageChiclets)(id, SEL, long long, unsigned, unsigned, unsigned, unsigned, unsigned, signed char);
@@ -119,6 +166,7 @@ static void (*o_srConnectedBattery)(id, SEL, id, double);
 static void (*o_srReverse)(id, SEL, id, id, Done);
 static void (*o_srReverseInfo)(id, SEL, id, id, Done);
 static void (*o_srLowBattery)(id, SEL, id, unsigned, signed char, id, id, double);
+static void (*o_srLowBatteryInfo)(id, SEL, id);
 static void (*o_srRemove)(id, SEL, long long);
 static void (*o_listening)(id, SEL, long long, id);
 static void (*o_accessoryType)(id, SEL, long long, id, double);
@@ -261,34 +309,66 @@ __attribute__((constructor)) static void gg_island_install(void) {
     o_mute = (void *)swap(c, sMute, ^(id me, double v, double m, signed char e) {
         if (emit(sMute, @[@(v), @(m), @(e)])) o_mute(me, sMute, v, m, e); });
     SEL sSr = @selector(showSmartRoutingConnected:);
-    o_srConnected = (void *)swap(c, sSr, ^(id me, id x) { emit(sSr, @[orNull(x)]); o_srConnected(me, sSr, x); });
+    o_srConnected = (void *)swap(c, sSr, ^(id me, id x) {
+        if (emit(sSr, @[orNull(x)])) o_srConnected(me, sSr, x); });
     SEL sSrInfo = @selector(showSmartRoutingConnectedWithUserInfo:);
-    o_srConnectedInfo = (void *)swap(c, sSrInfo, ^(id me, id x) { emit(sSrInfo, @[orNull(x)]); o_srConnectedInfo(me, sSrInfo, x); });
+    o_srConnectedInfo = (void *)swap(c, sSrInfo, ^(id me, id x) {
+        if (emit(sSrInfo, @[orNull(x)])) o_srConnectedInfo(me, sSrInfo, x); });
     SEL sSrBat = @selector(showSmartRoutingConnected:batteryLevel:);
     o_srConnectedBattery = (void *)swap(c, sSrBat, ^(id me, id x, double l) {
-        emit(sSrBat, @[orNull(x), @(l)]); o_srConnectedBattery(me, sSrBat, x, l); });
+        if (emit(sSrBat, @[orNull(x), @(l)])) o_srConnectedBattery(me, sSrBat, x, l); });
     SEL sRev = @selector(showSmartRoutingReverseRoute:text:completion:);
     o_srReverse = (void *)swap(c, sRev, ^(id me, id r, id t, Done done) {
-        emit(sRev, @[orNull(r), orNull(t)]); o_srReverse(me, sRev, r, t, done); });
+        NSArray *args = @[orNull(r), orNull(t)];
+        if (emit(sRev, args)) {
+            o_srReverse(me, sRev, r, t, done);
+            return;
+        }
+        uint64_t token = gg_store_reverse_route_completion(done);
+        if (gg_island_reverse_route_sink) {
+            gg_island_reverse_route_sink(NSStringFromSelector(sRev), args, token);
+        } else if (token != 0) {
+            gg_island_discard_reverse_route_completion(token);
+        }
+    });
     SEL sRevInfo = @selector(showSmartRoutingReverseRouteWithUserInfo:text:completion:);
     o_srReverseInfo = (void *)swap(c, sRevInfo, ^(id me, id i, id t, Done done) {
-        emit(sRevInfo, @[orNull(i), orNull(t)]); o_srReverseInfo(me, sRevInfo, i, t, done); });
+        NSArray *args = @[orNull(i), orNull(t)];
+        if (emit(sRevInfo, args)) {
+            o_srReverseInfo(me, sRevInfo, i, t, done);
+            return;
+        }
+        uint64_t token = gg_store_reverse_route_completion(done);
+        if (gg_island_reverse_route_sink) {
+            gg_island_reverse_route_sink(NSStringFromSelector(sRevInfo), args, token);
+        } else if (token != 0) {
+            gg_island_discard_reverse_route_completion(token);
+        }
+    });
     SEL sLow = @selector(showSmartRoutingLowBattery:productID:forCase:imageBundleIdentifier:imageName:batteryLevel:);
     o_srLowBattery = (void *)swap(c, sLow, ^(id me, id b, unsigned pid, signed char cs, id bid, id n, double l) {
-        emit(sLow, @[orNull(b), @(pid), @(cs), orNull(bid), orNull(n), @(l)]); o_srLowBattery(me, sLow, b, pid, cs, bid, n, l); });
+        if (emit(sLow, @[orNull(b), @(pid), @(cs), orNull(bid), orNull(n), @(l)]))
+            o_srLowBattery(me, sLow, b, pid, cs, bid, n, l); });
+    // Optional 27.3 selector: absent on 26.6 ControlCenter; hook only when present with matching encoding.
+    SEL sLowInfo = @selector(showSmartRoutingLowBatteryWithUserInfo:);
+    if (!methodFailure(c, sLowInfo, "v24@0:8@16", NO)) {
+        o_srLowBatteryInfo = (void *)override(c, sLowInfo, ^(id me, id i) {
+            if (emit(sLowInfo, @[orNull(i)])) o_srLowBatteryInfo(me, sLowInfo, i); });
+    }
     SEL sRemove = @selector(removeSmartRoutingForEvent:);
     o_srRemove = (void *)swap(c, sRemove, ^(id me, long long e) { emit(sRemove, @[@(e)]); o_srRemove(me, sRemove, e); });
     SEL sListen = @selector(showListeningModeChange:address:);
     o_listening = (void *)swap(c, sListen, ^(id me, long long m, id a) {
-        emit(sListen, @[@(m), orNull(a)]); o_listening(me, sListen, m, a); });
+        if (emit(sListen, @[@(m), orNull(a)])) o_listening(me, sListen, m, a); });
     SEL sAccType = @selector(showAccessoryWithType:text:batteryLevel:);
     o_accessoryType = (void *)swap(c, sAccType, ^(id me, long long t, id x, double l) {
-        emit(sAccType, @[@(t), orNull(x), @(l)]); o_accessoryType(me, sAccType, t, x, l); });
+        if (emit(sAccType, @[@(t), orNull(x), @(l)])) o_accessoryType(me, sAccType, t, x, l); });
     SEL sAcc = @selector(showAccessory:text:);
-    o_accessory = (void *)swap(c, sAcc, ^(id me, id a, id x) { emit(sAcc, @[orNull(a), orNull(x)]); o_accessory(me, sAcc, a, x); });
+    o_accessory = (void *)swap(c, sAcc, ^(id me, id a, id x) {
+        if (emit(sAcc, @[orNull(a), orNull(x)])) o_accessory(me, sAcc, a, x); });
     SEL sAccBat = @selector(showAccessory:text:batteryLevel:);
     o_accessoryBattery = (void *)swap(c, sAccBat, ^(id me, id a, id x, double l) {
-        emit(sAccBat, @[orNull(a), orNull(x), @(l)]); o_accessoryBattery(me, sAccBat, a, x, l); });
+        if (emit(sAccBat, @[orNull(a), orNull(x), @(l)])) o_accessoryBattery(me, sAccBat, a, x, l); });
     SEL sFocus = @selector(showFocusMode:isOn:);
     o_focus = (void *)swap(c, sFocus, ^(id me, id m, signed char on) { emit(sFocus, @[orNull(m), @(on)]); o_focus(me, sFocus, m, on); });
     SEL sLowBat = @selector(showLowBattery:);

@@ -98,6 +98,8 @@ struct LockScreenTests {
     // 3. 27.3 CenterHUD lock-screen visibility & expansion rules (sub_1001f3270, 0x1000b21e8, 0x1000ad3f0, 0x1000b9e5c)
     static func testVisibilityAndExpansionPolicy() {
         let timerEl = PassiveElement.client("1/clock-timer")
+        let alarmEl = PassiveElement.client("1/clock-alarm.morning")
+        let stopwatchEl = PassiveElement.client("1/clock-stopwatch")
         let otherClient = PassiveElement.client("2/custom")
 
         // Banners: allowed on unlocked & lockedLogin, blocked on screenOff/blackshield
@@ -116,6 +118,35 @@ struct LockScreenTests {
               "Now Playing visible on lock screen")
         check(LockScreenPolicy.allowsDisplay(timerEl, bundleID: TimerActivityClient.bundleID, isAirDropFinished: false, mode: .lockedLogin),
               "Timer visible on lock screen")
+        // 27.3 Alarm Lock Screen policy (sub_10000aebc + 0x10000bd28)
+        check(LockScreenPolicy.allowsDisplay(alarmEl, bundleID: AlarmActivityClient.bundleID, isAirDropFinished: false,
+                                             mode: .lockedLogin, activityKind: "alarm", showLiveActivities: false,
+                                             showsOnLockScreen: true, isAlerting: true),
+              "firing Alarm breaks through on lock screen even when showLiveActivities=false")
+        check(LockScreenPolicy.allowsUserExpansion(alarmEl, bundleID: AlarmActivityClient.bundleID, mode: .lockedLogin,
+                                                   activityKind: "alarm", showLiveActivities: false,
+                                                   showsOnLockScreen: true, allowsLockScreenExpansion: true, isAlerting: true),
+              "firing Alarm can auto-expand and stay expanded on lock screen even when showLiveActivities=false")
+        check(!LockScreenPolicy.shouldCollapseOnLock(expanded: alarmEl, bundleID: AlarmActivityClient.bundleID, mode: .lockedLogin,
+                                                     activityKind: "alarm", showLiveActivities: false,
+                                                     showsOnLockScreen: true, allowsLockScreenExpansion: true, isAlerting: true),
+              "firing Alarm does not collapse on lock screen")
+        check(!LockScreenPolicy.allowsDisplay(alarmEl, bundleID: AlarmActivityClient.bundleID, isAirDropFinished: false,
+                                              mode: .blackshield, activityKind: "alarm", showLiveActivities: true,
+                                              showsOnLockScreen: true, isAlerting: true),
+              "firing Alarm stays hidden on blackshield")
+        check(LockScreenPolicy.allowsDisplay(alarmEl, bundleID: AlarmActivityClient.bundleID, isAirDropFinished: false,
+                                             mode: .lockedLogin, activityKind: "alarm", showLiveActivities: true,
+                                             showsOnLockScreen: true, isAlerting: false),
+              "snoozed Alarm visible on lock screen when showLiveActivities=true")
+        check(!LockScreenPolicy.allowsDisplay(alarmEl, bundleID: AlarmActivityClient.bundleID, isAirDropFinished: false,
+                                              mode: .lockedLogin, activityKind: "alarm", showLiveActivities: false,
+                                              showsOnLockScreen: true, isAlerting: false),
+              "snoozed Alarm hidden on lock screen when showLiveActivities=false")
+        check(!LockScreenPolicy.allowsDisplay(stopwatchEl, bundleID: StopwatchActivityClient.bundleID, isAirDropFinished: false,
+                                              mode: .lockedLogin, activityKind: "stopwatch", showLiveActivities: true,
+                                              showsOnLockScreen: false),
+              "Stopwatch still hidden on lock screen")
         check(!LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: .lockedLogin),
               "AirDrop finished (Open file) hidden on lock screen")
         check(LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: true, mode: .unlocked),
@@ -170,6 +201,8 @@ struct LockScreenTests {
               "Client recording controls blocked locked")
         check(LockScreenPolicy.allowsAction(.mediaTransport, mode: .lockedLogin), "mediaTransport allowed locked")
         check(LockScreenPolicy.allowsAction(.timerControl, mode: .lockedLogin), "timerControl allowed locked")
+        check(LockScreenPolicy.allowsAction(.alarmControl, mode: .lockedLogin), "alarmControl allowed locked")
+        check(LockScreenPolicy.allowsAction(.alarmControl, mode: .unlocked), "alarmControl allowed unlocked")
         check(LockScreenPolicy.allowsAction(.volumeBrightness, mode: .lockedLogin), "volumeBrightness allowed locked")
         check(LockScreenPolicy.allowsAction(.lowPowerMode, mode: .lockedLogin), "lowPowerMode allowed locked")
     }

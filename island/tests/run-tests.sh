@@ -15,9 +15,7 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lyrics-tests ${
 $b/lyrics-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/keyline-tests ${here:h}/Sources/*.swift(N) $here/keyline-tests.swift
 $b/keyline-tests
-# Banners have their own @main (no hook in tests.swift).
-swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/banner-tests ${here:h}/Sources/*.swift(N) $here/banners-tests.swift
-$b/banner-tests
+# Banners are executed once inside airpods-273.sh below (after GGIsland.dylib is built).
 ISLAND_BUILD=$b zsh "$here/keyboard-mute.sh"
 ISLAND_BUILD=$b zsh "$here/slider-icon.sh"
 ISLAND_BUILD=$b zsh "$here/focus.sh"
@@ -39,6 +37,7 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-facetime-
 $b/alarm-facetime-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/alarm-obstruction-tests ${here:h}/Sources/*.swift(N) $here/alarm-obstruction-tests.swift
 $b/alarm-obstruction-tests
+ISLAND_BUILD=$b zsh "$here/alarm-multilock.sh"
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/stopwatch-tests ${here:h}/Sources/*.swift(N) $here/stopwatch-tests.swift
 $b/stopwatch-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/music-recognition-tests ${here:h}/Sources/*.swift(N) $here/music-recognition-tests.swift
@@ -97,6 +96,7 @@ $cc -DNOCLASS -o $b/bridge-noclass $here/bridge.m $b/GGIsland.dylib
 $b/bridge-tests
 GG_ISLAND_DISABLE=1 $b/bridge-tests
 $b/bridge-noclass
+ISLAND_BUILD=$b zsh "$here/airpods-273.sh"
 # Maintained feature contracts: real APIs without windows, isolated test-only faults and constructor fixtures.
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -Xlinker -export_dynamic \
     -Xlinker -weak_framework -Xlinker SwiftUI -o $b/feature-tests \

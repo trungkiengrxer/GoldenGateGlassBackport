@@ -738,17 +738,21 @@ final class TimerActivityClient {
             expandedView.frame.size = size
         }
         let surfaces = buildSurfaces(trailingWidth: trailingW)
-        let priority: ActivityPriority = snap.phase == .firing ? .high : .standard
+        let isAlerting = snap.phase == .firing
+        let relevance = ClockAngelRelevance.score(for: snap, now: now)
+        let priority: ActivityPriority = isAlerting ? .high : .standard
         if !active || priorityChanged || resized {
             active = true
             let controls = TimerMetrics.controls(phase: snap.phase, in: size, rtl: rtl)
                 .map { ActivityRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
             let req = StartRequest(token: token, activityID: Self.rawActivityID, kind: "timer",
                                    priority: priority, surfaces: surfaces,
-                                   interactiveRects: [ActivityVariant.expanded.rawValue: controls])
+                                   interactiveRects: [ActivityVariant.expanded.rawValue: controls],
+                                   isAlerting: isAlerting, relevanceScore: relevance)
             _ = registry.handle(ActivityMessage.start.rawValue, encodeActivity(req))
         } else {
-            let req = UpdateRequest(token: token, activityID: Self.rawActivityID, surfaces: surfaces)
+            let req = UpdateRequest(token: token, activityID: Self.rawActivityID, surfaces: surfaces,
+                                    isAlerting: isAlerting, relevanceScore: relevance)
             _ = registry.handle(ActivityMessage.update.rawValue, encodeActivity(req))
         }
         updateTicking()

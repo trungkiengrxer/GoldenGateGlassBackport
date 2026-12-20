@@ -392,9 +392,11 @@ static GGReplacementSnapshot captureReplacementSnapshot(void) {
     return snap;
 }
 
-static uint32_t airDropReceiveBitForIdentifierInSnapshot(NSString *ident, const GGReplacementSnapshot *snap) {
+static uint32_t airDropReceiveBitForIdentifierInSnapshot(NSString *ident,
+                                                         const GGReplacementSnapshot *snap,
+                                                         BOOL requireAuthoritativeCorrelation) {
     if (!snap || (snap->mask & 32) == 0 || snap->hostPID <= 0) return 0;
-    if (snap->rxMode == GGAirDropRxCorrLegacy) return 32;
+    if (snap->rxMode == GGAirDropRxCorrLegacy) return requireAuthoritativeCorrelation ? 0 : 32;
     if (snap->rxMode == GGAirDropRxCorrPreserveAll) return 0;
     uint64_t tag = ggAirDropTransferTag(ident);
     if (tag == 0) return 0;
@@ -405,9 +407,9 @@ static uint32_t airDropReceiveBitForIdentifierInSnapshot(NSString *ident, const 
     return 0;
 }
 
-static uint32_t airDropReceiveBitForIdentifier(NSString *ident) {
+static uint32_t airDropReceiveBitForIdentifier(NSString *ident, BOOL requireAuthoritativeCorrelation) {
     GGReplacementSnapshot snap = captureReplacementSnapshot();
-    return airDropReceiveBitForIdentifierInSnapshot(ident, &snap);
+    return airDropReceiveBitForIdentifierInSnapshot(ident, &snap, requireAuthoritativeCorrelation);
 }
 
 static uint32_t rawReplacementMask(void) {
@@ -488,13 +490,13 @@ static uint32_t recordReplacementBit(id record) {
                ? ((id (*)(id, SEL))objc_msgSend)(record, @selector(userInfo)) : nil;
     if (rawInfo && ![rawInfo isKindOfClass:[NSDictionary class]]) return 0;
     NSDictionary *info = rawInfo;
-    if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
+    BOOL isTwoActions = safeBool(info[@"__alwaysShowTwoActions__"]);
     if (bundle.length && !isAirDropBundleID(bundle)) return 0;
     if (!bundle.length) bundle = category;
-    if (isAirDropSendBundleID(bundle)) return 8;
+    if (isAirDropSendBundleID(bundle)) return isTwoActions ? 0 : 8;
     if (safeBool(info[@"__airdrop__"]) ||
         (isSharingdBundleID(bundle) && [safeString(record, @selector(title)) isEqualToString:@"AirDrop"])) {
-        return airDropReceiveBitForIdentifier(ident);
+        return airDropReceiveBitForIdentifier(ident, isTwoActions);
     }
     return 0;
 }
@@ -551,7 +553,9 @@ static NSString *xpcSoundName(void *reqDict, GGXpcDictGetValueFn origFn) {
 
 static uint32_t xpcReplacementBit(void *recordDict, void *reqDict,
                                   const GGReplacementSnapshot *snap,
-                                  GGXpcDictGetValueFn origFn) {
+                                  GGXpcDictGetValueFn origFn,
+                                  BOOL *outRequireAuthRx) {
+    if (outRequireAuthRx) *outRequireAuthRx = NO;
     NSString *category = xpcString(reqDict, "cate", origFn);
     NSString *app = xpcString(recordDict, "app", origFn);
     if (isMobileTimerCategory(category)) return app.length ? clockBit(category, app) : 0;
@@ -564,12 +568,13 @@ static uint32_t xpcReplacementBit(void *recordDict, void *reqDict,
     if (!isADSend && !isSharingd) return 0;
     NSDictionary *info = nil;
     if (!xpcReadUserInfo(reqDict, origFn, &info)) return 0;
-    if (safeBool(info[@"__alwaysShowTwoActions__"])) return 0;
-    if (isADSend) return 8;
+    BOOL isTwoActions = safeBool(info[@"__alwaysShowTwoActions__"]);
+    if (isADSend) return isTwoActions ? 0 : 8;
     NSString *title = xpcString(reqDict, "titl", origFn);
     if (safeBool(info[@"__airdrop__"]) || [title isEqualToString:@"AirDrop"] ||
         isAirDropSoundName(xpcSoundName(reqDict, origFn))) {
-        return airDropReceiveBitForIdentifierInSnapshot(ident, snap);
+        if (outRequireAuthRx) *outRequireAuthRx = isTwoActions;
+        return airDropReceiveBitForIdentifierInSnapshot(ident, snap, isTwoActions);
     }
     return 0;
 }
@@ -626,7 +631,7 @@ static uint32_t scanAndReconcileArrayAmbiguity(xpc_object_t arr, size_t count,
         if (!req || xpc_get_type((__bridge xpc_object_t)req) != XPC_TYPE_DICTIONARY) continue;
         hasRecord = YES;
 
-        uint32_t bit = xpcReplacementBit(elemPtr, req, snap, origFn);
+        uint32_t bit = xpcReplacementBit(elemPtr, req, snap, origFn, NULL);
         if ((mask & bit) == 0) continue;
         int idx = bitIndexForSingleBit(bit);
         if (idx < 0) continue;
@@ -702,13 +707,15 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         (key[0] == 'a' && strcmp(key, "attr") == 0)) {
         NSNumber *bit = objc_getAssociatedObject((__bridge id)xdict, &kHideAlertContentKey);
         if (bit) {
-            uint32_t b = bit.unsignedIntValue;
+            uint32_t rawBit = bit.unsignedIntValue;
+            uint32_t b = rawBit & 0xFFu;
+            BOOL requireAuth = (rawBit & 0x100u) != 0;
             GGReplacementSnapshot snap = captureReplacementSnapshot();
             if (hasReplacementInSnapshot(b, &snap)) {
                 if (b != 32) return NULL;
                 BOOL match = NO;
                 @autoreleasepool {
-                    match = (airDropReceiveBitForIdentifierInSnapshot(xpcString(xdict, "iden", origFn), &snap) == 32);
+                    match = (airDropReceiveBitForIdentifierInSnapshot(xpcString(xdict, "iden", origFn), &snap, requireAuth) == 32);
                 }
                 if (match) return NULL;
             }
@@ -729,8 +736,9 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         GGReplacementSnapshot snap = captureReplacementSnapshot();
         if (!snap.mask) return val;
         uint32_t bit;
+        BOOL requireAuthRx = NO;
         @autoreleasepool {
-            bit = xpcReplacementBit(xdict, val, &snap, origFn);
+            bit = xpcReplacementBit(xdict, val, &snap, origFn, &requireAuthRx);
         }
         if (!hasUnambiguousReplacementForLiveUUID(bit, uuidBytes, &snap)) return val;
 
@@ -739,7 +747,8 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
         xpc_type_t soundType = xpc_get_type((__bridge xpc_object_t)sound);
         if (soundType != XPC_TYPE_DICTIONARY && soundType != XPC_TYPE_STRING) return val;
         if (recordOrCheckSuppressedUUID(uuidBytes, bit)) return NULL;
-        objc_setAssociatedObject((__bridge id)val, &kHideAlertContentKey, @(bit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        uint32_t tagVal = bit | ((bit == 32 && requireAuthRx) ? 0x100u : 0u);
+        objc_setAssociatedObject((__bridge id)val, &kHideAlertContentKey, @(tagVal), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return val;
     }
 
@@ -781,7 +790,7 @@ void *gg_notification_suppression_filter_xpc(void *xdict, const char *key, GGXpc
                 void *elemPtr = (__bridge void *)elem;
                 void *req = elem && xpc_get_type(elem) == XPC_TYPE_DICTIONARY ? origFn(elemPtr, "req") : NULL;
                 if (req && xpc_get_type((__bridge xpc_object_t)req) == XPC_TYPE_DICTIONARY &&
-                    (filterMask & xpcReplacementBit(elemPtr, req, &snap, origFn))) {
+                    (filterMask & xpcReplacementBit(elemPtr, req, &snap, origFn, NULL))) {
                     if (!filtered) {
                         filtered = xpc_array_create(NULL, 0);
                         for (size_t j = 0; j < i; j++) xpc_array_append_value(filtered, xpc_array_get_value(arr, j));

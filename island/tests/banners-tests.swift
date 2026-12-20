@@ -17,6 +17,8 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         glyph()
         accessory()
         smartRouting()
+        listeningMode()
+        reverseRouteAndLowBattery()
         MainActor.assumeIsolated { renders() }
         exit(failures == 0 ? 0 : 1)
     }
@@ -126,6 +128,59 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         ok(M.smartRoutingCompactTrailingSize(batteryLevel: 0.4, sensorHeight: 34).width == 31.5
            && M.smartRoutingCompactTrailingSize(batteryLevel: nil, sensorHeight: 34).width == 0, "trailingSize")
         ok(NSImage(systemSymbolName: M.smartRoutingSymbol, accessibilityDescription: nil) != nil, "symbolExists")
+        ok(M.smartRoutingCompactInsets == EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 8.5), "smartRoutingCompactInsets")
+        ok(M.smartRoutingExpandedInsets == EdgeInsets(top: 5, leading: 15, bottom: 5, trailing: 10), "smartRoutingExpandedInsets")
+        ok(M.expandedMinHeight == 60 && M.expandedCenterMaxWidth == 200, "smartRoutingExpandedBounds")
+        ok(M.assetCompactSize == CGSize(width: 20, height: 20) && M.assetExpandedSize == CGSize(width: 35, height: 30)
+           && M.assetBannerSize == CGSize(width: 32, height: 32), "assetSizes")
+    }
+
+    /// ListeningModeSystemBannerContent (0x2b1ac151c..0x2b1ac32e8): insets, asset, private SF symbols.
+    static func listeningMode() {
+        typealias M = BannerMetrics
+        ok(M.listeningModeCompactInsets == EdgeInsets(top: 0, leading: 9.5, bottom: 0, trailing: 9.5), "listeningModeCompactInsets")
+        ok(M.listeningModeExpandedInsets == EdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 12), "listeningModeExpandedInsets")
+        ok(M.listeningModeCompactLeadingSize(sensorHeight: 34) == CGSize(width: 29.5, height: 34), "listeningModeCompactLeading")
+        ok(M.listeningModeCompactTrailingSize(sensorHeight: 34) == CGSize(width: 29.5, height: 34), "listeningModeCompactTrailing")
+        ok(M.listeningModeSymbol(.adaptive) == ("person.and.sparkles.fill", "waveform.circle.fill", false), "listeningModeSymbolAdaptive")
+        ok(M.listeningModeSymbol(.noiseCancellation) == ("person.closed.fill", "earbuds", false), "listeningModeSymbolANC")
+        ok(M.listeningModeSymbol(.transparency) == ("person.open.fill", "ear", false), "listeningModeSymbolTransparency")
+        ok(M.listeningModeSymbol(.off) == ("person.closed.fill", "speaker.slash.fill", true), "listeningModeSymbolOff")
+        ok(M.listeningModeTitle(.adaptive, language: "en", resources: [:]) == "Adaptive"
+           && M.listeningModeTitle(.noiseCancellation, language: "en", resources: [:]) == "Noise Cancellation"
+           && M.listeningModeTitle(.transparency, language: "en", resources: [:]) == "Transparency"
+           && M.listeningModeTitle(.off, language: "en", resources: [:]) == "Off", "listeningModeTitlesEn")
+        for mode in ListeningModeKind.allCases {
+            let spec = M.listeningModeSymbol(mode)
+            let img = BluetoothBannerAssets.privateSymbolNSImage(spec.privateName, fallbackPublic: spec.fallbackName)
+            ok(img != nil, "listeningModePrivateSymbol.\(mode.rawValue)")
+            let fallback = BluetoothBannerAssets.privateSymbolNSImage(spec.privateName, fallbackPublic: spec.fallbackName, classes: { _ in nil })
+            ok(fallback != nil, "listeningModeFallbackSymbol.\(mode.rawValue)")
+        }
+    }
+
+    /// ReverseRouteButton geometry (LTR/RTL) + LowBattery isCase localized copy (single ring only).
+    static func reverseRouteAndLowBattery() {
+        typealias M = BannerMetrics
+        ok(M.reverseRouteSymbol == "arrow.uturn.backward", "reverseRouteSymbol")
+        ok(M.reverseRouteCompactSize == 23 && M.reverseRouteCompactGlyphSize == 11, "reverseRouteCompactMetrics")
+        ok(M.reverseRouteExpandedSize == 40 && M.reverseRouteExpandedGlyphSize == 14, "reverseRouteExpandedMetrics")
+        let rr = SmartRoutingInfo(title: "AirPods Pro", message: "Moved to iPhone", batteryLevel: nil,
+                                  needsAlerting: false, event: .reverseRoute, completionToken: 1)
+        ok(M.smartRoutingCompactTrailingSize(rr, sensorHeight: 34) == CGSize(width: 31.5, height: 34), "reverseRouteCompactTrailingSize")
+        let compactLTR = M.reverseRouteCompactButtonFrame(in: CGSize(width: 31.5, height: 34), isRTL: false)
+        let compactRTL = M.reverseRouteCompactButtonFrame(in: CGSize(width: 31.5, height: 34), isRTL: true)
+        ok(compactLTR == CGRect(x: 0, y: 5.5, width: 23, height: 23)
+           && compactRTL == CGRect(x: 8.5, y: 5.5, width: 23, height: 23), "reverseRouteCompactButtonFrames")
+        let expSize = CGSize(width: 280, height: 60)
+        let expLTR = M.reverseRouteExpandedButtonFrame(in: expSize, isRTL: false)
+        let expRTL = M.reverseRouteExpandedButtonFrame(in: expSize, isRTL: true)
+        ok(expLTR == CGRect(x: 230, y: 10, width: 40, height: 40)
+           && expRTL == CGRect(x: 10, y: 10, width: 40, height: 40), "reverseRouteExpandedButtonFrames")
+        ok(M.smartRoutingLowBatteryText(isCase: true, language: "en", resources: [:]) == "Case Low Battery"
+           && M.smartRoutingLowBatteryText(isCase: false, language: "en", resources: [:]) == "Low Battery", "lowBatteryCopyFallbackEn")
+        ok(M.smartRoutingLowBatteryText(isCase: true, language: "vi", resources: [:]) == "Hộp sắp hết pin"
+           && M.smartRoutingLowBatteryText(isCase: false, language: "vi", resources: [:]) == "Pin yếu", "lowBatteryCopyFallbackVi")
     }
 
     /// Every view renders at its metrics size (no fixed-size overflow).
@@ -139,14 +194,28 @@ private func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs
         let h: CGFloat = 34
         let acc = AccessoryInfo(kind: .trackpad, name: "Trackpad", message: nil, batteryLevel: 0.5, isLowBattery: false)
         let sr = SmartRoutingInfo(title: "AirPods", message: nil, batteryLevel: 0.7, needsAlerting: false)
+        let rr = SmartRoutingInfo(title: "AirPods Pro", message: "Moved to iPhone", batteryLevel: nil,
+                                  needsAlerting: false, event: .reverseRoute, completionToken: 7)
+        let lowCase = SmartRoutingInfo(title: "AirPods Pro", message: nil, batteryLevel: 0.08,
+                                       needsAlerting: true, event: .lowBattery, isLowBattery: true,
+                                       isCase: true, productID: 0x200e)
+        let lm = ListeningModeInfo(mode: .adaptive, deviceName: "AirPods Pro", productID: 0x200e)
         let cases: [(String, CGSize?, CGSize)] = [
             ("batteryLeading", size(BatteryCompactLeading(state: charging).frame(height: h)), M.batteryCompactLeadingSize(charging, sensorHeight: h)),
             ("batteryTrailing", size(BatteryCompactTrailing(state: charging).frame(height: h)), M.batteryCompactTrailingSize(charging, sensorHeight: h)),
             ("warningExpanded", size(BatteryWarningExpanded(state: warning, onLowPowerMode: {})), M.batteryExpandedSize(hasBottomLine: true)),
             ("accessoryLeading", size(AccessoryCompactLeading(info: acc).frame(height: h)), M.accessoryCompactLeadingSize(sensorHeight: h)),
             ("accessoryTrailing", size(AccessoryCompactTrailing(info: acc).frame(height: h)), M.accessoryCompactTrailingSize(batteryLevel: 0.5, sensorHeight: h)),
+            ("accessoryExpanded", size(AccessoryExpanded(info: acc)), M.accessoryExpandedSize(acc)),
             ("smartRoutingLeading", size(SmartRoutingCompactLeading(info: sr).frame(height: h)), M.smartRoutingCompactLeadingSize(sensorHeight: h)),
             ("smartRoutingTrailing", size(SmartRoutingCompactTrailing(info: sr).frame(height: h)), M.smartRoutingCompactTrailingSize(batteryLevel: 0.7, sensorHeight: h)),
+            ("smartRoutingExpanded", size(SmartRoutingExpanded(info: sr)), M.smartRoutingExpandedSize(sr)),
+            ("reverseRouteCompactTrailing", size(SmartRoutingCompactTrailing(info: rr).frame(height: h)), M.smartRoutingCompactTrailingSize(rr, sensorHeight: h)),
+            ("reverseRouteExpanded", size(SmartRoutingExpanded(info: rr)), M.smartRoutingExpandedSize(rr)),
+            ("lowBatteryCaseExpanded", size(SmartRoutingExpanded(info: lowCase)), M.smartRoutingExpandedSize(lowCase)),
+            ("listeningModeLeading", size(ListeningModeCompactLeading(info: lm).frame(height: h)), M.listeningModeCompactLeadingSize(sensorHeight: h)),
+            ("listeningModeTrailing", size(ListeningModeCompactTrailing(info: lm).frame(height: h)), M.listeningModeCompactTrailingSize(sensorHeight: h)),
+            ("listeningModeExpanded", size(ListeningModeExpanded(info: lm)), M.listeningModeExpandedSize(lm)),
         ]
         for (name, got, want) in cases {
             ok(got.map { abs($0.width - ceil(want.width)) <= 1 && $0.height == ceil(want.height) } ?? false,

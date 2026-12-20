@@ -21,18 +21,30 @@ enum AirDropReadyButton: Equatable {
     case open
 }
 
+enum AirDropAskButton: Equatable {
+    case decline
+    case accept(Int)
+}
+
 final class AirDropInteractionModel: ObservableObject {
     @Published var pressedRingIndex: Int?
     @Published var pressedReadyButton: AirDropReadyButton?
+    @Published var pressedAskButton: AirDropAskButton?
 
-    init(pressedRingIndex: Int? = nil, pressedReadyButton: AirDropReadyButton? = nil) {
+    init(
+        pressedRingIndex: Int? = nil,
+        pressedReadyButton: AirDropReadyButton? = nil,
+        pressedAskButton: AirDropAskButton? = nil
+    ) {
         self.pressedRingIndex = pressedRingIndex
         self.pressedReadyButton = pressedReadyButton
+        self.pressedAskButton = pressedAskButton
     }
 
     func reset() {
         pressedRingIndex = nil
         pressedReadyButton = nil
+        pressedAskButton = nil
     }
 }
 
@@ -187,11 +199,18 @@ enum AirDropMetrics {
     static let readyForOpenDuration = 7.0
     static let sendCompletedDuration = 1.5
 
-    /// AirDropUIOpenButtonTitle & SHOW_IN_FINDER_BUTTON_TITLE (Sharing / AirDropUI Localizable.loctable) [V].
+    /// AirDropUIOpenButtonTitle, SHOW_IN_FINDER_BUTTON_TITLE, AirDropUIAcceptButtonTitle & Decline (27.3 AirDropUI) [V].
     static func openTitle(language: String = BannerMetrics.language) -> String { language.hasPrefix("vi") ? "Mở" : "Open" }
     static func showInFinderTitle(language: String = BannerMetrics.language) -> String {
         language.hasPrefix("vi") ? "Hiển thị trong Finder" : "Show in Finder"
     }
+    static func acceptTitle(language: String = BannerMetrics.language) -> String {
+        language.hasPrefix("vi") ? "Chấp nhận" : "Accept"
+    }
+    static func declineTitle(language: String = BannerMetrics.language) -> String {
+        language.hasPrefix("vi") ? "Từ chối" : "Decline"
+    }
+    static let maxAskAcceptChoices = 4
 
     /// DeviceDiscoveryUI AirDropUIButtonStyle(.jindoDefault, .fillingFullSize | .hugging) on macOS (21.2.5) [V]:
     /// .font(.body) (0x222b38a24), .fillingFullSize: HStack { Spacer(); label.fixedSize(); Spacer() }.padding(10)
@@ -329,6 +348,71 @@ enum AirDropMetrics {
         return (showRect, openRect)
     }
 
+    /// Ask Request button hit rects (Decline + primary Accept on row 0; secondary Composite choices stacked below), top-left origin.
+    static func askButtonFrames(
+        in size: CGSize,
+        declineTitle customDeclineTitle: String? = nil,
+        acceptTitles: [String],
+        language: String = BannerMetrics.language,
+        isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)
+    ) -> (decline: CGRect, accepts: [CGRect]) {
+        let declineText = customDeclineTitle ?? declineTitle(language: language)
+        let visibleAccepts = acceptTitles.isEmpty
+            ? [acceptTitle(language: language)]
+            : Array(acceptTitles.prefix(maxAskAcceptChoices))
+        let rowCount = visibleAccepts.count
+        let row0 = readyButtonFrames(
+            in: size,
+            hasShowInFinder: true,
+            language: language,
+            isRTL: isRTL,
+            showInFinderTitle: declineText,
+            openTitle: visibleAccepts[0]
+        )
+        let h = row0.open.height
+        let stackHeight = CGFloat(rowCount) * h + CGFloat(max(rowCount - 1, 0)) * readyButtonSpacing
+        let y0 = size.height - readyPadding - stackHeight
+        var declineRect = row0.showInFinder ?? CGRect(x: readyPadding, y: y0, width: 0, height: h)
+        declineRect.origin.y = y0
+        var primaryAcceptRect = row0.open
+        primaryAcceptRect.origin.y = y0
+        var acceptRects: [CGRect] = [primaryAcceptRect]
+        if rowCount > 1 {
+            for idx in 1..<rowCount {
+                var rect = readyButtonFrames(
+                    in: size,
+                    hasShowInFinder: false,
+                    language: language,
+                    isRTL: isRTL,
+                    openTitle: visibleAccepts[idx]
+                ).open
+                rect.origin.y = y0 + CGFloat(idx) * (h + readyButtonSpacing)
+                acceptRects.append(rect)
+            }
+        }
+        return (declineRect, acceptRects)
+    }
+
+    static func askButton(
+        at point: CGPoint,
+        in size: CGSize,
+        declineTitle: String? = nil,
+        acceptTitles: [String],
+        language: String = BannerMetrics.language,
+        isRTL: Bool = (NSApp?.userInterfaceLayoutDirection == .rightToLeft)
+    ) -> AirDropAskButton? {
+        let frames = askButtonFrames(
+            in: size,
+            declineTitle: declineTitle,
+            acceptTitles: acceptTitles,
+            language: language,
+            isRTL: isRTL
+        )
+        if frames.decline.contains(point) { return .decline }
+        if let idx = frames.accepts.firstIndex(where: { $0.contains(point) }) { return .accept(idx) }
+        return nil
+    }
+
     /// Heights follow the content (27.3 sets no fixed height, 21.2): measured, width fixed at 274 (or 234 for single failed).
     @MainActor static func expandedProgressSize(progress: AirDropProgress, subtitle: String?, obstruction: CGRect = .zero,
                                                 language: String = BannerMetrics.language) -> CGSize {
@@ -355,6 +439,23 @@ enum AirDropMetrics {
             showInFinderTitle: showInFinderTitle,
             openTitle: openTitle,
             onShowInFinder: hasShowInFinder ? {} : nil, onOpen: {}
+        )).fittingSize
+    }
+    @MainActor static func askRequestSize(
+        request: AirDropAskRequest,
+        previewImage: NSImage? = nil,
+        senderIcon: NSImage? = nil,
+        isLocked: Bool = false,
+        language: String = BannerMetrics.language
+    ) -> CGSize {
+        NSHostingView(rootView: AirDropAskRequestView(
+            request: request,
+            previewImage: previewImage,
+            senderIcon: senderIcon,
+            isLocked: isLocked,
+            language: language,
+            onDecline: {},
+            onAccept: { _ in }
         )).fittingSize
     }
 }
@@ -839,29 +940,188 @@ struct AirDropExpandedReadyForOpen: View {
 
 typealias AirDropReadyView = AirDropExpandedReadyForOpen
 
+/// AirDropAskRequestView hosted in Dynamic Island (27.3 AirDropUI.arm64e 0x10008536c):
+/// AirDropSystemApertureIcon + AirDropDescriptionView + AirDropIncomingPreviewImage/senderIcon +
+/// full-width Decline (.jindoDefault) and Accept (.jindoAccept) action row (plus stacked Composite choices).
+/// Never displays Accept/Decline controls or preview images when `isLocked == true`.
+struct AirDropAskRequestView: View {
+    var request: AirDropAskRequest
+    var previewImage: NSImage? = nil
+    var senderIcon: NSImage? = nil
+    var isLocked: Bool = false
+    var language: String = BannerMetrics.language
+    var onDecline: () -> Void
+    var onAccept: (Int) -> Void
+    @ObservedObject private var interaction: AirDropInteractionModel
+    private typealias M = AirDropMetrics
+
+    init(
+        request: AirDropAskRequest,
+        previewImage: NSImage? = nil,
+        senderIcon: NSImage? = nil,
+        isLocked: Bool = false,
+        language: String = BannerMetrics.language,
+        interaction: AirDropInteractionModel = AirDropInteractionModel(),
+        onDecline: @escaping () -> Void,
+        onAccept: @escaping (Int) -> Void
+    ) {
+        self.request = request
+        self.previewImage = previewImage
+        self.senderIcon = senderIcon
+        self.isLocked = isLocked
+        self.language = language
+        self._interaction = ObservedObject(wrappedValue: interaction)
+        self.onDecline = onDecline
+        self.onAccept = onAccept
+    }
+
+    var body: some View {
+        let visibleAccepts = Array(request.acceptActions.prefix(M.maxAskAcceptChoices))
+        let declineText = request.declineAction.title.isEmpty ? M.declineTitle(language: language) : request.declineAction.title
+        let primaryAcceptText = visibleAccepts.first?.title ?? M.acceptTitle(language: language)
+        let promptText = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let declinePressed = interaction.pressedAskButton == .decline
+        let primaryAcceptPressed = interaction.pressedAskButton == .accept(0)
+
+        VStack(alignment: .leading, spacing: M.readyOuterSpacing) {
+            HStack(alignment: .top, spacing: M.readySpacing) {
+                VStack(alignment: .leading, spacing: M.readyContentSpacing) {
+                    symbolImage(M.symbol, pointSize: M.readyIconSize.height)
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(rgb(M.iconRGB))
+                        .frame(width: M.readyIconSize.width, height: M.readyIconSize.height, alignment: .leading)
+                    AirDropDescription(
+                        title: request.title,
+                        titleFont: .headline.leading(.tight),
+                        subtitle: promptText.isEmpty ? nil : promptText,
+                        subtitleFont: .body.leading(.tight),
+                        subtitleLineLimit: 3
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !isLocked {
+                    if let previewImage {
+                        Image(nsImage: previewImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: M.readyPreviewSize, height: M.readyPreviewSize)
+                            .clipShape(RoundedRectangle(cornerRadius: M.readyPreviewCornerRadius, style: .continuous))
+                    } else if let senderIcon {
+                        Image(nsImage: senderIcon)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: M.readyPreviewSize, height: M.readyPreviewSize)
+                            .clipShape(Circle())
+                    }
+                }
+            }
+            if !isLocked {
+                VStack(alignment: .leading, spacing: M.readyButtonSpacing) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                            AirDropOpenButton(
+                                title: declineText,
+                                sizing: .fillingFullSize,
+                                variant: .jindoDefault,
+                                isExternallyPressed: declinePressed,
+                                action: onDecline
+                            )
+                            AirDropOpenButton(
+                                title: primaryAcceptText,
+                                sizing: .fillingFullSize,
+                                variant: .jindoAccept,
+                                isExternallyPressed: primaryAcceptPressed,
+                                action: { onAccept(0) }
+                            )
+                        }
+                        HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                            AirDropOpenButton(
+                                title: declineText,
+                                sizing: .hugging,
+                                variant: .jindoDefault,
+                                isExternallyPressed: declinePressed,
+                                action: onDecline
+                            )
+                            AirDropOpenButton(
+                                title: primaryAcceptText,
+                                sizing: .hugging,
+                                variant: .jindoAccept,
+                                isExternallyPressed: primaryAcceptPressed,
+                                action: { onAccept(0) }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if visibleAccepts.count > 1 {
+                        ForEach(1..<visibleAccepts.count, id: \.self) { idx in
+                            let choiceTitle = visibleAccepts[idx].title
+                            let choicePressed = interaction.pressedAskButton == .accept(idx)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                                    AirDropOpenButton(
+                                        title: choiceTitle,
+                                        sizing: .fillingFullSize,
+                                        variant: .jindoDefault,
+                                        isExternallyPressed: choicePressed,
+                                        action: { onAccept(idx) }
+                                    )
+                                }
+                                HStack(alignment: .center, spacing: M.readyButtonSpacing) {
+                                    AirDropOpenButton(
+                                        title: choiceTitle,
+                                        sizing: .hugging,
+                                        variant: .jindoDefault,
+                                        isExternallyPressed: choicePressed,
+                                        action: { onAccept(idx) }
+                                    )
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(M.readyPadding)
+        .frame(width: M.expandedWidth)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 enum AirDropButtonSizing { case fillingFullSize, hugging }
+enum AirDropButtonVariant { case jindoDefault, jindoAccept }
 
 struct AirDropOpenButton: View {
     var title: String
     var sizing: AirDropButtonSizing = .hugging
+    var variant: AirDropButtonVariant = .jindoDefault
     var isExternallyPressed: Bool = false
     var action: () -> Void
     var body: some View {
         Button(title, action: action)
-            .buttonStyle(AirDropOpenButtonStyle(sizing: sizing, isExternallyPressed: isExternallyPressed))
+            .buttonStyle(AirDropOpenButtonStyle(sizing: sizing, variant: variant, isExternallyPressed: isExternallyPressed))
     }
 }
 
-/// DeviceDiscoveryUI AirDropUIButtonStyle(style: .jindoDefault, labelSizing:) on macOS (21.2.5), modifiers in
-/// the 27.3 order: FontStyleModifier, LabelSizingModifier, BackgroundStyleModifier, foregroundColor, Capsule clip.
+/// DeviceDiscoveryUI AirDropUIButtonStyle(style: .jindoDefault | .jindoAccept, labelSizing:) on macOS (21.2.5),
+/// modifiers in the 27.3 order: FontStyleModifier, LabelSizingModifier, BackgroundStyleModifier, foregroundColor, Capsule clip.
 private struct AirDropOpenButtonStyle: ButtonStyle {
     var sizing: AirDropButtonSizing
+    var variant: AirDropButtonVariant = .jindoDefault
     var isExternallyPressed: Bool = false
     private typealias M = AirDropMetrics
     func makeBody(configuration: Configuration) -> some View {
         let o = (configuration.isPressed || isExternallyPressed) ? M.openButtonPressedOpacity : 1
+        let bg: Color = switch variant {
+        case .jindoDefault:
+            Color(.sRGB, red: M.openButtonGray, green: M.openButtonGray, blue: M.openButtonGray).opacity(o)
+        case .jindoAccept:
+            rgb(M.iconRGB, o)
+        }
         sizedLabel(configuration.label.font(.body))
-            .background(Color(.sRGB, red: M.openButtonGray, green: M.openButtonGray, blue: M.openButtonGray).opacity(o))
+            .background(bg)
             .foregroundColor(Color(.sRGB, red: 1, green: 1, blue: 1).opacity(o))
             .clipShape(Capsule(style: .continuous))
     }

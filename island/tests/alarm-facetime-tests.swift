@@ -140,7 +140,9 @@ private func check(_ value: Bool, _ name: String) {
         alarm.onPresenceChange = { timer.setSuppressedByAlarm($0) }
         alarm.apply(firing)
         check(registry.activities.count == 1 && registry.activities.first?.kind == "alarm", "alarmUsesSingleClockAngelSlot")
-        check(registry.activities.first?.showsOnLockScreen == false, "alarmLockVisibilityFailsClosedUntilNativePolicyVerified")
+        check(registry.activities.first?.showsOnLockScreen == true
+            && registry.activities.first?.allowsLockScreenExpansion == true
+            && registry.activities.first?.isAlerting == true, "firingAlarmPublishesLockScreenAndAlertingPolicy")
         alarm.isLocked = { false }
         let dismissPoint = CGPoint(x: AlarmMetrics.dismissFrame().midX, y: AlarmMetrics.dismissFrame().midY)
         check(registry.activities.first?.interactiveRects[.expanded]?.contains(where: { $0.contains(dismissPoint) }) == true,
@@ -158,12 +160,18 @@ private func check(_ value: Bool, _ name: String) {
         timer.clearDebugTimer()
         check(MobileAlarmBridge.compatibilityFailure() == nil, "intelAlarmABI")
         check(MobileAlarmBridge.compatibilityFailure(classes: { _ in nil }) != nil, "missingAlarmClassDisablesOnlyAlarm")
-        check(!LockScreenPolicy.allowsDisplay(.client("alarm"), bundleID: "com.apple.ClockAngel", isAirDropFinished: false,
-            mode: .lockedLogin, activityKind: "alarm", showsOnLockScreen: false), "timerDisplayExceptionDoesNotRevealAlarmTitle")
-        check(!LockScreenPolicy.allowsDisplay(.client("alarm"), bundleID: "com.apple.ClockAngel", isAirDropFinished: false,
-            mode: .lockedLogin, activityKind: "alarm", showLiveActivities: false, showsOnLockScreen: true), "alarmRespectsLockVisibilityPreference")
-        check(!LockScreenPolicy.allowsUserExpansion(.client("alarm"), bundleID: "com.apple.ClockAngel", mode: .lockedLogin,
-            activityKind: "alarm", showsOnLockScreen: true, allowsLockScreenExpansion: false), "timerLockExceptionDoesNotUnlockAlarm")
+        check(LockScreenPolicy.allowsDisplay(.client("1/clock-alarm.a"), bundleID: "com.apple.ClockAngel", isAirDropFinished: false,
+            mode: .lockedLogin, activityKind: "alarm", showLiveActivities: false, showsOnLockScreen: true, isAlerting: true),
+            "firingAlarmBreaksThroughLockScreenWhenLiveActivitiesDisabled")
+        check(LockScreenPolicy.allowsUserExpansion(.client("1/clock-alarm.a"), bundleID: "com.apple.ClockAngel", mode: .lockedLogin,
+            activityKind: "alarm", showLiveActivities: false, showsOnLockScreen: true, allowsLockScreenExpansion: true, isAlerting: true),
+            "firingAlarmAllowsLockScreenControlsWithoutUnlock")
+        check(!LockScreenPolicy.allowsDisplay(.client("1/clock-alarm.a"), bundleID: "com.apple.ClockAngel", isAirDropFinished: false,
+            mode: .lockedLogin, activityKind: "alarm", showLiveActivities: false, showsOnLockScreen: true, isAlerting: false),
+            "snoozedAlarmHiddenOnLockScreenWhenLiveActivitiesDisabled")
+        check(LockScreenPolicy.allowsDisplay(.client("1/clock-alarm.a"), bundleID: "com.apple.ClockAngel", isAirDropFinished: false,
+            mode: .lockedLogin, activityKind: "alarm", showLiveActivities: true, showsOnLockScreen: true, isAlerting: false),
+            "snoozedAlarmVisibleOnLockScreenWhenLiveActivitiesEnabled")
         check(LockScreenPolicy.allowsUserExpansion(.client("timer"), bundleID: "com.apple.ClockAngel", mode: .lockedLogin,
             activityKind: "timer"), "existingTimerLockControlsPreserved")
 
