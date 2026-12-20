@@ -3,6 +3,7 @@
 // [I] = inferred, [?] = placeholder until the corresponding 27.3 function is read.
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 enum ExpandedType: Int { case standard, pill, shortPill, square, squareLarge, oval, tallRect }   // CenterHUDExpandedLayoutType
 enum HorizontalEdge { case leading, trailing }   // CenterHUDHorizontalEdge (side of a minimal view)
@@ -322,14 +323,17 @@ struct IslandGeometry {
     let scale: CGFloat
     let sensor: CGRect
     let maximumCornerRadius: CGFloat
+    let hasHardwareAperture: Bool
     /// Diameter of the trailing privacy indicator, 0 when none (CenterHUDPrivacyIndicatorGeometry.trailing).
     var privacyIndicatorDiameter: CGFloat = 0
 
     init(screen: CGRect, scale: CGFloat, sensorFrame: CGRect? = nil,
-         maximumCornerRadius: CGFloat = K.defaultMaximumCornerRadius) {
+         maximumCornerRadius: CGFloat = K.defaultMaximumCornerRadius,
+         hasHardwareAperture: Bool = false) {
         self.screen = screen
         self.scale = scale
         self.maximumCornerRadius = maximumCornerRadius
+        self.hasHardwareAperture = hasHardwareAperture
         self.sensor = sensorFrame ?? CGRect(x: screen.minX + (screen.width - K.sensorSize.width) / 2,
                                             y: screen.maxY - K.sensorTopInset - K.sensorSize.height,
                                             width: K.sensorSize.width, height: K.sensorSize.height)
@@ -366,6 +370,23 @@ struct IslandGeometry {
 
     var privacyIndicatorCenter: CGPoint? {
         privacyIndicatorDiameter > 0 ? CGPoint(x: sensor.maxX + centerFromSensor, y: sensor.midY) : nil
+    }
+
+    /// Privacy indicator center for a specific rendered shape. On non-notch unified compact asymmetric pills
+    /// (`!hasHardwareAperture`), the pill has no physical sensor cutout at `sensor.maxX`, so the dot sits in a
+    /// dedicated concentric edge slot beside the trailing waveform instead of overlapping lyric text.
+    func privacyIndicatorCenter(for stateShape: IslandShape, isUnifiedCompactAsymmetric: Bool, isRTL: Bool = false) -> CGPoint? {
+        guard privacyIndicatorDiameter > 0 else { return nil }
+        guard isUnifiedCompactAsymmetric && !hasHardwareAperture else { return privacyIndicatorCenter }
+        let d = privacyIndicatorDiameter
+        let edgePad = pad(d)
+        let x = isRTL ? stateShape.frame.minX + edgePad + d / 2 : stateShape.frame.maxX - edgePad - d / 2
+        return CGPoint(x: roundPx(x), y: stateShape.frame.midY)
+    }
+
+    /// Space reserved between the trailing view and the pill edge when a unified non-notch pill carries the privacy dot.
+    private var unifiedPrivacySlot: CGFloat {
+        privacyIndicatorDiameter > 0 ? (PrivacyIndicatorMetrics.padding + privacyIndicatorDiameter) : 0
     }
 
     /// Local client obstruction, top-left coordinates anchored at the physical sensor's top centre.
@@ -433,6 +454,133 @@ struct IslandGeometry {
         let (l, r) = symmetric(isRTL ? trailingExtent : leadingExtent, rightWithPrivacy)
         let s = pill(l, r)
         // Outer-edge concentric padding (0x1001f8e4c-0x1001f8e70); balancing slack lies on the sensor side.
+        return (s, isRTL ? s.frame.maxX - pl - wl : s.frame.minX + pl,
+                wr.map { isRTL ? s.frame.minX + pr! : s.frame.maxX - pr! - $0 })
+    }
+
+    /// Inner gap between leading artwork and trailing lyric+waveform inside the centered unified compact lyrics pill
+    /// on non-notch / emulated displays (where there is no physical camera in the middle).
+    static let compactUnifiedInnerGap: CGFloat = 8
+
+    /// Maximum trailing content width available for `compactAsymmetric(leading:trailing:isRTL:)` without exceeding
+    /// either the 520 pt `IslandPanel` half-width budget (accounting for 1.05x hover scale, 2 pt lean, and 2 pt keyline
+    /// on both 59 pt emulated and 190 pt hardware notches) or `min(460, screen.width * 0.48)` total pill width.
+    func compactAsymmetricMaxTrailingWidth(leading: CGFloat, isRTL: Bool = false) -> CGFloat {
+        let totalMax = min(CGFloat(460), floorPx(screen.width * 0.48))
+        if !hasHardwareAperture {
+            // Centered unified pill around sensor.midX: no wasted 59 pt sensor gap.
+            let panelWidthBudget = min(totalMax, CGFloat(480))
+            let wl = max(0, leading)
+            let pl = pad(wl)
+            let edgeDotPad = privacyIndicatorDiameter > 0 ? pad(privacyIndicatorDiameter) : 0
+            let reservedEnd = privacyIndicatorDiameter > 0 ? (unifiedPrivacySlot + edgeDotPad) : K.concentricMinimumPadding
+            let avail = max(0, panelWidthBudget - pl - wl - Self.compactUnifiedInnerGap - reservedEnd)
+            var wr = max(0, floorPx(avail))
+            if privacyIndicatorDiameter <= 0 && wr > 0 && wr + pad(wr) > panelWidthBudget - pl - wl - Self.compactUnifiedInnerGap {
+                wr = max(0, floorPx(panelWidthBudget - pl - wl - Self.compactUnifiedInnerGap - pad(wr)))
+            }
+            return wr
+        }
+        // Hardware notch: anchored around physical sensor; panel half-width 260 pt -> reserve 20 pt for hover/lean/keyline.
+        let panelHalfBudget: CGFloat = 240
+        let halfMax = max(0, floorPx(panelHalfBudget - sensor.width / 2))
+        let leftScreenMax = max(0, floorPx(sensor.minX - screen.minX))
+        let rightScreenMax = max(0, floorPx(screen.maxX - sensor.maxX))
+        let leftMax = min(halfMax, leftScreenMax)
+        let rightMax = min(halfMax, rightScreenMax)
+
+        let leadingSideMax = isRTL ? rightMax : leftMax
+        let leadingPrivacy = isRTL ? indicatorPast : 0
+        let maxLeadingContent = max(0, floorPx(leadingSideMax - leadingPrivacy - K.concentricMinimumPadding))
+        let wl = min(max(0, leading), maxLeadingContent)
+        let pl = pad(wl)
+        let leadingExtent = min(leadingSideMax, wl + pl + leadingPrivacy)
+
+        let trailingSideMax = isRTL ? leftMax : rightMax
+        let trailingBudget = min(trailingSideMax, max(0, totalMax - sensor.width - leadingExtent))
+        let trailingPrivacy = isRTL ? 0 : indicatorPast
+        let avail = max(0, trailingBudget - trailingPrivacy)
+        var wr = max(0, floorPx(avail - K.concentricMinimumPadding))
+        if wr > 0 && wr + pad(wr) > avail {
+            wr = max(0, floorPx(avail - pad(wr)))
+        }
+        return wr
+    }
+
+    /// Compact pill geometry used exclusively for NowPlaying live compact lyrics:
+    /// - Non-notch / emulated displays (`!hasHardwareAperture`): centers the unified pill symmetrically at `sensor.midX`
+    ///   with no empty 59 pt camera gap, keeping the pill balanced at screen center and well clear of right menu bar items.
+    /// - Hardware notch displays (`hasHardwareAperture == true`): anchors around the physical camera notch with tight caps
+    ///   so hovered pills never clip inside `IslandPanel`'s 520 pt window.
+    func compactAsymmetric(leading: CGFloat, trailing: CGFloat?, isRTL: Bool = false) -> (shape: IslandShape, leadingX: CGFloat, trailingX: CGFloat?) {
+        let totalMax = min(CGFloat(460), floorPx(screen.width * 0.48))
+        if !hasHardwareAperture {
+            let panelWidthBudget = min(totalMax, CGFloat(480))
+            let wl = max(0, leading)
+            let pl = pad(wl)
+            let hasDot = privacyIndicatorDiameter > 0
+            if let t = trailing, t > 0 {
+                let maxW = compactAsymmetricMaxTrailingWidth(leading: leading, isRTL: isRTL)
+                let wr = min(t, maxW)
+                let dotSlot = unifiedPrivacySlot
+                let endPad = hasDot ? pad(privacyIndicatorDiameter) : pad(wr)
+                let rawW = pl + wl + Self.compactUnifiedInnerGap + wr + dotSlot + endPad
+                let w = roundPx(min(panelWidthBudget, max(sensor.width, rawW)))
+                let frame = CGRect(x: roundPx(sensor.midX - w / 2), y: sensor.minY, width: w, height: sensor.height)
+                let shape = IslandShape(frame: frame, cornerRadius: min(maximumCornerRadius, frame.height / 2))
+                let leadingX = isRTL ? frame.maxX - pl - wl : frame.minX + pl
+                let trailingX = isRTL ? frame.minX + endPad + dotSlot : frame.maxX - endPad - dotSlot - wr
+                return (shape, leadingX, trailingX)
+            } else {
+                let dotSlot = unifiedPrivacySlot
+                let endPad = hasDot ? pad(privacyIndicatorDiameter) : K.concentricMinimumPadding
+                let rawW = pl + wl + dotSlot + endPad
+                let w = roundPx(min(panelWidthBudget, max(sensor.width, rawW)))
+                let frame = CGRect(x: roundPx(sensor.midX - w / 2), y: sensor.minY, width: w, height: sensor.height)
+                let shape = IslandShape(frame: frame, cornerRadius: min(maximumCornerRadius, frame.height / 2))
+                let leadingX = isRTL ? frame.maxX - pl - wl : frame.minX + pl
+                return (shape, leadingX, nil)
+            }
+        }
+
+        let panelHalfBudget: CGFloat = 240
+        let halfMax = max(0, floorPx(panelHalfBudget - sensor.width / 2))
+        let leftScreenMax = max(0, floorPx(sensor.minX - screen.minX))
+        let rightScreenMax = max(0, floorPx(screen.maxX - sensor.maxX))
+        let leftMax = min(halfMax, leftScreenMax)
+        let rightMax = min(halfMax, rightScreenMax)
+
+        let leadingSideMax = isRTL ? rightMax : leftMax
+        let leadingPrivacy = isRTL ? indicatorPast : 0
+        let maxLeadingContent = max(0, floorPx(leadingSideMax - leadingPrivacy - K.concentricMinimumPadding))
+        let wl = min(max(0, leading), maxLeadingContent)
+        let pl = pad(wl)
+        let leadingExtent = min(leadingSideMax, wl + pl + leadingPrivacy)
+
+        let trailingSideMax = isRTL ? leftMax : rightMax
+        let trailingBudget = min(trailingSideMax, max(0, totalMax - sensor.width - leadingExtent))
+        let trailingPrivacy = isRTL ? 0 : indicatorPast
+
+        let wr: CGFloat?
+        let pr: CGFloat?
+        let trailingExtent: CGFloat
+        if let t = trailing, t > 0 {
+            let maxW = compactAsymmetricMaxTrailingWidth(leading: leading, isRTL: isRTL)
+            let clamped = min(t, maxW)
+            let p = pad(clamped)
+            let extent = min(trailingBudget, clamped + p + trailingPrivacy)
+            wr = clamped
+            pr = p
+            trailingExtent = extent
+        } else {
+            wr = nil
+            pr = nil
+            trailingExtent = isRTL ? 0 : min(trailingSideMax, indicatorExtension)
+        }
+
+        let l = isRTL ? trailingExtent : leadingExtent
+        let r = isRTL ? leadingExtent : trailingExtent
+        let s = pill(l, r)
         return (s, isRTL ? s.frame.maxX - pl - wl : s.frame.minX + pl,
                 wr.map { isRTL ? s.frame.minX + pr! : s.frame.maxX - pr! - $0 })
     }
@@ -505,7 +653,7 @@ struct IslandGeometry {
 }
 
 // MARK: - Corner curve (ViewCornerCurve case 3, the layout.cornerCurve default; sub_10020223c, literals @0x1005d56a0)
-// 27.3 uses it only for the gap between the primary and adjunct pills (mitosis, caller 0x1001f7b74), not for the outline.
+// 27.3 uses cornerInset for the gap between the primary and adjunct pills (mitosis, caller 0x1001f7b74).
 
 private let curveA = 1.2738875, curveB = -0.2738875
 private let curveK = -0.0690355937
@@ -531,10 +679,16 @@ func cornerInset(_ x: Double, radius r: Double) -> Double {
     return e * (1 - (lo + hi) / 2)
 }
 
-/// Closed outline of the island. The 27.3 layer uses kCACornerCurveID1 (expansion factor 1.0 in QuartzCore +[CALayer
-/// cornerCurveExpansionFactor:]: the corner ends at r along each edge). Its exact profile is not in the binaries; the
-/// corners of Apple's PROLED island image fit a circle (error 0.24) far better than the case 3 profile above (2.32), so
-/// the outline is circular [I measured]. The radius is capped at half the shorter side, so pills are capsules.
+/// Native corner curve for CenterHUD layers (macOS 27.3 `MenuBarAgent` `centerHUD.layout.cornerCurve` default case 3
+/// -> `QuartzCore/_kCACornerCurveID1`, bit-identical in macOS 26.6 `QuartzCore` Metal shader `supercircle_id1_image`
+/// with a `1.20 * r` effective bend span and exact G1 tangent join).
+let islandCornerCurve = CALayerCornerCurve(rawValue: "id1")
+
+/// Closed circular rounded-rect path retained for pointer hit-testing and geometry bounds.
+/// Rendered outlines use native `CALayer`s with `islandCornerCurve` (`kCACornerCurveID1`, `1.20 * r` bend span in
+/// QuartzCore's Metal `supercircle_id1_image` shader; `+[CALayer cornerCurveExpansionFactor:]` returns `1.0` for
+/// `ID1`, while the renderer allocates the full `1.528665 * r` corner quad and clamps the bend to `1.20 * r`).
+/// The radius is capped at half the shorter side, so pills are capsules.
 func islandPath(_ s: IslandShape) -> CGPath {
     let f = s.frame, r = min(s.cornerRadius, min(f.width, f.height) / 2)
     return CGPath(roundedRect: f, cornerWidth: r, cornerHeight: r, transform: nil)
@@ -802,7 +956,8 @@ struct CenterHUDDisplayMetrics: Equatable {
     var geometry: IslandGeometry {
         IslandGeometry(screen: displayFrame, scale: scale,
                        sensorFrame: dynamicSensorFrame,
-                       maximumCornerRadius: defaultMaximumCornerRadius)
+                       maximumCornerRadius: defaultMaximumCornerRadius,
+                       hasHardwareAperture: style == .hardware)
     }
 }
 

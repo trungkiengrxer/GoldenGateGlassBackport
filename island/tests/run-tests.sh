@@ -11,6 +11,8 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/microphone-clie
 $b/microphone-client-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/metrics-tests ${here:h}/Sources/*.swift(N) $here/tests.swift $here/nowplaying-tests.swift $here/contracts-tests.swift
 $b/metrics-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/lyrics-tests ${here:h}/Sources/*.swift(N) $here/lyrics-tests.swift
+$b/lyrics-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/keyline-tests ${here:h}/Sources/*.swift(N) $here/keyline-tests.swift
 $b/keyline-tests
 # Banners have their own @main (no hook in tests.swift).
@@ -53,6 +55,8 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/audit-lifecycle
 $b/audit-lifecycle-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/audit-views-tests ${here:h}/Sources/*.swift(N) $here/audit-views-tests.swift
 $b/audit-views-tests
+swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/hard-scenarios-tests ${here:h}/Sources/*.swift(N) $here/hard-scenarios-tests.swift
+$b/hard-scenarios-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/display-tests ${here:h}/Sources/*.swift(N) $here/display-tests.swift
 $b/display-tests
 swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -o $b/missioncontrol-tests ${here:h}/Sources/*.swift(N) $here/missioncontrol-tests.swift

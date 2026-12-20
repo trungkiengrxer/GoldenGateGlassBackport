@@ -1,6 +1,7 @@
 // Now Playing island content with the 27.3 NowPlayingUI / MediaCoreUI metrics (docs/RE-27-NOWPLAYING.md; addresses are
 // in dyld-extract/NowPlayingUI and dyld-extract/MediaCoreUI of 26C5047e). [I] = inferred, [?] = placeholder.
 import AppKit
+import QuartzCore
 import SwiftUI
 
 func colorMatrixLayoutFailure(size: UInt, stride: UInt, flags: UInt32) -> String? {
@@ -405,11 +406,104 @@ struct FlipModel {
     }
 }
 
+/// Smooths noisy MediaRemote playback elapsed/timestamp updates into a monotonic clock for high-refresh lyrics & UI.
+struct PlaybackClockSmoother: Equatable {
+    static let deadbandSeconds = 0.08
+    static let snapThresholdSeconds = 1.0
+    static let emaFactor = 0.25
+    static let seekGraceSeconds = 1.5
+
+    private(set) var anchorElapsed: Double = 0
+    private(set) var anchorMediaTime: Double = 0
+    private(set) var rate: Double = 0
+    private(set) var duration: Double?
+    private(set) var isPlaying: Bool = false
+    private var seekGraceUntil: Double = -.infinity
+    private var hasAnchor: Bool = false
+
+    mutating func update(info: NowPlayingInfo?, isPlaying: Bool, itemChanged: Bool, mediaTime: Double, now: Date = Date()) {
+        guard let info else {
+            hasAnchor = false
+            anchorElapsed = 0
+            anchorMediaTime = 0
+            rate = 0
+            duration = nil
+            self.isPlaying = false
+            seekGraceUntil = -.infinity
+            return
+        }
+        let newDuration: Double? = (info.duration.map { $0.isFinite && $0 > 0 } == true) ? info.duration : nil
+        let reported = clamp(info.elapsed(at: now), duration: newDuration)
+        let newRate = isPlaying && info.rate.isFinite ? max(info.rate, 0) : 0.0
+
+        if !hasAnchor || itemChanged || isPlaying != self.isPlaying || abs(newRate - self.rate) > 0.01 {
+            anchorElapsed = reported
+            anchorMediaTime = mediaTime
+            rate = newRate
+            duration = newDuration
+            self.isPlaying = isPlaying
+            hasAnchor = true
+            if itemChanged { seekGraceUntil = -.infinity }
+            return
+        }
+
+        let predicted = elapsed(at: mediaTime)
+        let drift = reported - predicted
+        duration = newDuration
+        rate = newRate
+        self.isPlaying = isPlaying
+
+        if mediaTime < seekGraceUntil && abs(drift) > 0.5 {
+            // Ignore stale pre-seek MediaRemote echo during post-seek grace window.
+            return
+        }
+        if abs(drift) > Self.snapThresholdSeconds {
+            anchorElapsed = reported
+            anchorMediaTime = mediaTime
+        } else if abs(drift) <= Self.deadbandSeconds + 1e-9 {
+            // Deadband: keep monotonic prediction unchanged (zero micro-snap).
+            return
+        } else {
+            anchorElapsed = clamp(predicted + drift * Self.emaFactor, duration: newDuration)
+            anchorMediaTime = mediaTime
+        }
+    }
+
+    mutating func recordUserSeek(to seconds: Double, mediaTime: Double) {
+        guard seconds.isFinite else { return }
+        anchorElapsed = clamp(seconds, duration: duration)
+        anchorMediaTime = mediaTime
+        seekGraceUntil = mediaTime + Self.seekGraceSeconds
+        hasAnchor = true
+    }
+
+    func elapsed(at mediaTime: Double) -> Double {
+        guard hasAnchor else { return 0 }
+        let dt = max(mediaTime - anchorMediaTime, 0)
+        return clamp(anchorElapsed + rate * dt, duration: duration)
+    }
+
+    private func clamp(_ seconds: Double, duration: Double?) -> Double {
+        let nonNeg = max(seconds.isFinite ? seconds : 0, 0)
+        if let d = duration, d.isFinite, d > 0 { return min(nonNeg, d) }
+        return nonNeg
+    }
+}
+
 /// View state shared by the compact and expanded views. Main queue.
 final class NowPlayingModel: ObservableObject {
     @Published private(set) var info: NowPlayingInfo?
     @Published private(set) var isPlaying = false
     @Published private(set) var bundleID: String?
+    private(set) var clockSmoother = PlaybackClockSmoother()
+
+    func smoothedElapsed(atMediaTime mediaTime: Double = CACurrentMediaTime()) -> Double {
+        clockSmoother.elapsed(at: mediaTime)
+    }
+
+    func smoothedElapsed(at date: Date) -> Double {
+        clockSmoother.elapsed(at: CACurrentMediaTime() + date.timeIntervalSinceNow)
+    }
     private(set) var image: NSImage?
     private var lastCover: (data: Data, image: NSImage)?
     private(set) var appIcon: NSImage?
@@ -462,6 +556,17 @@ final class NowPlayingModel: ObservableObject {
             let validDuration = s.info?.duration.map { $0.isFinite && $0 > 0 } ?? false
             if itemChanged || !validDuration { cancelScrub() }
         }
+        if itemChanged {
+            lyricsTrackRevision &+= 1
+            compactLyricsSuppressedForTrack = false
+            resetLyricsScroll()
+            lyricsLineFrames = [:]
+            cancelLyricsPresses()
+        }
+        if s.info == nil {
+            setShowingLyrics(false)
+            compactLyricsSuppressedForTrack = false
+        }
         if s.isPlaying != isPlaying {
             let now = Date()
             playStartAmplitude = waveformAmplitude(at: now)
@@ -478,6 +583,7 @@ final class NowPlayingModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
             }
         }
+        clockSmoother.update(info: s.info, isPlaying: s.isPlaying, itemChanged: itemChanged, mediaTime: CACurrentMediaTime())
         info = s.info
         isPlaying = s.isPlaying
         bundleID = s.bundleID
@@ -515,6 +621,7 @@ final class NowPlayingModel: ObservableObject {
         i.elapsed = v * d
         i.timestamp = now
         info = i
+        clockSmoother.recordUserSeek(to: i.elapsed, mediaTime: CACurrentMediaTime())
         return i.elapsed
     }
 
@@ -524,7 +631,10 @@ final class NowPlayingModel: ObservableObject {
     @Published private(set) var skipCount: [NowPlayingCommand: Int] = [:]
 
     func press(_ c: NowPlayingCommand) { pressed = c }
-    func cancelPress() { pressed = nil }
+    func cancelPress() {
+        pressed = nil
+        cancelLyricsPresses()
+    }
 
     /// Ends a press; returns the command to send (LongPressingButton fires the tap on release).
     func release(now: Date = Date()) -> NowPlayingCommand? {
@@ -546,6 +656,177 @@ final class NowPlayingModel: ObservableObject {
     private var backwardUntil = Date.distantPast
 
     func flipsBackward(at now: Date = Date()) -> Bool { now < backwardUntil }
+
+    // MARK: Opt-in Synced Lyrics State (GGIsland.syncedLyrics)
+
+    @Published private(set) var lyricsEnabled = false
+    @Published private(set) var lyricsBackdropEnabled = false
+    @Published private(set) var lyricsSensorHeight: CGFloat = 34
+    @Published private(set) var lyricsBackdropNotchMask = false
+    @Published private(set) var lyricsStatus: LyricsStatus = .idle
+    @Published private(set) var lyricsLayout: LyricsComputedLayout = .empty
+    @Published private(set) var showingLyrics = false
+    @Published private(set) var lyricsPinned = false
+    @Published private(set) var compactLyricsSuppressedForTrack = false
+    @Published private(set) var lyricsButtonPressed = false
+    @Published private(set) var lyricsHeaderPressed: LyricsHeaderButton?
+    @Published private(set) var lyricsPressedLineIndex: Int?
+    @Published private(set) var lyricsScrollOffset: CGFloat = 0
+    @Published private(set) var lyricsManualScrollUntil: Date = .distantPast
+    @Published private(set) var lyricsTapJumpUntil: Date = .distantPast
+    @Published private(set) var lyricsTrackRevision: UInt64 = 0
+    private(set) var lyricsLineFrames: [Int: CGRect] = [:]
+    private var lyricsScrollResetWork: DispatchWorkItem?
+
+    var lyricsDocument: LyricsDocument? {
+        if case let .loaded(doc) = lyricsStatus { return doc }
+        return nil
+    }
+
+    var hasSyncedLyrics: Bool {
+        guard let doc = lyricsDocument else { return false }
+        return (doc.kind == .word || doc.kind == .line) && !doc.lines.isEmpty
+    }
+
+    var showsLyricsBackdrop: Bool {
+        lyricsEnabled && lyricsBackdropEnabled
+    }
+
+    func setLyricsBackdropEnabled(_ enabled: Bool) {
+        guard lyricsBackdropEnabled != enabled else { return }
+        lyricsBackdropEnabled = enabled
+    }
+
+    func setLyricsSensorHeight(_ height: CGFloat) {
+        guard height.isFinite, height > 0, abs(lyricsSensorHeight - height) > 0.01 else { return }
+        lyricsSensorHeight = height
+    }
+
+    func setLyricsBackdropNotchMask(_ enabled: Bool) {
+        guard lyricsBackdropNotchMask != enabled else { return }
+        lyricsBackdropNotchMask = enabled
+    }
+
+    func setLyricsEnabled(_ enabled: Bool) {
+        guard lyricsEnabled != enabled else { return }
+        lyricsEnabled = enabled
+        compactLyricsSuppressedForTrack = false
+        if !enabled {
+            lyricsStatus = .idle
+            lyricsLayout = .empty
+            showingLyrics = false
+            lyricsPinned = false
+            lyricsLineFrames = [:]
+            resetLyricsScroll()
+            cancelLyricsPresses()
+        }
+    }
+
+    func setLyricsStatus(_ status: LyricsStatus) {
+        guard lyricsStatus != status else { return }
+        lyricsStatus = status
+        if case let .loaded(doc) = status {
+            lyricsLayout = LyricsComputedLayout.compute(for: doc)
+        } else {
+            lyricsLayout = .empty
+        }
+        lyricsLineFrames = [:]
+        resetLyricsScroll()
+    }
+
+    func setShowingLyrics(_ showing: Bool) {
+        let next = showing && lyricsEnabled
+        if next { compactLyricsSuppressedForTrack = false }
+        guard showingLyrics != next else { return }
+        showingLyrics = next
+        if !next { lyricsPinned = false }
+        lyricsLineFrames = [:]
+        resetLyricsScroll()
+        cancelLyricsPresses()
+    }
+
+    /// Invoked when the user explicitly taps Back-to-Player from Expanded Lyrics: returns to normal Now Playing
+    /// and suppresses auto-widening compact lyrics for the remainder of the current track (cleared on next track
+    /// or when the user manually opens Lyrics again).
+    func suppressCompactLyricsForCurrentTrack() {
+        compactLyricsSuppressedForTrack = true
+        setShowingLyrics(false)
+    }
+
+    func toggleLyricsPinned() {
+        guard showingLyrics && lyricsEnabled else { return }
+        lyricsPinned.toggle()
+    }
+
+    func setLyricsButtonPressed(_ pressed: Bool) {
+        if lyricsButtonPressed != pressed { lyricsButtonPressed = pressed }
+    }
+
+    func setLyricsHeaderPressed(_ button: LyricsHeaderButton?) {
+        if lyricsHeaderPressed != button { lyricsHeaderPressed = button }
+    }
+
+    func setLyricsPressedLineIndex(_ index: Int?) {
+        if lyricsPressedLineIndex != index { lyricsPressedLineIndex = index }
+    }
+
+    func cancelLyricsPresses() {
+        if lyricsButtonPressed { lyricsButtonPressed = false }
+        if lyricsHeaderPressed != nil { lyricsHeaderPressed = nil }
+        if lyricsPressedLineIndex != nil { lyricsPressedLineIndex = nil }
+    }
+
+    func updateLyricsLineFrames(_ frames: [Int: CGRect]) {
+        lyricsLineFrames = frames
+    }
+
+    func applyLyricsScroll(deltaY: CGFloat, now: Date = Date()) {
+        guard deltaY.isFinite, deltaY != 0 else { return }
+        let maxExtent = max(lyricsLayout.totalHeight, LyricsExpandedMetrics.viewportHeight)
+        if lyricsDocument?.kind == .plain {
+            let maxScroll = max(0, lyricsLayout.totalHeight - LyricsExpandedMetrics.viewportHeight + 24)
+            lyricsScrollOffset = min(max(lyricsScrollOffset + deltaY, -maxScroll), 0)
+            return
+        }
+        lyricsScrollOffset = min(max(lyricsScrollOffset + deltaY, -maxExtent), maxExtent)
+        lyricsManualScrollUntil = now.addingTimeInterval(LyricsAnimationMetrics.manualScrollHoldDuration)
+        lyricsScrollResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard Date() >= self.lyricsManualScrollUntil else { return }
+            self.lyricsScrollOffset = 0
+            self.lyricsManualScrollUntil = .distantPast
+            self.objectWillChange.send()
+        }
+        lyricsScrollResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + LyricsAnimationMetrics.manualScrollHoldDuration + 0.05, execute: work)
+    }
+
+    func resetLyricsScroll() {
+        lyricsScrollResetWork?.cancel()
+        lyricsScrollResetWork = nil
+        if lyricsScrollOffset != 0 { lyricsScrollOffset = 0 }
+        if lyricsManualScrollUntil != .distantPast { lyricsManualScrollUntil = .distantPast }
+    }
+
+    func markLyricsTapJump(now: Date = Date()) {
+        resetLyricsScroll()
+        lyricsTapJumpUntil = now.addingTimeInterval(0.75)
+    }
+
+    func applyOptimisticSeek(to seconds: Double, now: Date = Date()) {
+        guard seconds.isFinite, var i = info else { return }
+        let clamped: Double
+        if let d = i.duration, d.isFinite, d > 0 {
+            clamped = min(max(seconds, 0), d)
+        } else {
+            clamped = max(seconds, 0)
+        }
+        i.elapsed = clamped
+        i.timestamp = now
+        info = i
+        clockSmoother.recordUserSeek(to: clamped, mediaTime: CACurrentMediaTime())
+    }
 }
 
 /// FlippingArtworkView.body (0x2a16119e0): placeholder fill, image or glyph, .compositingGroup .blur(blur, opaque: true)
@@ -675,20 +956,26 @@ struct FlipRotation: ViewModifier, Animatable {
 
 /// MediaCoreUI Marquee with the NowPlayingUI configuration. Body = ViewThatFits { content, MarqueeingContent }: content
 /// that fits is drawn as is; wider content scrolls as two copies `marqueeSpacing` apart, masked by MaskView (gradient,
-/// color, gradient; 6 pt feathers on both edges). Reports its loop length for CoordinatedMarquees; `period` is the
-/// coordinated maximum (0 = its own).
+/// color, gradient; 6 pt feathers extended outward via negative padding, MediaCoreUI 0x2268b3464..0x2268b3b04) and inset
+/// on `boundsRestrictedEdges` by +feather (MarqueeingContent 0x2268acc14..0x2268ace34). Reports its loop length for
+/// CoordinatedMarquees; `period` is the coordinated maximum (0 = its own).
 struct NowPlayingMarquee<Content: View>: View {
     var period: Double
+    var boundsRestrictedEdges: Set<HorizontalEdge> = []
     var onCycle: (Double) -> Void = { _ in }
+    var offsetOverride: CGFloat? = nil
     @ViewBuilder var content: Content
     @State private var distance = 0.0
     @State private var start = Date()
     typealias M = NowPlayingMetrics
 
     var body: some View {
+        let leadingPad: CGFloat = boundsRestrictedEdges.contains(.leading) ? M.marqueeFeather : 0
+        let trailingPad: CGFloat = boundsRestrictedEdges.contains(.trailing) ? M.marqueeFeather : 0
         ViewThatFits(in: .horizontal) {
             content
             TimelineView(.animation(minimumInterval: 1 / M.marqueeMaxFPS, paused: distance == 0)) { tl in
+                let xOffset = offsetOverride ?? CGFloat(M.marqueeOffset(tl.date.timeIntervalSince(start), distance: distance, period: period))
                 HStack(spacing: M.marqueeSpacing) {
                     content.fixedSize()
                         .onGeometryChange(for: Double.self) { Double($0.size.width + M.marqueeSpacing) } action: { d in
@@ -698,16 +985,25 @@ struct NowPlayingMarquee<Content: View>: View {
                         }
                     content.fixedSize()
                 }
-                .offset(x: M.marqueeOffset(tl.date.timeIntervalSince(start), distance: distance, period: period))
+                .offset(x: xOffset)
                 // Ideal width 0: ViewThatFits then hands this child the real width (AnimatingContent sizes to the proposal).
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                // MediaCoreUI.MaskView.body (0x2268b3720..0x2268b3790): negative horizontal padding pushes the 6 pt
+                // leading/trailing gradients outside [0, W] so solid black covers [0, W] and x = 0 stays 100% opaque at rest.
                 .mask {
                     HStack(spacing: 0) {
                         LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: M.marqueeFeather)
                         Color.black
                         LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: M.marqueeFeather)
                     }
+                    .environment(\.layoutDirection, .leftToRight)
+                    .padding(.leading, -M.marqueeFeather)
+                    .padding(.trailing, -M.marqueeFeather)
                 }
+                // MediaCoreUI.MarqueeingContent.body (0x2268acc14..0x2268ace34): inset bounds-restricted edges by +feather
+                // so outward feathers stay strictly within clipped containers without dimming the first glyph at rest.
+                .padding(.leading, leadingPad)
+                .padding(.trailing, trailingPad)
             }
             .onDisappear { distance = 0; onCycle(0) }
         }
@@ -884,11 +1180,50 @@ struct NowPlayingExpanded: View {
             }
             .frame(height: M.artwork)
             timeline.frame(height: M.timelineRow).padding(.top, M.timelineTop)
-            controls.frame(height: M.controlsRow).padding(.top, M.controlsTop)
+            controlsRowView.frame(height: M.controlsRow).padding(.top, M.controlsTop)
         }
         .padding(M.margin)
         .frame(width: M.expandedWidth, height: M.expandedHeight)
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private var controlsRowView: some View {
+        if model.lyricsEnabled {
+            controls
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .leading) {
+                    lyricsToggleButton
+                        .offset(x: -2)
+                }
+        } else {
+            controls
+        }
+    }
+
+    /// Verified Apple Music (`Music` 0x10013186c): outline `"quote.bubble"` on the Player card (non-filled).
+    static let lyricsToggleSymbol = "quote.bubble"
+
+    private var lyricsToggleButton: some View {
+        let pressed = model.lyricsButtonPressed
+        let glyphOpacity: Double = {
+            if model.hasSyncedLyrics { return 0.88 }
+            if case .loading = model.lyricsStatus { return 0.58 }
+            if model.lyricsDocument != nil { return 0.58 }
+            return 0.38
+        }()
+        return ZStack {
+            Circle()
+                .fill(Color.white.opacity(pressed ? 0.16 : 0.0))
+            Image(systemName: Self.lyricsToggleSymbol)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Color.white.opacity(glyphOpacity))
+                .offset(y: 0.5)
+        }
+        .frame(width: LyricsExpandedMetrics.lyricsToggleButtonSize.width,
+               height: LyricsExpandedMetrics.lyricsToggleButtonSize.height)
+        .scaleEffect(pressed ? 0.85 : 1.0)
+        .animation(reduceMotion ? nil : (pressed ? M.pressAnimation : M.releaseAnimation), value: pressed)
     }
 
     /// ContentInlineSliderView: [elapsed, fixed width, trailing] [CapsuleProgress] [remaining, fixed width, leading];

@@ -19,6 +19,7 @@ enum NowPlayingTests {
         scrubber()
         transport()
         marquee()
+        clockSmoother()
         mediaRemote()
     }
 
@@ -105,23 +106,128 @@ enum NowPlayingTests {
         MainActor.assumeIsolated { marqueeRender() }
     }
 
-    /// Content wider than the box is masked by 6 pt feathers at both edges (MaskView: gradient, color, gradient);
-    /// content that fits is drawn as is (Marquee.Body = ViewThatFits).
+    /// Apple MediaCoreUI.MaskView.body (0x2268b3464..0x2268b3b04) & MarqueeingContent.body (0x2268acc14..0x2268ace34):
+    /// solid black covers [0, W] while 6 pt feathers extend outward via negative horizontal padding so x = 0 stays
+    /// 100% opaque at rest (offset == 0) and fades smoothly into the leading feather only while scrolling (offset < 0);
+    /// bounds-restricted edges inset by +6 pt so feathers stay strictly inside clipped containers.
     @MainActor static func marqueeRender() {
-        func columns(_ contentWidth: CGFloat) -> [Int] {
-            let v = NowPlayingMarquee(period: 0) { Color.white.frame(width: contentWidth, height: 10) }
-                .frame(width: 100, height: 10, alignment: .leading).background(Color.black)   // MetadataView VStack(.leading)
-            guard let cg = ImageRenderer(content: v).cgImage else { return [] }
-            var px = [UInt8](repeating: 0, count: 4 * cg.width)
-            let ctx = CGContext(data: &px, width: cg.width, height: 1, bitsPerComponent: 8, bytesPerRow: 4 * cg.width,
-                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            ctx?.draw(cg, in: CGRect(x: 0, y: -cg.height / 2, width: cg.width, height: cg.height))
-            return [0, 3, 50, cg.width - 1].map { Int(px[4 * $0 + 1]) }
+        func renderRow<V: View>(_ view: V, width: CGFloat, height: CGFloat = 10) -> [Int] {
+            let hv = NSHostingView(rootView: view)
+            hv.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            hv.layoutSubtreeIfNeeded()
+            guard let rep = hv.bitmapImageRepForCachingDisplay(in: hv.bounds) else { return [] }
+            hv.cacheDisplay(in: hv.bounds, to: rep)
+            let midY = Int(height / 2)
+            return (0..<Int(width)).map { x in
+                let c = rep.colorAt(x: x, y: midY)
+                return Int(((c?.greenComponent ?? 0) * 255).rounded())
+            }
         }
-        let long = columns(300), short = columns(50)
-        ok(long.count == 4 && long[0] < 60 && long[1] > 80 && long[1] < 200 && long[2] > 250 && long[3] < 60,
-           "marqueeFeathersEdges (\(long))")
-        ok(short.count == 4 && short[0] > 250, "marqueeFitsUnmasked (\(short))")
+
+        // Unrestricted (default [], like NowPlayingExpanded with 10 pt outer horizontal padding -> total 120 pt, slot 10...110).
+        func unrestricted(_ contentWidth: CGFloat, offset: CGFloat? = nil) -> [Int] {
+            let v = NowPlayingMarquee(period: 0, offsetOverride: offset) {
+                Color.white.frame(width: contentWidth, height: 10)
+            }
+            .frame(width: 100, height: 10, alignment: .leading)
+            .padding(.horizontal, 10)
+            .background(Color.black)
+            return renderRow(v, width: 120)
+        }
+
+        let rest = unrestricted(300, offset: 0)
+        ok(rest.count == 120 && rest[7] == 0 && rest[10] > 250 && rest[60] > 250
+           && rest[112] > 60 && rest[112] < 220 && rest[116] < 30,
+           "marqueeUnrestrictedRestFirstPixelOpaque (\(rest[7]), \(rest[10]), \(rest[60]), \(rest[112]), \(rest[116]))")
+
+        let scrolling = unrestricted(300, offset: -20)
+        ok(scrolling.count == 120 && scrolling[3] == 0 && scrolling[7] > 60 && scrolling[7] < 220
+           && scrolling[10] > 250 && scrolling[112] > 60 && scrolling[112] < 220,
+           "marqueeUnrestrictedScrollingFeathersBothEdges (\(scrolling[3]), \(scrolling[7]), \(scrolling[10]), \(scrolling[112]))")
+
+        let short = unrestricted(50)
+        ok(short.count == 120 && short[10] > 250 && short[59] > 250 && short[65] == 0,
+           "marqueeFitsUnmasked (\(short[10]), \(short[59]), \(short[65]))")
+
+        // Bounds-restricted ([.leading, .trailing], like clipped compact slot 0...100).
+        func restricted(_ contentWidth: CGFloat, offset: CGFloat? = nil) -> [Int] {
+            let v = NowPlayingMarquee(period: 0, boundsRestrictedEdges: [.leading, .trailing], offsetOverride: offset) {
+                Color.white.frame(width: contentWidth, height: 10)
+            }
+            .frame(width: 100, height: 10, alignment: .leading)
+            .clipped()
+            .background(Color.black)
+            return renderRow(v, width: 100)
+        }
+
+        let restR = restricted(300, offset: 0)
+        ok(restR.count == 100 && restR[0] == 0 && restR[5] == 0 && restR[6] > 250 && restR[50] > 250
+           && restR[96] > 60 && restR[96] < 220 && restR[99] < 60,
+           "marqueeRestrictedRestFirstPixelOpaque (\(restR[0]), \(restR[5]), \(restR[6]), \(restR[50]), \(restR[96]), \(restR[99]))")
+
+        let scrollR = restricted(300, offset: -20)
+        ok(scrollR.count == 100 && scrollR[3] > 60 && scrollR[3] < 220 && scrollR[6] > 250 && scrollR[96] > 60 && scrollR[96] < 220,
+           "marqueeRestrictedScrollingFeathersInside (\(scrollR[3]), \(scrollR[6]), \(scrollR[96]))")
+    }
+
+    static func clockSmoother() {
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        func makeInfo(elapsed: Double, rate: Double = 1.0, duration: Double? = 200) -> NowPlayingInfo {
+            NowPlayingInfo(title: "Song", artist: "Artist", duration: duration, elapsed: elapsed, rate: rate, timestamp: t0, artwork: nil)
+        }
+
+        var smoother = PlaybackClockSmoother()
+        ok(smoother.elapsed(at: 100) == 0, "clockSmootherEmptyIsZero")
+
+        // Initial anchor snaps cleanly.
+        smoother.update(info: makeInfo(elapsed: 10.0), isPlaying: true, itemChanged: true, mediaTime: 100.0, now: t0)
+        ok(near(smoother.elapsed(at: 100.0), 10.0) && near(smoother.elapsed(at: 102.5), 12.5), "clockSmootherAdvancesMonotonically")
+
+        // Deadband: <= 80 ms jitter is ignored completely (no micro-snap).
+        smoother.update(info: makeInfo(elapsed: 12.57), isPlaying: true, itemChanged: false, mediaTime: 102.5, now: t0)
+        ok(near(smoother.elapsed(at: 102.5), 12.5, 0.0001), "clockSmootherDeadbandIgnoresPositiveJitter")
+        smoother.update(info: makeInfo(elapsed: 12.92), isPlaying: true, itemChanged: false, mediaTime: 103.0, now: t0)
+        ok(near(smoother.elapsed(at: 103.0), 13.0, 0.0001), "clockSmootherDeadbandIgnoresNegativeJitter")
+
+        // Moderate drift (0.08 < |drift| <= 1.0): EMA blends by 0.25.
+        smoother.update(info: makeInfo(elapsed: 14.20), isPlaying: true, itemChanged: false, mediaTime: 104.0, now: t0)
+        ok(near(smoother.elapsed(at: 104.0), 14.05, 0.0001), "clockSmootherEmaBlendsModerateDrift")
+
+        // Large drift (> 1.0 s): snaps immediately.
+        smoother.update(info: makeInfo(elapsed: 30.0), isPlaying: true, itemChanged: false, mediaTime: 105.0, now: t0)
+        ok(near(smoother.elapsed(at: 105.0), 30.0, 0.0001), "clockSmootherSnapsLargeDrift")
+
+        // User seek: sets anchor and ignores stale pre-seek MediaRemote echo during 1.5 s grace window.
+        smoother.recordUserSeek(to: 80.0, mediaTime: 106.0)
+        ok(near(smoother.elapsed(at: 106.0), 80.0) && near(smoother.elapsed(at: 106.5), 80.5), "clockSmootherUserSeekAnchors")
+        smoother.update(info: makeInfo(elapsed: 31.5), isPlaying: true, itemChanged: false, mediaTime: 106.5, now: t0)
+        ok(near(smoother.elapsed(at: 106.5), 80.5, 0.0001), "clockSmootherIgnoresStalePreSeekEchoDuringGrace")
+        // After grace window expires (> 107.5), large drift snaps normally.
+        smoother.update(info: makeInfo(elapsed: 85.0), isPlaying: true, itemChanged: false, mediaTime: 108.0, now: t0)
+        ok(near(smoother.elapsed(at: 108.0), 85.0, 0.0001), "clockSmootherAcceptsUpdatesAfterSeekGrace")
+
+        // Pause/play flip and track change snap immediately.
+        smoother.update(info: makeInfo(elapsed: 86.2), isPlaying: false, itemChanged: false, mediaTime: 109.0, now: t0)
+        ok(near(smoother.elapsed(at: 109.0), 86.2) && near(smoother.elapsed(at: 115.0), 86.2), "clockSmootherPauseFreezes")
+        smoother.update(info: makeInfo(elapsed: 1.0), isPlaying: true, itemChanged: true, mediaTime: 116.0, now: t0)
+        ok(near(smoother.elapsed(at: 116.0), 1.0), "clockSmootherTrackChangeSnaps")
+
+        // rate == 0 stays frozen even while isPlaying == true (e.g. static snapshot fixtures).
+        smoother.update(info: makeInfo(elapsed: 42.0, rate: 0.0), isPlaying: true, itemChanged: false, mediaTime: 117.0, now: t0)
+        ok(near(smoother.elapsed(at: 117.0), 42.0) && near(smoother.elapsed(at: 127.0), 42.0), "clockSmootherZeroRateStaysFrozen")
+
+        // info == nil resets state.
+        smoother.update(info: nil, isPlaying: false, itemChanged: true, mediaTime: 128.0, now: t0)
+        ok(smoother.elapsed(at: 128.0) == 0 && !smoother.isPlaying && smoother.duration == nil, "clockSmootherNilResets")
+
+        // NowPlayingModel integration: update + optimistic seek + smoothedElapsed.
+        let model = NowPlayingModel()
+        let now = Date()
+        let liveInfo = NowPlayingInfo(title: "T", artist: "A", duration: 180, elapsed: 20, rate: 1.0, timestamp: now, artwork: nil)
+        model.update(.init(info: liveInfo, isPlaying: true, bundleID: "com.apple.Music"))
+        ok(near(model.smoothedElapsed(at: now), 20.0, 0.2), "modelSmoothedElapsedTracksLiveInfo")
+        model.applyOptimisticSeek(to: 95.0, now: now)
+        ok(near(model.smoothedElapsed(at: now), 95.0, 0.2), "modelOptimisticSeekUpdatesClockSmoother")
     }
 
     /// 27.3 timeline: CapsuleProgressStyle 0x2a15f81e8 (height 10, interactionScale 1, rubberBandMode

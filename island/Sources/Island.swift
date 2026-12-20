@@ -1,5 +1,5 @@
 // The island window: shape springs (IslandAnimator, window-free) and IslandPanel, which draws the 27.3 shape with
-// CAShapeLayers and drives it from a display link that is paused whenever nothing moves.
+// native CALayers (kCACornerCurveID1) and drives it from a display link that is paused whenever nothing moves.
 import AppKit
 import Darwin
 import QuartzCore
@@ -292,7 +292,7 @@ struct AdjunctMotion {
 
 enum IslandState {
     case inert
-    case compact(leading: NSView, trailing: NSView?)
+    case compact(leading: NSView, trailing: NSView?, asymmetric: Bool = false)
     case minimal(NSView, edge: HorizontalEdge = .leading)   // AV module: .trailing (Metrics minimal)
     /// Two containers (mitosis): primary = leading minimal with hasAdjunctZone, adjunct = minimal content in its own
     /// capsule interContainerPadding past it (Metrics adjunct). The adjunct view's frame size is its content size.
@@ -785,8 +785,12 @@ final class IslandPanel: NSPanel {
 
     private enum Anchor { case leading(CGFloat), trailing(CGFloat), center }
     private let island = IslandView()
-    private let background = CAShapeLayer()
-    private let keyLine = CAShapeLayer()       // ring shape, used as the mask of keyLineGroup
+    private let primaryBackground = CALayer()
+    private let adjunctBackground = CALayer()
+    private let campoNeckLayer = CAShapeLayer()
+    private let keyLineMaskContainer = CALayer()
+    private let primaryKeyLineMask = CALayer()
+    private let adjunctKeyLineMask = CALayer()
     private let keyLineGroup = CALayer()
     let keyLineBackdrop: CALayer?
     let keyLineColorMatrixFilter: NSObject?
@@ -795,7 +799,7 @@ final class IslandPanel: NSPanel {
     /// Incoming and outgoing content live in separate containers so each can carry its own transform (27.3 keeps one
     /// CenterHUDZoneContentItemModel { geometry, blurRadius, opacity, affineTransform } per item); each is masked to the island.
     private final class ContentLayer {
-        let view = NSView(), mask = CAShapeLayer()
+        let view = NSView(), mask = CALayer()
         var scale = Tween(1)
     }
     private var front = ContentLayer(), back = ContentLayer()   // front: incoming, back: outgoing
@@ -851,8 +855,11 @@ final class IslandPanel: NSPanel {
     }
     private var adjunct: Adjunct?
     private var pendingAdjunct: (view: NSView, response: Double)?
-    /// Metaball bridge while mitosis / recombination runs; the sharp background preserves each capsule's silhouette.
-    private let blob = CAShapeLayer()
+    /// Metaball bridge while mitosis / recombination runs; the sharp backgrounds preserve each capsule's silhouette.
+    private let blobContainer = CALayer()
+    private let blobPrimary = CALayer()
+    private let blobAdjunct = CALayer()
+    private let blobCampoNeck = CAShapeLayer()
     private var mitosis = false
     private var mitosisProgress = Tween(1)
     /// ProLED 60 fps adjunct-tap neutral pill hold (FOOTAGE-MAC-PROLED.md 5c.1 & 5c.4: ~70 ms after merge before expanding).
@@ -941,22 +948,62 @@ final class IslandPanel: NSPanel {
         island.panel = self
         // Software background: gainMapMode automatic resolves to software on a display without the hardware style
         // (sub_100202d80); HIG: "Live Activities in the Dynamic Island use a black opaque background".
-        background.fillColor = NSColor.black.cgColor
-        background.shadowColor = NSColor.black.cgColor
-        background.shadowOpacity = 0
+        // Native CALayers with kCACornerCurveID1 match MenuBarAgent 27.3 (CenterHUDStandardZoneBackgroundViewComponent
+        // & CenterHUDZoneShadowViewComponent).
+        for bg in [primaryBackground, adjunctBackground] {
+            bg.backgroundColor = NSColor.black.cgColor
+            bg.cornerCurve = islandCornerCurve
+            bg.shadowColor = NSColor.black.cgColor
+            bg.shadowOpacity = 0
+            if bg.responds(to: NSSelectorFromString("setShadowPathIsBounds:")) {
+                bg.setValue(true, forKey: "shadowPathIsBounds")
+            }
+        }
+        primaryBackground.name = "primaryBackground"
+        adjunctBackground.name = "adjunctBackground"
+        adjunctBackground.isHidden = true
+        campoNeckLayer.name = "campoNeck"
+        campoNeckLayer.fillColor = NSColor.black.cgColor
+        campoNeckLayer.isHidden = true
         island.layerUsesCoreImageFilters = true
-        blob.frame = island.bounds   // filters render within the layer's bounds
-        blob.fillColor = NSColor.black.cgColor
-        blob.filters = Metaball.filters(scale: metrics.scale)
-        island.layer!.addSublayer(blob)
-        island.layer!.addSublayer(background)
+        blobContainer.name = "blobContainer"
+        blobContainer.frame = island.bounds   // filters render within the layer's bounds
+        blobContainer.filters = Metaball.filters(scale: metrics.scale)
+        for source in [blobPrimary, blobAdjunct] {
+            source.backgroundColor = NSColor.black.cgColor
+            source.cornerCurve = islandCornerCurve
+            blobContainer.addSublayer(source)
+        }
+        blobPrimary.name = "blobPrimary"
+        blobAdjunct.name = "blobAdjunct"
+        blobAdjunct.isHidden = true
+        blobCampoNeck.name = "blobCampoNeck"
+        blobCampoNeck.fillColor = NSColor.black.cgColor
+        blobCampoNeck.isHidden = true
+        blobContainer.addSublayer(blobCampoNeck)
+        island.layer!.addSublayer(blobContainer)
+        island.layer!.addSublayer(primaryBackground)
+        island.layer!.addSublayer(adjunctBackground)
+        island.layer!.addSublayer(campoNeckLayer)
         // Key line: macOS 27.3 `KeyLineViewComponent` (`MenuBarAgent` 0x10033c0e4..0x10033ca04) filters a behind-window
         // `CABackdropLayer` through `CAFilter("colorMatrix")` with `KeyLine.adaptiveColorMatrix` (RGB bias 0.943,
-        // alpha = clamp(0.12 - L_709, 0, 1)). Fails closed to `lightenBlendMode` (#262626) if `CAFilter` is unavailable,
-        // and uses an opaque non-translucent stroke when Reduce Transparency is enabled.
-        keyLine.fillColor = NSColor.black.cgColor
-        keyLine.fillRule = .evenOdd
-        keyLineGroup.mask = keyLine
+        // alpha = clamp(0.12 - L_709, 0, 1)), masked by native CALayers with borderWidth = KeyLine.thickness and
+        // kCACornerCurveID1 (`sub_10033d51c`). Fails closed to `lightenBlendMode` (#262626) if `CAFilter` is
+        // unavailable, and uses an opaque non-translucent stroke when Reduce Transparency is enabled.
+        keyLineMaskContainer.name = "keyLineMaskContainer"
+        keyLineMaskContainer.frame = island.bounds
+        for mask in [primaryKeyLineMask, adjunctKeyLineMask] {
+            mask.backgroundColor = nil
+            mask.borderColor = NSColor.white.cgColor
+            mask.borderWidth = KeyLine.thickness
+            mask.cornerCurve = islandCornerCurve
+            keyLineMaskContainer.addSublayer(mask)
+        }
+        primaryKeyLineMask.name = "primaryKeyLineMask"
+        adjunctKeyLineMask.name = "adjunctKeyLineMask"
+        adjunctKeyLineMask.isHidden = true
+        keyLineGroup.name = "keyLineGroup"
+        keyLineGroup.mask = keyLineMaskContainer
         keyLineGroup.opacity = 0
         if let backdrop = keyLineBackdrop {
             backdrop.frame = island.bounds
@@ -970,12 +1017,16 @@ final class IslandPanel: NSPanel {
             c.view.frame = island.bounds
             c.view.wantsLayer = true
             c.view.layerUsesCoreImageFilters = true
+            c.mask.name = "contentMask"
+            c.mask.backgroundColor = NSColor.black.cgColor
+            c.mask.cornerCurve = islandCornerCurve
             c.view.layer!.mask = c.mask
             island.addSubview(c.view)
         }
         privacyDot.opacity = 0
         privacyDot.zPosition = 1   // Opaque hosted NSView layers must never cover the system privacy indicator.
         island.layer!.addSublayer(privacyDot)   // above the content containers
+        applyContentsScale(metrics.scale)
         contentView = island
         // AppKit turns on WindowServer's behind-window capture for a window only while it shows an NSVisualEffectView
         // (.behindWindow); the key line backdrop joins that capture group. Measured in IslandDemo keyline-idle: alpha 0
@@ -1067,6 +1118,22 @@ final class IslandPanel: NSPanel {
         cursorHider?.update(context: cursorContext)
     }
 
+    private func applyContentsScale(_ scale: CGFloat) {
+        let layers: [CALayer] = [
+            primaryBackground, adjunctBackground, campoNeckLayer,
+            blobContainer, blobPrimary, blobAdjunct, blobCampoNeck,
+            keyLineGroup, keyLineMaskContainer, primaryKeyLineMask, adjunctKeyLineMask,
+            front.mask, back.mask, privacyDot, keyLineFallbackLayer
+        ]
+        for layer in layers { layer.contentsScale = scale }
+        keyLineBackdrop?.contentsScale = scale
+    }
+
+    private func applyShape(_ s: IslandShape, to layer: CALayer) {
+        layer.frame = s.frame
+        layer.cornerRadius = min(max(0, s.cornerRadius), min(max(0, s.frame.width), max(0, s.frame.height)) / 2)
+    }
+
     /// Updates frame, geometry, filter scale, and indicator density when display resolution/arrangement changes.
     func updateDisplayMetrics(_ metrics: CenterHUDDisplayMetrics) {
         let dotDiameter = geometry.privacyIndicatorDiameter > 0
@@ -1082,7 +1149,8 @@ final class IslandPanel: NSPanel {
         let size = frame.size
         let newOrigin = CGPoint(x: metrics.displayFrame.midX - size.width / 2, y: metrics.displayFrame.maxY - size.height)
         setFrame(CGRect(origin: newOrigin, size: size), display: false)
-        blob.filters = Metaball.filters(scale: metrics.scale)
+        blobContainer.filters = Metaball.filters(scale: metrics.scale)
+        applyContentsScale(metrics.scale)
         let inert = geometry.inert.frame
         captureView.frame = CGRect(x: inert.midX - frame.minX, y: inert.midY - frame.minY, width: 1, height: 1)
         if let c = geometry.privacyIndicatorCenter {
@@ -1193,9 +1261,11 @@ final class IslandPanel: NSPanel {
         switch state {
         case .inert:
             return (geometry.inert, [], .inert)
-        case let .compact(leading, trailing):
+        case let .compact(leading, trailing, asymmetric):
             let isRTL = NSApp.userInterfaceLayoutDirection == .rightToLeft
-            let l = geometry.compact(leading: leading.frame.width, trailing: trailing?.frame.width, isRTL: isRTL)
+            let l = asymmetric
+                ? geometry.compactAsymmetric(leading: leading.frame.width, trailing: trailing?.frame.width, isRTL: isRTL)
+                : geometry.compact(leading: leading.frame.width, trailing: trailing?.frame.width, isRTL: isRTL)
             var views: [(NSView, Anchor)] = [(leading, isRTL
                 ? .trailing(l.shape.frame.maxX - l.leadingX)
                 : .leading(l.leadingX - l.shape.frame.minX))]
@@ -1246,8 +1316,10 @@ final class IslandPanel: NSPanel {
         panX.set(0, response: response, damping: t.damping)
         panY.set(0, response: response, damping: t.damping)
         let s = zone.shadow
-        background.shadowRadius = s.radius
-        background.shadowOffset = CGSize(width: 0, height: -s.offsetY)
+        for bg in [primaryBackground, adjunctBackground] {
+            bg.shadowRadius = s.radius
+            bg.shadowOffset = CGSize(width: 0, height: -s.offsetY)
+        }
         shadowAlpha.set(Double(s.opacity), response: response, damping: t.damping)
         let k = zone == .inert ? KeyLine.disappearSpring : KeyLine.appearSpring
         keyLineAlpha.set(keyLineOpacity(zone), response: k.response, damping: k.damping)
@@ -1655,61 +1727,82 @@ final class IslandPanel: NSPanel {
         // view must stay as it is to keep the key line backdrop alive.
         let f = campoOwnsPrimary ? (w: CGFloat(1), h: CGFloat(1)) : IdleHide.factors(hideTime, hiding: hidden), sf = shown.frame
         let w = sf.width * f.w, h = sf.height * f.h
-        var fill = f == (1, 1) ? path
-            : islandPath(IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2))
+        let fillShape: IslandShape = f == (1, 1) ? shown
+            : IslandShape(frame: CGRect(x: sf.midX - w / 2, y: sf.midY - h / 2, width: w, height: h), cornerRadius: min(w, h) / 2)
         // Adjunct capsule: keeps interContainerPadding past primary's hovered & panned trailing edge, with its own hover transform.
         let hideAdjunct = campoOwnsPrimary
         let adj = hideAdjunct ? nil : layoutShapes.adjunct
         var hit = path
         if let adj {
-            let both = CGMutablePath(), adjPath = islandPath(adj)
-            both.addPath(fill); both.addPath(adjPath)
-            fill = both
-            let h2 = CGMutablePath(); h2.addPath(path); h2.addPath(adjPath); hit = h2
+            let h2 = CGMutablePath(); h2.addPath(path); h2.addPath(islandPath(adj)); hit = h2
         }
         let campoNeck: SpotlightMitosisNeck? = {
             guard case let .draggingOut(screenPill, _, dragDelta) = campoState else { return nil }
             let localPill = screenPill.offsetBy(dx: -frame.minX, dy: -frame.minY)
             return SpotlightMitosisGeometry.neck(sensorRect: shown.frame, spotlightTopPill: localPill, dragDelta: dragDelta)
         }()
-        if let neck = campoNeck {
-            let merged = CGMutablePath()
-            merged.addPath(fill)
-            merged.addPath(neck.path)
-            fill = merged
-        }
         let joined = mitosis && adj != nil
         // Separate ordinary backgrounds and inset mitosis sources, as in 0x1001b4694..0x1001b46e8.
-        background.path = fill
-        background.shadowPath = fill
+        if fillShape.frame.width > 0 && fillShape.frame.height > 0 {
+            applyShape(fillShape, to: primaryBackground)
+            primaryBackground.isHidden = false
+        } else {
+            primaryBackground.frame = fillShape.frame
+            primaryBackground.cornerRadius = 0
+            primaryBackground.isHidden = true
+        }
+        if let adj, adj.frame.width > 0 && adj.frame.height > 0 {
+            applyShape(adj, to: adjunctBackground)
+            adjunctBackground.isHidden = false
+        } else {
+            adjunctBackground.isHidden = true
+        }
+        if let neck = campoNeck {
+            campoNeckLayer.path = neck.path
+            campoNeckLayer.isHidden = false
+        } else {
+            campoNeckLayer.path = nil
+            campoNeckLayer.isHidden = true
+        }
         // At rest the blob keeps a 1 pt square: blurred to alpha 1 / (2 pi sigma^2) < 0.004 it is cut by the threshold, but
         // the filters stay compiled, so the first merge does not stall (ControlCenter 2026-11-23: one 150 ms hold on the
         // first collapse after launch) [I cause: Core Image kernel compile on first use].
-        if joined {
-            let sources = CGMutablePath()
-            for s in [shown] + (adj.map { [$0] } ?? []) {
-                sources.addPath(islandPath(Metaball.source(s, scale: geometry.scale)))
-            }
-            blob.path = sources
+        if joined, let adj {
+            applyShape(Metaball.source(shown, scale: geometry.scale), to: blobPrimary)
+            applyShape(Metaball.source(adj, scale: geometry.scale), to: blobAdjunct)
+            blobAdjunct.isHidden = false
+            blobCampoNeck.path = nil
+            blobCampoNeck.isHidden = true
         } else if let neck = campoNeck {
-            let sources = CGMutablePath()
-            sources.addPath(islandPath(Metaball.source(shown, scale: geometry.scale)))
-            sources.addPath(neck.path)
-            blob.path = sources
+            applyShape(Metaball.source(shown, scale: geometry.scale), to: blobPrimary)
+            blobAdjunct.isHidden = true
+            blobCampoNeck.path = neck.path
+            blobCampoNeck.isHidden = false
         } else {
-            blob.path = CGPath(rect: CGRect(x: local.frame.midX, y: local.frame.midY, width: 1, height: 1), transform: nil)
+            blobPrimary.frame = CGRect(x: local.frame.midX, y: local.frame.midY, width: 1, height: 1)
+            blobPrimary.cornerRadius = 0
+            blobAdjunct.isHidden = true
+            blobCampoNeck.path = nil
+            blobCampoNeck.isHidden = true
         }
         alphaValue = 1
-        background.shadowOpacity = campoOwnsPrimary ? 0 : Float(max(shadowAlpha.value, 0))
+        let shadowOpacity: Float = campoOwnsPrimary ? 0 : Float(max(shadowAlpha.value, 0))
+        primaryBackground.shadowOpacity = shadowOpacity
+        adjunctBackground.shadowOpacity = (adj != nil && !campoOwnsPrimary) ? shadowOpacity : 0
         let t = KeyLine.thickness
-        let ring = CGMutablePath()
-        // The even-odd ring would cut through the primary while the adjunct is still under it: ring it once clear.
-        let ringed = adj.flatMap { $0.frame.minX >= shown.frame.maxX ? [$0] : nil } ?? []
-        for s in [shown] + ringed {
-            ring.addPath(islandPath(IslandShape(frame: s.frame.insetBy(dx: -t, dy: -t), cornerRadius: s.cornerRadius + t)))
-            ring.addPath(islandPath(s))
+        func applyKeyLineMask(_ s: IslandShape, to layer: CALayer) {
+            let r = min(max(0, s.cornerRadius), min(max(0, s.frame.width), max(0, s.frame.height)) / 2)
+            layer.frame = s.frame.insetBy(dx: -t, dy: -t)
+            layer.cornerRadius = r + t
         }
-        keyLine.path = ring
+        applyKeyLineMask(shown, to: primaryKeyLineMask)
+        // Ring the adjunct only once it is clear of the primary's trailing edge.
+        if let adj, adj.frame.minX >= shown.frame.maxX {
+            applyKeyLineMask(adj, to: adjunctKeyLineMask)
+            adjunctKeyLineMask.isHidden = false
+        } else {
+            adjunctKeyLineMask.isHidden = true
+        }
         keyLineGroup.opacity = (campoOwnsPrimary || hidden) ? 0
             : (joined && mitosisProgress.value < KeyLine.mitosisRestorationProgress
                ? 0 : Float(min(max(keyLineAlpha.value, 0), 1)))
@@ -1728,6 +1821,7 @@ final class IslandPanel: NSPanel {
             a.view.layer?.filters = blur > 0.05 ? [CIFilter(name: "CIGaussianBlur", parameters: ["inputRadius": blur])!] : nil
         }
         // Content is laid out on the unhovered shape, then scaled about its center by the hover scale and its item scale.
+        let shownClampedRadius = min(max(0, shown.cornerRadius), min(max(0, shown.frame.width), max(0, shown.frame.height)) / 2)
         for c in [front, back] {
             // sublayerTransform applies about the layer's anchor point; AppKit layers use (0, 0), not the center.
             guard let layer = c.view.layer else { continue }
@@ -1735,14 +1829,38 @@ final class IslandPanel: NSPanel {
             let d = CGPoint(x: panLocal.frame.midX - anchor.x, y: panLocal.frame.midY - anchor.y), s = k * CGFloat(c.scale.value)
             let a = CGAffineTransform(translationX: d.x + offset.x, y: d.y + offset.y).scaledBy(x: s, y: s).translatedBy(x: -d.x, y: -d.y)
             layer.sublayerTransform = CATransform3DMakeAffineTransform(a)
-            // The mask is transformed by sublayerTransform too: give it the island path in pre-transform space so it
-            // clips to exactly the island on screen.
-            var inverse = a.inverted()
-            c.mask.path = path.copy(using: &inverse)
+            // The mask is transformed by sublayerTransform too: give it the island frame & radius in pre-transform space so
+            // it clips to exactly the island on screen with native kCACornerCurveID1.
+            if abs(s) > 1e-6 {
+                let inverse = a.inverted()
+                c.mask.isHidden = false
+                c.mask.frame = shown.frame.applying(inverse)
+                c.mask.cornerRadius = shownClampedRadius / abs(s)
+            } else {
+                c.mask.isHidden = true
+                c.mask.frame = .zero
+                c.mask.cornerRadius = 0
+            }
         }
         let campoContentScale = campoOwnsPrimary ? 0.0 : 1.0
         let rawFade = min(max(fade.value, 0), 1)
         place(incoming, panLocal.frame, alpha: rawFade * campoContentScale, followShape: followsShape, extraBlur: panBlur)
+        // Keep the privacy dot in the dedicated concentric end slot for non-notch unified compact lyrics pills
+        // so it never sits on top of lyric text; all other states keep the sensor-adjacent position.
+        if geometry.privacyIndicatorDiameter > 0 {
+            let isUnifiedAsymmetric: Bool = {
+                if case .compact(_, _, true) = self.shown, !geometry.hasHardwareAperture { return true }
+                return false
+            }()
+            if isUnifiedAsymmetric {
+                let isRTL = NSApp.userInterfaceLayoutDirection == .rightToLeft
+                if let c = geometry.privacyIndicatorCenter(for: shown, isUnifiedCompactAsymmetric: true, isRTL: isRTL) {
+                    privacyDot.position = c
+                }
+            } else if let c = geometry.privacyIndicatorCenter {
+                privacyDot.position = CGPoint(x: c.x - frame.minX, y: c.y - frame.minY)
+            }
+        }
         // A view can already have moved to the new primary or adjunct during a split role change.
         outgoing.removeAll { $0.0.superview !== back.view }
         place(outgoing, panLocal.frame, alpha: min(max(outgoingFade.value, 0), 1) * campoContentScale, followShape: false, extraBlur: panBlur)

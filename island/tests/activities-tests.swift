@@ -448,8 +448,14 @@ private final class AttributionSnapshot: NSObject {
         func advance(_ panel: IslandPanel, _ frames: Int = 180) {
             for _ in 0..<frames { panel.advance(dt: 1.0 / 120) }
         }
-        func blob(_ panel: IslandPanel) -> CAShapeLayer? {
-            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first { $0.filters != nil }
+        func blobContainer(_ panel: IslandPanel) -> CALayer? {
+            panel.contentView?.layer?.sublayers?.first { $0.name == "blobContainer" }
+        }
+        func blobPrimary(_ panel: IslandPanel) -> CALayer? {
+            blobContainer(panel)?.sublayers?.first { $0.name == "blobPrimary" }
+        }
+        func blobAdjunct(_ panel: IslandPanel) -> CALayer? {
+            blobContainer(panel)?.sublayers?.first { $0.name == "blobAdjunct" }
         }
         for expandAdjunct in [false, true] {
             for keepOther in [false, true] {
@@ -484,7 +490,7 @@ private final class AttributionSnapshot: NSObject {
         ok(b.superview == nil && c.superview === panel.contentView, "transition.replacementStartsNewAfterCollision")
         advance(panel)
         panel.show(.split(primary: a, adjunct: c)); advance(panel, 1)
-        ok(c.alphaValue > 0.99 && blob(panel)?.path?.boundingBox.width == 1,
+        ok(c.alphaValue > 0.99 && blobPrimary(panel)?.frame.width == 1 && blobAdjunct(panel)?.isHidden == true,
            "transition.steadyAdjunctDoesNotRestartMitosis")
         advance(panel)
         let d = view()
@@ -503,15 +509,18 @@ private final class AttributionSnapshot: NSObject {
         ok(contentBlur.map { $0 > 15 && $0 < 16.666 } == true,
            "transition.adjunctUsesContentBlurRadius")
         let shape = restoring.currentShape.frame.offsetBy(dx: -restoring.frame.minX, dy: -restoring.frame.minY)
-        let sharpFill = restoring.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }
-            .first { $0.filters == nil && $0.fillColor?.alpha == 1 }
-        ok(sharpFill?.path?.contains(CGPoint(x: shape.midX, y: shape.maxY - 0.25)) == true,
+        let sharpFill = restoring.contentView?.layer?.sublayers?.first { $0.name == "primaryBackground" }
+        ok(sharpFill.map {
+            type(of: $0) == CALayer.self && $0.filters == nil && $0.backgroundColor?.alpha == 1
+                && $0.cornerCurve == islandCornerCurve && !$0.isHidden
+                && $0.frame.contains(CGPoint(x: shape.midX, y: shape.maxY - 0.25))
+        } == true,
            "transition.metaballKeepsUnfilteredSilhouette")
         advance(restoring, 17)
-        let keyLine = restoring.contentView?.layer?.sublayers?.first { $0.mask is CAShapeLayer }
+        let keyLine = restoring.contentView?.layer?.sublayers?.first { $0.name == "keyLineGroup" }
         ok(keyLine.map { $0.opacity > 0 } == true, "transition.keyLineRestoredBeforeSpringSettles")
         advance(restoring, 14)
-        ok(blob(restoring)?.path.map { $0.boundingBox.width > 1 } == true,
+        ok(blobPrimary(restoring).map { $0.frame.width > 1 } == true && blobAdjunct(restoring)?.isHidden == false,
            "transition.metaballPersistsPastFirstSpringOvershoot")
         ok(adjunct.layer.map { abs($0.affineTransform().a - 1) > 0.0001 } == true,
            "transition.adjunctContentScalesWithContainer")
@@ -529,30 +538,16 @@ private final class AttributionSnapshot: NSObject {
         NSApplication.shared.setActivationPolicy(.accessory)
         guard let screen = NSScreen.main else { ok(false, "transition.hoverNoScreen"); return }
         func view(_ width: CGFloat = 20) -> NSView { NSView(frame: CGRect(x: 0, y: 0, width: width, height: 20)) }
-        func sharpFill(_ panel: IslandPanel) -> CAShapeLayer? {
-            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }
-                .first { $0.filters == nil && $0.fillColor?.alpha == 1 }
+        func fillRects(_ panel: IslandPanel) -> [CGRect] {
+            let subs = panel.contentView?.layer?.sublayers ?? []
+            return subs.filter { ($0.name == "primaryBackground" || $0.name == "adjunctBackground") && !$0.isHidden }
+                .map(\.frame)
+                .sorted { $0.minX < $1.minX }
         }
-        func blob(_ panel: IslandPanel) -> CAShapeLayer? {
-            panel.contentView?.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first { $0.filters != nil }
-        }
-        func subRects(_ path: CGPath?) -> [CGRect] {
-            guard let path else { return [] }
-            var rects: [CGRect] = [], cur = CGMutablePath()
-            path.applyWithBlock { el in
-                switch el.pointee.type {
-                case .moveToPoint:
-                    if !cur.isEmpty { rects.append(cur.boundingBoxOfPath); cur = CGMutablePath() }
-                    cur.move(to: el.pointee.points[0])
-                case .addLineToPoint: cur.addLine(to: el.pointee.points[0])
-                case .addQuadCurveToPoint: cur.addQuadCurve(to: el.pointee.points[1], control: el.pointee.points[0])
-                case .addCurveToPoint: cur.addCurve(to: el.pointee.points[2], control1: el.pointee.points[0], control2: el.pointee.points[1])
-                case .closeSubpath: cur.closeSubpath(); rects.append(cur.boundingBoxOfPath); cur = CGMutablePath()
-                @unknown default: break
-                }
-            }
-            if !cur.isEmpty { rects.append(cur.boundingBoxOfPath) }
-            return rects
+        func blobRects(_ panel: IslandPanel) -> [CGRect] {
+            let subs = panel.contentView?.layer?.sublayers?.first { $0.name == "blobContainer" }?.sublayers ?? []
+            return subs.filter { ($0.name == "blobPrimary" || $0.name == "blobAdjunct") && !$0.isHidden && $0.frame.width > 1 }
+                .map(\.frame)
         }
         func movePointer(_ panel: IslandPanel, localPoint: CGPoint) {
             guard let ev = NSEvent.mouseEvent(with: .mouseMoved, location: localPoint, modifierFlags: [],
@@ -564,7 +559,7 @@ private final class AttributionSnapshot: NSObject {
         let panel = IslandPanel(screen: screen), primary = view(30), adjunct = view(), expanded = view(286)
         panel.show(.split(primary: primary, adjunct: adjunct))
         for _ in 0..<180 { panel.advance(dt: 1.0 / 60) }
-        let restRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        let restRects = fillRects(panel)
         guard restRects.count == 2 else { ok(false, "transition.hoverRestRects"); panel.close(); return }
         let restPrimary = restRects[0], restAdj = restRects[1]
 
@@ -576,14 +571,14 @@ private final class AttributionSnapshot: NSObject {
         var cleared = false, rebridged = false, gapAtLastBlob: CGFloat = 0
         for _ in 0..<60 {
             panel.advance(dt: 1.0 / 60)
-            let fr = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
-            let br = subRects(blob(panel)?.path)
+            let fr = fillRects(panel)
+            let br = blobRects(panel)
             guard fr.count == 2 else { continue }
             let gap = fr[1].minX - fr[0].maxX
             if gap >= 5.5 { cleared = true } else if cleared && br.count == 2 { rebridged = true }
             if br.count == 2 { gapAtLastBlob = gap }
         }
-        let pRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        let pRects = fillRects(panel)
         ok(cleared && !rebridged && gapAtLastBlob >= 7.5 && pRects.count == 2 && pRects[0].width > restPrimary.width + 2,
            "transition.hoverPrimaryKeepsClearGap (gapLastBlob=\(gapAtLastBlob), w=\(pRects.first?.width ?? 0))")
 
@@ -598,14 +593,14 @@ private final class AttributionSnapshot: NSObject {
             if panel.zone == .inert && panel.displayedShape.frame.width > panel.currentShape.frame.width + 0.01 {
                 inertHovered = true
             }
-            let fr = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
-            let br = subRects(blob(panel)?.path)
+            let fr = fillRects(panel)
+            let br = blobRects(panel)
             guard panel.zone == .minimal, fr.count == 2 else { continue }
             let gap = fr[1].minX - fr[0].maxX
             if gap >= 5.5 { adjCleared = true } else if adjCleared && br.count == 2 { adjRebridged = true }
             if br.count == 2 { adjGapAtLastBlob = gap }
         }
-        let aRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        let aRects = fillRects(panel)
         ok(!inertHovered && adjCleared && !adjRebridged && adjGapAtLastBlob >= 6.5
            && aRects.count == 2 && near(Double(aRects[0].width), Double(restPrimary.width), 0.2)
            && aRects[1].width > restAdj.width + 0.5,
@@ -617,7 +612,7 @@ private final class AttributionSnapshot: NSObject {
         movePointer(panel, localPoint: CGPoint(x: restAdj.maxX + 25, y: restAdj.midY))
         panel.show(.split(primary: primary, adjunct: adjunct))
         for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
-        let outRects = subRects(sharpFill(panel)?.path).sorted { $0.minX < $1.minX }
+        let outRects = fillRects(panel)
         ok(outRects.count == 2 && near(Double(outRects[0].width), Double(restPrimary.width), 0.1)
            && near(Double(outRects[1].width), Double(restAdj.width), 0.1),
            "transition.outsidePointerClearsHoverOnSplit")

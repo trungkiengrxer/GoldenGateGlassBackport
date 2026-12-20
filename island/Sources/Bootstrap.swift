@@ -1207,6 +1207,33 @@ final class IslandHost {
     func reloadSettings() {
         CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
         for win in panels.values { win.refreshIdleVisibility() }
+        let nextLyrics = showsSyncedLyrics()
+        let nextBackdrop = showsLyricsBackdrop()
+        let nextNotchMask = showsLyricsBackdropNotchMask()
+        let backdropChanged = nextBackdrop != lyricsBackdropEnabled
+        let notchMaskChanged = nextNotchMask != lyricsBackdropNotchMask
+        if backdropChanged {
+            lyricsBackdropEnabled = nextBackdrop
+            nowPlaying.setLyricsBackdropEnabled(nextBackdrop)
+        }
+        if notchMaskChanged {
+            lyricsBackdropNotchMask = nextNotchMask
+            nowPlaying.setLyricsBackdropNotchMask(nextNotchMask)
+        }
+        if nextLyrics != lyricsEnabled {
+            lyricsEnabled = nextLyrics
+            nowPlaying.setLyricsEnabled(nextLyrics)
+            if !nextLyrics {
+                runOnMainActor { self.lyricsService.cancelCurrent() }
+                lyricsLastRequestedKey = nil
+                nowPlayingCompactLyricsHasContent = false
+            } else {
+                syncLyricsForCurrentTrack()
+            }
+            render()
+        } else if backdropChanged || notchMaskChanged {
+            render()
+        }
     }
 
     /// What the panel currently shows: a momentary banner (volume/brightness/Focus) or Now Playing.
@@ -1294,6 +1321,18 @@ final class IslandHost {
     private let source = NowPlayingSource()
     private let nowPlaying = NowPlayingModel()
     private var presence = NowPlayingPresence()
+    private let lyricsService = LyricsService()
+    private var lyricsEnabled = showsSyncedLyrics()
+    private var lyricsBackdropEnabled = showsLyricsBackdrop()
+    private var lyricsBackdropNotchMask = showsLyricsBackdropNotchMask()
+    private var lyricsLastRequestedKey: String?
+    private var nowPlayingCompactLeadingView: NSView?
+    private var nowPlayingCompactTrailingView: NSHostingView<NowPlayingCompactTrailingContainer>?
+    private var nowPlayingLyricsExpandedView: NSView?
+    private var shownNowPlayingCompactLyrics = false
+    private var shownNowPlayingCompactTrailingWidth: CGFloat = 0
+    private var shownNowPlayingExpandedLyrics = false
+    private var nowPlayingCompactLyricsHasContent = false
     // AirDrop receive (AirDrop.swift / AirDropViews.swift): a Live Activity, ranked via macOS 27.3 RankKey.
     private let airDropMonitor = AirDropMonitor()
     private let airDropInteraction = AirDropInteractionModel()
@@ -1369,8 +1408,18 @@ final class IslandHost {
             let id = CGDirectDisplayID(num != 0 ? num : mainDisplayID)
             let mm = num != 0 ? CGDisplayScreenSize(id) : .zero
             let isMain = treatSingleAsMain || id == mainDisplayID || CGDisplayIsMain(id) != 0
+            let hasNotch = s.safeAreaInsets.top > 0 || s.auxiliaryTopLeftArea != nil
+            var notchSensorFrame: CGRect?
+            if hasNotch, let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea, right.minX > left.maxX {
+                let notchH = max(s.safeAreaInsets.top, left.height, right.height)
+                if notchH > 0 {
+                    notchSensorFrame = CGRect(x: left.maxX, y: s.frame.maxY - notchH,
+                                              width: right.minX - left.maxX, height: notchH)
+                }
+            }
             return DisplayDescriptor(displayID: id, frame: s.frame, scale: s.backingScaleFactor, millimeters: mm,
-                                     isMain: isMain, hasHardwareAperture: false)
+                                     isMain: isMain, hasHardwareAperture: hasNotch,
+                                     hardwareSensorFrame: notchSensorFrame)
         }
     }
 
@@ -1508,6 +1557,10 @@ final class IslandHost {
         for win in panels.values {
             updateWindowHosting(win)
         }
+        nowPlaying.setLyricsEnabled(lyricsEnabled)
+        nowPlaying.setLyricsBackdropEnabled(lyricsBackdropEnabled)
+        nowPlaying.setLyricsBackdropNotchMask(lyricsBackdropNotchMask)
+        nowPlaying.setLyricsSensorHeight(panel.geometry.sensor.height)
         if source == nil { log.error("MediaRemote unavailable: Now Playing disabled") }
         source?.onChange = { [weak self] state in
             guard let self else { return }
@@ -1519,6 +1572,8 @@ final class IslandHost {
             } else if newSource || self.nowPlayingArrivalOrder == nil {
                 self.nowPlayingArrivalOrder = self.nextArrival()
             }
+            self.syncLyricsForCurrentTrack()
+            self.updateCompactLyricsContentFlag()
             self.render()
         }
         source?.refresh()
@@ -1646,6 +1701,7 @@ final class IslandHost {
 
     private func syncDisplaySensorHeightIfNeeded() {
         let h = panel.geometry.sensor.height
+        nowPlaying.setLyricsSensorHeight(h)
         guard abs(h - builtInClientSensorHeight) > 0.01 else { return }
         splitViews = nil
         airDropTrailing = nil
@@ -2363,6 +2419,9 @@ final class IslandHost {
                 && airDrop.map { $0.terminalState != nil && $0.transfers.count <= 1 } == true
                 && LockScreenPolicy.allowsDisplay(.airDrop, bundleID: nil, isAirDropFinished: false, mode: lockMode)
             let visibleRanked = rankedVisiblePassiveCandidates
+            if expanded != .nowPlaying && (presence.mode != .expanded || swipe.hidden.contains(.nowPlaying)) {
+                clearExpandedNowPlayingLyricsState()
+            }
             if allowAirDrop, let a = airDrop, allowAirDropReady || allowAirDropTerminal || expanded == .airDrop {
                 renderAirDrop(a)
             } else if case let .media(m)? = expanded {
@@ -2993,34 +3052,175 @@ final class IslandHost {
         shown = .split(p, a)
     }
 
+    private func runOnMainActor(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+        }
+    }
+
+    private func syncLyricsForCurrentTrack() {
+        guard lyricsEnabled else { return }
+        guard presence.mode != nil, let info = nowPlaying.info else {
+            lyricsLastRequestedKey = nil
+            nowPlayingCompactLyricsHasContent = false
+            runOnMainActor { self.lyricsService.cancelCurrent() }
+            nowPlaying.setLyricsStatus(.idle)
+            return
+        }
+        guard let key = LyricsTrackKey(info: info) else {
+            lyricsLastRequestedKey = nil
+            nowPlayingCompactLyricsHasContent = false
+            runOnMainActor { self.lyricsService.cancelCurrent() }
+            nowPlaying.setLyricsStatus(.unavailable)
+            return
+        }
+        if key.normalizedKey == lyricsLastRequestedKey { return }
+        lyricsLastRequestedKey = key.normalizedKey
+        runOnMainActor { [weak self] in
+            guard let self else { return }
+            self.lyricsService.request(for: key) { [weak self] status in
+                guard let self, self.lyricsEnabled else { return }
+                self.nowPlaying.setLyricsStatus(status)
+                self.updateCompactLyricsContentFlag()
+                self.render()
+            }
+        }
+    }
+
+    private func updateCompactLyricsContentFlag() {
+        guard lyricsEnabled, nowPlaying.isPlaying, let doc = nowPlaying.lyricsDocument,
+              doc.kind == .word || doc.kind == .line else {
+            nowPlayingCompactLyricsHasContent = false
+            return
+        }
+        let elapsed = nowPlaying.info?.elapsed(at: Date()) ?? 0
+        let state = LyricsEngine.activeState(in: doc, at: elapsed)
+        let hasLine = state.activeLine.map { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        nowPlayingCompactLyricsHasContent = hasLine || state.interlude != nil
+    }
+
+    private func clearExpandedNowPlayingLyricsState() {
+        if nowPlaying.showingLyrics { nowPlaying.setShowingLyrics(false) }
+        shownNowPlayingExpandedLyrics = false
+        nowPlayingLyricsExpandedView = nil
+    }
+
     private func renderNowPlaying() {
         clearSlider()
         let mode: NowPlayingPresence.Mode? = inExpose && presence.mode == .expanded ? .compact : presence.mode
         let want: Shown = mode.map { .nowPlaying($0) } ?? .none
         let h = panel.geometry.sensor.height
+        nowPlaying.setLyricsSensorHeight(h)
         let compactHeightChanged = mode == .compact && abs(renderedSensorHeight - h) > 0.01
-        guard want != shown || compactHeightChanged || (mode == .expanded && expandedAdjunctChanged(beside: .nowPlaying)) else { return }
+        if mode == .compact && shown != want {
+            updateCompactLyricsContentFlag()
+        }
+
+        let leadingSize = NowPlayingMetrics.compactLeadingSize(sensorHeight: h)
+        let isRTL = NSApp.userInterfaceLayoutDirection == .rightToLeft
+        let maxLyricsTrailingW = panel.geometry.compactAsymmetricMaxTrailingWidth(leading: leadingSize.width, isRTL: isRTL)
+        let candidateLyricsW = min(LyricsCompactMetrics.preferredTrailingWidth, maxLyricsTrailingW)
+        let wantCompactLyrics = mode == .compact
+            && lyricsEnabled
+            && nowPlaying.isPlaying
+            && nowPlaying.hasSyncedLyrics
+            && !nowPlaying.compactLyricsSuppressedForTrack
+            && nowPlayingCompactLyricsHasContent
+            && candidateLyricsW >= LyricsCompactMetrics.minimumTrailingWidth
+        let trailingSize = wantCompactLyrics
+            ? CGSize(width: candidateLyricsW, height: h)
+            : NowPlayingMetrics.compactTrailingSize(sensorHeight: h)
+        let wantExpandedLyrics = mode == .expanded && lyricsEnabled && nowPlaying.showingLyrics
+
+        let compactLyricsChanged = mode == .compact
+            && (wantCompactLyrics != shownNowPlayingCompactLyrics
+                || abs(trailingSize.width - shownNowPlayingCompactTrailingWidth) > 0.5)
+        let expandedLyricsChanged = mode == .expanded && (wantExpandedLyrics != shownNowPlayingExpandedLyrics)
+
+        guard want != shown || compactHeightChanged || compactLyricsChanged || expandedLyricsChanged
+            || (mode == .expanded && expandedAdjunctChanged(beside: .nowPlaying)) else { return }
+
         if mode != .expanded {
             nowPlayingExpandedView = nil
+            nowPlayingLyricsExpandedView = nil
+            shownNowPlayingExpandedLyrics = false
             nowPlayingPointerStartedOnControl = false
             nowPlaying.cancelScrub()
             nowPlaying.cancelPress()
+            if nowPlaying.showingLyrics { nowPlaying.setShowingLyrics(false) }
         }
+        if mode != .compact {
+            nowPlayingCompactLeadingView = nil
+            nowPlayingCompactTrailingView = nil
+            shownNowPlayingCompactLyrics = false
+            shownNowPlayingCompactTrailingWidth = 0
+        }
+
         switch mode {
         case nil:
             showPassive(.inert, primary: nil)
         case .compact?:
-            showPassive(.compact(leading: hosted(NowPlayingCompactLeading(model: nowPlaying, sensorHeight: h),
-                                                size: NowPlayingMetrics.compactLeadingSize(sensorHeight: h)),
-                                trailing: hosted(NowPlayingCompactTrailing(model: nowPlaying, sensorHeight: h),
-                                                 size: NowPlayingMetrics.compactTrailingSize(sensorHeight: h))), primary: .nowPlaying)
+            let leadView: NSView
+            if let cached = nowPlayingCompactLeadingView, !compactHeightChanged, shown == want {
+                leadView = cached
+            } else {
+                leadView = hosted(NowPlayingCompactLeading(model: nowPlaying, sensorHeight: h), size: leadingSize)
+                nowPlayingCompactLeadingView = leadView
+            }
+
+            let onDisplayableChange: (Bool) -> Void = { [weak self] hasContent in
+                DispatchQueue.main.async {
+                    guard let self, self.nowPlayingCompactLyricsHasContent != hasContent else { return }
+                    self.nowPlayingCompactLyricsHasContent = hasContent
+                    if case .nowPlaying(.compact) = self.shown {
+                        self.render()
+                    }
+                }
+            }
+            let trailingRoot = NowPlayingCompactTrailingContainer(
+                model: nowPlaying,
+                sensorHeight: h,
+                showsLyrics: wantCompactLyrics,
+                trailingWidth: trailingSize.width,
+                onDisplayableChange: onDisplayableChange
+            )
+            let trailView: NSHostingView<NowPlayingCompactTrailingContainer>
+            if let cached = nowPlayingCompactTrailingView, shown == want {
+                cached.rootView = trailingRoot
+                cached.setFrameSize(trailingSize)
+                trailView = cached
+            } else {
+                let hv = NSHostingView(rootView: trailingRoot)
+                hv.frame = CGRect(origin: .zero, size: trailingSize)
+                trailView = hv
+                nowPlayingCompactTrailingView = hv
+            }
+            shownNowPlayingCompactLyrics = wantCompactLyrics
+            shownNowPlayingCompactTrailingWidth = trailingSize.width
+            showPassive(.compact(leading: leadView, trailing: trailView, asymmetric: wantCompactLyrics), primary: .nowPlaying)
         case .expanded?:
-            let size = CGSize(width: NowPlayingMetrics.expandedWidth, height: NowPlayingMetrics.expandedHeight)
-            // Only the adjunct changed: keep the content view so the body stays steady (mitosis / recombination only).
-            let v = (shown == want ? nowPlayingExpandedView : nil) ?? hosted(NowPlayingExpanded(model: nowPlaying), size: size)
-            nowPlayingExpandedView = v
-            showPassive(.expanded(v, size: size, type: NowPlayingMetrics.expandedType,
-                                  adjunct: expandedAdjunctView(beside: .nowPlaying)), primary: .nowPlaying)
+            if wantExpandedLyrics {
+                let size = LyricsExpandedMetrics.size
+                let v = (shown == want && shownNowPlayingExpandedLyrics ? nowPlayingLyricsExpandedView : nil)
+                    ?? hosted(NowPlayingLyricsExpanded(model: nowPlaying), size: size)
+                nowPlayingLyricsExpandedView = v
+                nowPlayingExpandedView = nil
+                shownNowPlayingExpandedLyrics = true
+                showPassive(.expanded(v, size: size, type: NowPlayingMetrics.expandedType,
+                                      adjunct: expandedAdjunctView(beside: .nowPlaying)), primary: .nowPlaying)
+            } else {
+                let size = CGSize(width: NowPlayingMetrics.expandedWidth, height: NowPlayingMetrics.expandedHeight)
+                // Only the adjunct changed: keep the content view so the body stays steady (mitosis / recombination only).
+                let v = (shown == want && !shownNowPlayingExpandedLyrics ? nowPlayingExpandedView : nil)
+                    ?? hosted(NowPlayingExpanded(model: nowPlaying), size: size)
+                nowPlayingExpandedView = v
+                nowPlayingLyricsExpandedView = nil
+                shownNowPlayingExpandedLyrics = false
+                showPassive(.expanded(v, size: size, type: NowPlayingMetrics.expandedType,
+                                      adjunct: expandedAdjunctView(beside: .nowPlaying)), primary: .nowPlaying)
+            }
         }
         shown = want
     }
@@ -3106,28 +3306,116 @@ final class IslandHost {
             nowPlaying.cancelScrub()
             nowPlaying.cancelPress()
             guard !wasExpandedControl, isPassiveExpandable(.nowPlaying) else { break }
+            if shownNowPlayingCompactLyrics && lyricsEnabled {
+                nowPlaying.setShowingLyrics(true)
+            } else {
+                nowPlaying.setShowingLyrics(false)
+            }
             presence.toggleExpanded()
             render()
         case (.nowPlaying(.expanded), .began):
-            if NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration) {
+            if nowPlaying.showingLyrics && lyricsEnabled {
+                if let btn = LyricsExpandedMetrics.headerButton(at: p) {
+                    nowPlaying.setLyricsHeaderPressed(btn)
+                    nowPlayingPointerStartedOnControl = true
+                } else if let lineIdx = LyricsExpandedMetrics.lineIndex(at: p, lineFrames: nowPlaying.lyricsLineFrames) {
+                    nowPlaying.setLyricsPressedLineIndex(lineIdx)
+                    nowPlayingPointerStartedOnControl = true
+                } else {
+                    nowPlayingPointerStartedOnControl = false
+                }
+            } else if NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration) {
                 nowPlaying.beginScrub(x: p.x)
                 nowPlayingPointerStartedOnControl = true
             } else if let cmd = NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) {
                 nowPlaying.press(cmd)
                 nowPlayingPointerStartedOnControl = true
+            } else if lyricsEnabled && LyricsExpandedMetrics.isLyricsToggleHit(p) {
+                nowPlaying.setLyricsButtonPressed(true)
+                nowPlayingPointerStartedOnControl = true
             } else {
                 nowPlayingPointerStartedOnControl = false
             }
         case (.nowPlaying(.expanded), .changed):
-            if nowPlaying.scrub != nil {
+            if nowPlaying.showingLyrics && lyricsEnabled {
+                if let pressed = nowPlaying.lyricsHeaderPressed, LyricsExpandedMetrics.headerButton(at: p) != pressed {
+                    nowPlaying.setLyricsHeaderPressed(nil)
+                }
+                if let pressedLine = nowPlaying.lyricsPressedLineIndex,
+                   LyricsExpandedMetrics.lineIndex(at: p, lineFrames: nowPlaying.lyricsLineFrames) != pressedLine {
+                    nowPlaying.setLyricsPressedLineIndex(nil)
+                }
+            } else if nowPlaying.scrub != nil {
                 nowPlaying.moveScrub(x: p.x)
             } else if let pressed = nowPlaying.pressed,
                       NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != pressed {
                 nowPlaying.cancelPress()
+            } else if nowPlaying.lyricsButtonPressed && !LyricsExpandedMetrics.isLyricsToggleHit(p) {
+                nowPlaying.setLyricsButtonPressed(false)
             }
         case (.nowPlaying(.expanded), .ended):
             let startedOnControl = nowPlayingPointerStartedOnControl
             nowPlayingPointerStartedOnControl = false
+            if nowPlaying.showingLyrics && lyricsEnabled {
+                if let pressed = nowPlaying.lyricsHeaderPressed {
+                    nowPlaying.setLyricsHeaderPressed(nil)
+                    if LyricsExpandedMetrics.headerButton(at: p) == pressed {
+                        switch pressed {
+                        case .playPause:
+                            if LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode),
+                               source?.send(.togglePlayPause) != true {
+                                log.error("MRMediaRemoteSendCommand failed")
+                            }
+                        case .back:
+                            nowPlaying.suppressCompactLyricsForCurrentTrack()
+                            render()
+                        case .pin:
+                            nowPlaying.toggleLyricsPinned()
+                        }
+                    }
+                    return
+                }
+                if let pressedLine = nowPlaying.lyricsPressedLineIndex {
+                    nowPlaying.setLyricsPressedLineIndex(nil)
+                    if LyricsExpandedMetrics.lineIndex(at: p, lineFrames: nowPlaying.lyricsLineFrames) == pressedLine,
+                       let doc = nowPlaying.lyricsDocument, doc.kind != .plain,
+                       pressedLine >= 0 && pressedLine < doc.lines.count,
+                       LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode) {
+                        let target = doc.lines[pressedLine].start
+                        if source?.seek(to: target) == true {
+                            nowPlaying.applyOptimisticSeek(to: target)
+                            nowPlaying.markLyricsTapJump()
+                        }
+                    }
+                    return
+                }
+                if !startedOnControl {
+                    if LyricsExpandedMetrics.isArtworkHit(p) {
+                        if LockScreenPolicy.allowsAction(.openApp, mode: lockMode) {
+                            openApplication(bundleID: nowPlaying.bundleID)
+                            if presence.mode == .expanded && !nowPlaying.lyricsPinned {
+                                nowPlaying.setShowingLyrics(false)
+                                presence.toggleExpanded()
+                                render()
+                            }
+                        }
+                    } else if presence.mode == .expanded {
+                        nowPlaying.setShowingLyrics(false)
+                        presence.toggleExpanded()
+                        render()
+                    }
+                }
+                return
+            }
+            if nowPlaying.lyricsButtonPressed {
+                nowPlaying.setLyricsButtonPressed(false)
+                if lyricsEnabled && LyricsExpandedMetrics.isLyricsToggleHit(p) {
+                    nowPlaying.setShowingLyrics(true)
+                    syncLyricsForCurrentTrack()
+                    render()
+                }
+                return
+            }
             if let pressed = nowPlaying.pressed,
                NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != pressed { nowPlaying.cancelPress() }
             if nowPlaying.scrub != nil {
@@ -3234,6 +3522,8 @@ final class IslandHost {
             presence.update(hasTrack: info != nil, isPlaying: playing, now: now)
             if presence.mode == nil { nowPlayingArrivalOrder = nil }
             else if wasInactive || nowPlayingArrivalOrder == nil { nowPlayingArrivalOrder = nextArrival() }
+            syncLyricsForCurrentTrack()
+            updateCompactLyricsContentFlag()
             render()
         case "np-art":   // np-art <n>: fake track playing with generated artwork n (a different n flips it)
             let wasInactive = presence.mode == nil
@@ -3242,6 +3532,8 @@ final class IslandHost {
             nowPlaying.update(.init(info: info, isPlaying: true, bundleID: "com.apple.Music"))
             presence.update(hasTrack: true, isPlaying: true, now: now)
             if wasInactive || nowPlayingArrivalOrder == nil { nowPlayingArrivalOrder = nextArrival() }
+            syncLyricsForCurrentTrack()
+            updateCompactLyricsContentFlag()
             render()
         case "timer":   // timer <remaining_s> [duration_s] [running|paused|firing] [title]
             let rem = Double(arg(1)) ?? 300
@@ -3413,6 +3705,11 @@ final class IslandHost {
     }
 
     private func scroll(_ p: CGPoint, dx: CGFloat, dy: CGFloat) {
+        if case .nowPlaying(.expanded) = shown, nowPlaying.showingLyrics, lyricsEnabled,
+           LyricsExpandedMetrics.viewportFrame.contains(p) {
+            nowPlaying.applyLyricsScroll(deltaY: dy)
+            return
+        }
         if case .mediaExpanded(.av) = shown, let view = avExpandedView {
             func scrollView(_ node: NSView) -> NSScrollView? {
                 if let scroll = node as? NSScrollView { return scroll }
@@ -3498,8 +3795,14 @@ final class IslandHost {
             return ScreenRecordingMetrics.stopButtonFrame(in: view.frame.size).contains(p)
         case .mediaExpanded(.av): return avPanel.hit(p) != nil
         case .nowPlaying(.expanded):
+            if nowPlaying.showingLyrics && lyricsEnabled {
+                return LyricsExpandedMetrics.headerButton(at: p) != nil
+                    || LyricsExpandedMetrics.isArtworkHit(p)
+                    || LyricsExpandedMetrics.lineIndex(at: p, lineFrames: nowPlaying.lyricsLineFrames) != nil
+            }
             return NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration)
                 || NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != nil
+                || (lyricsEnabled && LyricsExpandedMetrics.isLyricsToggleHit(p))
         case .clientExpanded(let id):
             return clientActivity(for: .client(id))?.interactiveRects[.expanded].map {
                 !shouldCollapseExpandedClient(at: p, interactiveRects: $0)
@@ -3634,13 +3937,24 @@ final class IslandHost {
             airDropExpanded = false
             mediaExpanded = nil
             clientExpanded = nil
-            if presence.mode == .expanded && element != .nowPlaying { presence.toggleExpanded() }
+            if presence.mode == .expanded && element != .nowPlaying {
+                clearExpandedNowPlayingLyricsState()
+                presence.toggleExpanded()
+            }
         }
         switch element {
         case .airDrop: airDropExpanded = true
         case let .media(m): mediaExpanded = m
         case let .client(id): clientExpanded = id
-        case .nowPlaying: if presence.mode == .compact { presence.toggleExpanded() }
+        case .nowPlaying:
+            if presence.mode == .compact {
+                if case .nowPlaying(.compact) = shown, shownNowPlayingCompactLyrics, lyricsEnabled {
+                    nowPlaying.setShowingLyrics(true)
+                } else {
+                    nowPlaying.setShowingLyrics(false)
+                }
+                presence.toggleExpanded()
+            }
         }
         if throughInert {
             pendingThrough = true
@@ -3730,7 +4044,13 @@ final class IslandHost {
         if airDropExpanded { airDropExpanded = false; changed = true }
         if mediaExpanded != nil { mediaExpanded = nil; changed = true }
         if clientExpanded != nil { clientExpanded = nil; changed = true }
-        if presence.mode == .expanded { presence.toggleExpanded(); changed = true }
+        if presence.mode == .expanded {
+            if !(nowPlaying.showingLyrics && nowPlaying.lyricsPinned && lyricsEnabled) {
+                nowPlaying.setShowingLyrics(false)
+                presence.toggleExpanded()
+                changed = true
+            }
+        }
         for id in panels.keys {
             if let c = displayController.controller(for: id), c.focusExpanded, case .focus? = c.presentation {
                 displayController.updateController(for: id) { _ = $0.toggleFocusExpansion(now: now) }

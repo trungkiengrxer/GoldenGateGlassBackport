@@ -22,7 +22,7 @@ private func makeTestMetrics() -> CenterHUDDisplayMetrics {
 }
 
 private func keyLineGroupLayer(in panel: IslandPanel) -> CALayer? {
-    panel.contentView?.layer?.sublayers?.first { $0.mask is CAShapeLayer }
+    panel.contentView?.layer?.sublayers?.first { $0.name == "keyLineGroup" }
 }
 
 @main
@@ -250,6 +250,256 @@ struct KeyLineTests {
         check(group?.opacity == 0, "keyline.hiddenDuringEarlyMitosis")
         for _ in 0..<40 { panel.advance(dt: 0.016) }
         check((group?.opacity ?? 0) > 0, "keyline.restoredAfterMitosisMilestone")
+
+        // 8. Native CALayer + kCACornerCurveID1 migration: layer hierarchy, contentsScale, and Metal CARenderer GPU checks.
+        let id1Panel = IslandPanel(displayMetrics: metrics)
+        let rootSubs = id1Panel.contentView?.layer?.sublayers ?? []
+        let primaryBg = rootSubs.first { $0.name == "primaryBackground" }
+        let adjunctBg = rootSubs.first { $0.name == "adjunctBackground" }
+        let campoNeck = rootSubs.first { $0.name == "campoNeck" }
+        let blobContainer = rootSubs.first { $0.name == "blobContainer" }
+        let blobPrimary = blobContainer?.sublayers?.first { $0.name == "blobPrimary" }
+        let blobAdjunct = blobContainer?.sublayers?.first { $0.name == "blobAdjunct" }
+        let blobCampoNeck = blobContainer?.sublayers?.first { $0.name == "blobCampoNeck" }
+        let id1KeyLineGroup = keyLineGroupLayer(in: id1Panel)
+        let keyLineMaskContainer = id1KeyLineGroup?.mask
+        let primaryKeyLineMask = keyLineMaskContainer?.sublayers?.first { $0.name == "primaryKeyLineMask" }
+        let adjunctKeyLineMask = keyLineMaskContainer?.sublayers?.first { $0.name == "adjunctKeyLineMask" }
+        let contentMasks = (id1Panel.contentView?.subviews ?? []).compactMap { $0.layer?.mask }.filter { $0.name == "contentMask" }
+
+        let nativeID1Layers: [CALayer?] = [
+            primaryBg, adjunctBg, blobPrimary, blobAdjunct, primaryKeyLineMask, adjunctKeyLineMask
+        ] + contentMasks.map { Optional($0) }
+        check(contentMasks.count == 2 && nativeID1Layers.allSatisfy { layer in
+            guard let layer else { return false }
+            return type(of: layer) == CALayer.self && !(layer is CAShapeLayer)
+                && layer.cornerCurve == islandCornerCurve
+                && layer.cornerCurve == CALayerCornerCurve(rawValue: "id1")
+        }, "id1.islandPanelUsesNativeCALayersWithID1Curve")
+
+        check(primaryKeyLineMask?.backgroundColor == nil
+              && primaryKeyLineMask?.borderWidth == KeyLine.thickness
+              && primaryKeyLineMask?.borderColor != nil
+              && adjunctKeyLineMask?.isHidden == true,
+              "id1.keyLineMasksUseNativeBorderLayers")
+
+        check(campoNeck is CAShapeLayer && campoNeck?.isHidden == true
+              && blobCampoNeck is CAShapeLayer && blobCampoNeck?.isHidden == true,
+              "id1.campoNeckShapeLayersHiddenAtRest")
+
+        check(primaryBg?.shadowPath == nil && primaryBg?.shadowOpacity == 0
+              && adjunctBg?.shadowPath == nil && adjunctBg?.shadowOpacity == 0,
+              "id1.shadowIdleOpacityZeroAndNoShadowPath")
+
+        // contentsScale initialized to metrics.scale (2.0) and updated when display scale changes to 1.0.
+        let scaledLayers: [CALayer?] = [
+            primaryBg, adjunctBg, campoNeck, blobContainer, blobPrimary, blobAdjunct, blobCampoNeck,
+            keyLineMaskContainer, primaryKeyLineMask, adjunctKeyLineMask
+        ] + contentMasks.map { Optional($0) }
+        check(scaledLayers.allSatisfy { $0?.contentsScale == 2.0 }, "id1.contentsScaleInitializedToMetricsScale")
+        let desc1x = DisplayDescriptor(displayID: 1, frame: CGRect(x: 0, y: 0, width: 1920, height: 1080), scale: 1, millimeters: .zero, isMain: true)
+        let metrics1x = DisplayComponent.displayMetrics(emulate: true, descriptor: desc1x)!
+        id1Panel.updateDisplayMetrics(metrics1x)
+        check(scaledLayers.allSatisfy { $0?.contentsScale == 1.0 }, "id1.contentsScaleUpdatedOnDisplayMetricsChange")
+
+        // Shadow opacity active when expanded, cleared when campoOwnsPrimary.
+        id1Panel.reduceMotion = true
+        let expView = NSView(frame: NSRect(x: 0, y: 0, width: 286, height: 153))
+        id1Panel.show(.expanded(expView, size: CGSize(width: 286, height: 153), type: .standard))
+        id1Panel.advance(dt: 0.016)
+        check((primaryBg?.shadowOpacity ?? 0) > 0.35 && primaryBg?.cornerRadius == 32 && primaryBg?.shadowPath == nil,
+              "id1.expandedShadowAndCornerRadiusActive")
+        id1Panel.setCampoState(.active(frame: id1Panel.geometry.inert.frame, cornerRadius: id1Panel.geometry.inert.cornerRadius))
+        id1Panel.advance(dt: 0.016)
+        check(primaryBg?.shadowOpacity == 0 && adjunctBg?.shadowOpacity == 0,
+              "id1.campoOwnsPrimaryClearsShadowOpacity")
+        id1Panel.close()
+
+        // GPU CARenderer verification of kCACornerCurveID1 profile, KeyLine border mask, ContentLayer sublayerTransform mask, and shadow.
+        if let device = MTLCreateSystemDefaultDevice() {
+            func renderToBGRA(_ root: CALayer, width: Int, height: Int, scale: CGFloat = 1) -> [UInt8] {
+                let pw = Int(CGFloat(width) * scale)
+                let ph = Int(CGFloat(height) * scale)
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm, width: pw, height: ph, mipmapped: false
+                )
+                desc.usage = [.renderTarget, .shaderRead]
+                desc.storageMode = .shared
+                let tex = device.makeTexture(descriptor: desc)!
+                var zeros = [UInt8](repeating: 0, count: pw * ph * 4)
+                tex.replace(region: MTLRegionMake2D(0, 0, pw, ph), mipmapLevel: 0, withBytes: &zeros, bytesPerRow: pw * 4)
+
+                let wrapper = CALayer()
+                wrapper.frame = CGRect(x: 0, y: 0, width: pw, height: ph)
+                root.transform = CATransform3DMakeScale(scale, scale, 1)
+                root.anchorPoint = .zero
+                root.position = .zero
+                wrapper.addSublayer(root)
+
+                let renderer = CARenderer(
+                    mtlTexture: tex,
+                    options: [kCARendererColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!]
+                )
+                renderer.layer = wrapper
+                renderer.bounds = CGRect(x: 0, y: 0, width: pw, height: ph)
+                CATransaction.flush()
+                renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+                renderer.addUpdate(CGRect(x: 0, y: 0, width: pw, height: ph))
+                renderer.render()
+                renderer.endFrame()
+                Thread.sleep(forTimeInterval: 0.04)
+
+                var out = [UInt8](repeating: 0, count: pw * ph * 4)
+                tex.getBytes(&out, bytesPerRow: pw * 4, from: MTLRegionMake2D(0, 0, pw, ph), mipmapLevel: 0)
+                return out
+            }
+            func redAt(_ buf: [UInt8], width: Int, x: Int, y: Int) -> UInt8 {
+                buf[(y * width + x) * 4 + 2]
+            }
+
+            // 8b. ID1 1.20 * r bend span vs .circular (1.0 * r) and .continuous (1.528665 * r).
+            func renderCurve(_ curve: CALayerCornerCurve) -> [UInt8] {
+                let root = CALayer()
+                root.frame = CGRect(x: 0, y: 0, width: 300, height: 300)
+                root.backgroundColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+                let box = CALayer()
+                box.frame = CGRect(x: 50, y: 50, width: 200, height: 200)
+                box.backgroundColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+                box.cornerRadius = 60
+                box.cornerCurve = curve
+                root.addSublayer(box)
+                return renderToBGRA(root, width: 300, height: 300)
+            }
+            let circBuf = renderCurve(.circular)
+            let id1Buf = renderCurve(islandCornerCurve)
+            let contBuf = renderCurve(.continuous)
+            // At x = 50 + 63 (1.05 * r), y = 50: circular is already flat black (0), ID1 is still inset (> 20).
+            // At x = 50 + 81 (1.35 * r), y = 50: ID1 has reached flat black (0), continuous is still inset (> 20).
+            let circAt105 = redAt(circBuf, width: 300, x: 50 + 63, y: 50)
+            let id1At105 = redAt(id1Buf, width: 300, x: 50 + 63, y: 50)
+            let id1At120 = redAt(id1Buf, width: 300, x: 50 + 72, y: 50)
+            let id1At135 = redAt(id1Buf, width: 300, x: 50 + 81, y: 50)
+            let contAt135 = redAt(contBuf, width: 300, x: 50 + 81, y: 50)
+            check(circAt105 == 0 && id1At105 > 20 && id1At120 == 0 && id1At135 == 0 && contAt135 > 20,
+                  "id1.gpuCornerProfileDistinctFromCircularAndContinuous")
+
+            // 8c. KeyLine borderWidth = 2 CALayer mask renders clean 2 pt outset ring with zero center bleed.
+            do {
+                let root = CALayer()
+                root.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+                root.backgroundColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+                let grp = CALayer()
+                grp.frame = root.bounds
+                let fill = CALayer()
+                fill.frame = root.bounds
+                fill.backgroundColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+                grp.addSublayer(fill)
+
+                let maskContainer = CALayer()
+                maskContainer.frame = root.bounds
+                let ring = CALayer()
+                ring.frame = CGRect(x: 50, y: 50, width: 100, height: 100).insetBy(dx: -KeyLine.thickness, dy: -KeyLine.thickness)
+                ring.backgroundColor = nil
+                ring.borderColor = NSColor.white.cgColor
+                ring.borderWidth = KeyLine.thickness
+                ring.cornerRadius = 32 + KeyLine.thickness
+                ring.cornerCurve = islandCornerCurve
+                maskContainer.addSublayer(ring)
+                grp.mask = maskContainer
+                root.addSublayer(grp)
+
+                let buf = renderToBGRA(root, width: 200, height: 200)
+                let leftRingOk = redAt(buf, width: 200, x: 47, y: 100) == 0
+                    && redAt(buf, width: 200, x: 48, y: 100) == 255
+                    && redAt(buf, width: 200, x: 49, y: 100) == 255
+                    && redAt(buf, width: 200, x: 50, y: 100) == 0
+                var maxInterior: UInt8 = 0
+                for y in 70...130 { for x in 70...130 { maxInterior = max(maxInterior, redAt(buf, width: 200, x: x, y: y)) } }
+                check(leftRingOk && maxInterior == 0, "id1.gpuKeyLineBorderMaskCleanRingZeroCenterBleed")
+            }
+
+            // 8d. ContentLayer native CALayer mask under sublayerTransform (hover scale + entry scale) at 1x and 2x.
+            var contentMaskOk = true
+            for scale in [CGFloat(1), CGFloat(2)] {
+                for s in [CGFloat(1.0), CGFloat(1.05), CGFloat(0.7)] {
+                    let root = CALayer()
+                    root.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+                    root.backgroundColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+
+                    let host = CALayer()
+                    host.anchorPoint = .zero
+                    host.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+                    let content = CALayer()
+                    content.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+                    content.backgroundColor = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+                    host.addSublayer(content)
+
+                    let panRect = CGRect(x: 50, y: 60, width: 100, height: 80)
+                    let shownRect = CGRect(x: 47, y: 58, width: 106, height: 84)
+                    let shownR: CGFloat = 24
+                    let offset = CGPoint(x: 2, y: -1)
+                    let d = CGPoint(x: panRect.midX, y: panRect.midY)
+                    let a = CGAffineTransform(translationX: d.x + offset.x, y: d.y + offset.y)
+                        .scaledBy(x: s, y: s)
+                        .translatedBy(x: -d.x, y: -d.y)
+                    host.sublayerTransform = CATransform3DMakeAffineTransform(a)
+
+                    let mask = CALayer()
+                    mask.backgroundColor = NSColor.black.cgColor
+                    mask.cornerCurve = islandCornerCurve
+                    mask.contentsScale = scale
+                    mask.frame = shownRect.applying(a.inverted())
+                    mask.cornerRadius = shownR / abs(s)
+                    host.mask = mask
+                    root.addSublayer(host)
+
+                    let buf = renderToBGRA(root, width: 200, height: 200, scale: scale)
+                    let pw = Int(200 * scale)
+                    var minX = pw, maxX = -1, minY = pw, maxY = -1
+                    for y in 0..<pw {
+                        for x in 0..<pw {
+                            if redAt(buf, width: pw, x: x, y: y) > 128 {
+                                minX = min(minX, x); maxX = max(maxX, x)
+                                minY = min(minY, y); maxY = max(maxY, y)
+                            }
+                        }
+                    }
+                    let gotMinX = Double(minX) / Double(scale), gotMaxX = Double(maxX + 1) / Double(scale)
+                    let gotMinY = Double(minY) / Double(scale), gotMaxY = Double(maxY + 1) / Double(scale)
+                    if !(near(gotMinX, 47, 0.6) && near(gotMaxX, 153, 0.6) && near(gotMinY, 58, 0.6) && near(gotMaxY, 142, 0.6)) {
+                        contentMaskOk = false
+                    }
+                }
+            }
+            check(contentMaskOk, "id1.gpuContentMaskClipsPreciselyUnderSublayerTransform")
+
+            // 8e. Native CALayer ID1 shadow casts smooth rounded drop shadow without clipping.
+            do {
+                let root = CALayer()
+                root.frame = CGRect(x: 0, y: 0, width: 520, height: 480)
+                root.backgroundColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+                let box = CALayer()
+                box.frame = CGRect(x: 117, y: 310, width: 286, height: 153)
+                box.backgroundColor = NSColor.black.cgColor
+                box.cornerRadius = 32
+                box.cornerCurve = islandCornerCurve
+                box.shadowColor = NSColor.black.cgColor
+                box.shadowOpacity = 0.4
+                box.shadowRadius = 16.6667
+                box.shadowOffset = CGSize(width: 0, height: -10.6667)
+                if box.responds(to: NSSelectorFromString("setShadowPathIsBounds:")) {
+                    box.setValue(true, forKey: "shadowPathIsBounds")
+                }
+                root.addSublayer(box)
+                let buf = renderToBGRA(root, width: 520, height: 480)
+                let pNear = redAt(buf, width: 520, x: 260, y: 309)
+                let pMid = redAt(buf, width: 520, x: 260, y: 290)
+                let pFar = redAt(buf, width: 520, x: 260, y: 240)
+                let pCornerOutside = redAt(buf, width: 520, x: 119, y: 461)
+                check(pNear < pMid && pMid < pFar && pFar >= 253 && pCornerOutside > 220,
+                      "id1.gpuNativeShadowSmoothRoundedFalloff")
+            }
+        }
 
         if failures > 0 { exit(1) }
         print("all KeyLine tests passed")

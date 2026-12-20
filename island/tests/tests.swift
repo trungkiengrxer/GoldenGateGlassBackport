@@ -2,6 +2,7 @@
 // Expected values are computed by hand from docs/RE-27-CENTERHUD.md section 4 (27.3 26C5047e).
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 var failures = 0
 func expect(_ c: Bool, _ name: String) { print(c ? "OK   \(name)" : "FAIL \(name)"); if !c { failures += 1 } }
@@ -104,20 +105,20 @@ func near(_ a: Double, _ b: Double, _ eps: Double = 0.001) -> Bool { abs(a - b) 
         expect(stride(from: 0.0, to: 1.2 * r, by: 0.5).allSatisfy { near(cornerInset(cornerInset($0, radius: r), radius: r), $0, 0.01 * r) },
                "insetSymmetric")
 
+        expect(islandCornerCurve == CALayerCornerCurve(rawValue: "id1"), "islandCornerCurveIsID1")
         let pill = IslandShape(frame: CGRect(x: 0, y: 0, width: 127, height: 34), cornerRadius: 17)
         let p = islandPath(pill)
         expect(pill.frame.insetBy(dx: -0.01, dy: -0.01).contains(p.boundingBoxOfPath)
                && p.contains(CGPoint(x: 63.5, y: 17)) && p.contains(CGPoint(x: 1, y: 17)) && !p.contains(CGPoint(x: 0.5, y: 0.5)),
                "pillPathInsideFrame")
-        // Apple's PROLED image (AirDrop island) fits a circular corner (error 0.24) far better than the case 3 profile
-        // (2.32): the outline is circular. Just outside / inside the corner circle on the diagonal:
+        // islandPath(_:) is the circular rounded-rect hit-testing/bounds path; rendered outlines use native CALayer +
+        // islandCornerCurve (kCACornerCurveID1, 1.20 * r bend span, verified on GPU in keyline-tests).
         expect(!p.contains(CGPoint(x: 17 - 17 * 0.7071 - 0.4, y: 17 + 17 * 0.7071 + 0.4))
                && p.contains(CGPoint(x: 17 - 17 * 0.7071 + 0.4, y: 17 + 17 * 0.7071 - 0.4)), "outlineCircular")
         let wide = IslandShape(frame: CGRect(x: 0, y: 0, width: 250, height: 84), cornerRadius: 42)
         expect(near(p.boundingBoxOfPath.width, 127, 0.01) && near(islandPath(wide).boundingBoxOfPath.width, 250, 0.01),
                "pillPathTouchesEdges")
-        // QuartzCore 27.3 +[CALayer cornerCurveExpansionFactor:]: 1.528665 for continuous, 1.0 for ID0/ID1 (case 3):
-        // the corner ends at r along each edge, so tallRect (166 wide, r 71.333) keeps a flat top in the middle.
+        // Circular hit-test path ends at r along each edge, so tallRect (166 wide, r 71.333) keeps a flat top in the middle.
         let tall = IslandShape(frame: CGRect(x: 0, y: 0, width: 166, height: 300), cornerRadius: 71.333)
         let t = islandPath(tall)
         expect(t.contains(CGPoint(x: 72.5, y: 299.9)) && t.contains(CGPoint(x: 93.5, y: 299.9))
