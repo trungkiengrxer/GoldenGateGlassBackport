@@ -201,15 +201,13 @@ private var debugBuffer = [CChar]()
 
 let ggTrace = ProcessInfo.processInfo.environment["GG_TRACE"] != nil
 
-/// Replaces the `_Glass.regular` that DesignLibrary calls: 27 builds MacGlassButton glass with
-/// `_Glass.interactive(state != .disabled)`, 26.6 does not. Called from DesignLibrary's GOT slot, so the `_Glass.regular`
-/// inside goes through this dylib's GOT, no recursion. ABI: static getter of a resilient struct = swiftcc function with no
-/// arguments, indirect return.
-/// Simplification: the disabled state is unknown here, so disabled buttons bounce too (27 does not); fixing it needs a patch of
-/// the MacGlassButton body.
-@_silgen_name("gg_glass_regular") public func ggGlassRegular() -> _Glass { _Glass.regular.interactive(true) }
+/// Helpers invoked by the caller-gated x86_64 GOT trampolines in FlexGlassButton.m when DesignLibrary's
+/// MacGlassButton.glass requests `_Glass.regular` or `_Glass.clear` for a non-disabled button (`interactionState != 1`).
+/// Called from this dylib's GOT, so `_Glass.regular` / `.interactive(true)` never recurse.
+@_silgen_name("gg_glass_regular_interactive") public func ggGlassRegularInteractive() -> _Glass { _Glass.regular.interactive(true) }
+@_silgen_name("gg_glass_consume_interactive") public func ggGlassConsumeInteractive(_ base: UnsafeMutablePointer<_Glass>) -> _Glass { base.move().interactive(true) }
 
-@_silgen_name("gg_patch_got") func ggPatchGOT(_ image: UnsafePointer<CChar>, _ target: UnsafeMutableRawPointer?, _ repl: UnsafeMutableRawPointer?) -> Int32
+@_silgen_name("gg_flex_glass_button_install") func ggFlexGlassButtonInstall(_ glassSize: Int, _ glassAlignment: Int) -> Bool
 @_silgen_name("gg_setting_c") func ggSettingC(_ key: UnsafePointer<CChar>) -> Bool
 
 private var flexInstalled = false
@@ -273,11 +271,6 @@ private func flexChecks() -> Bool {
     ggLog("flex: definition .appKit = \(cur.map { String(describing: $0) } ?? "nil")")
     ggFeatureLog("flex", true, "checks passed")
     guard ggSettingC("GGApp.flexGlassButton") else { ggFeatureLog("flexGlassButton", false, "disabled in settings"); return }
-    guard ggCheckSPI("flexGlassButton", "_GlassV7regular"), ggCheckSPI("flexGlassButton", "_GlassV11interactive") else { return }
-    let target = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI6_GlassV7regularACvgZ")
-    let repl = dlsym(UnsafeMutableRawPointer(bitPattern: -3), "gg_glass_regular")
-    let n = ggPatchGOT("/DesignLibrary", target, repl)
-    ggLog("flex: patched \(n) DesignLibrary GOT slots for _Glass.regular")
-    ggFeatureLog("flexGlassButton", target != nil && repl != nil && n >= 0, "missing symbol or shared GOT slot")
-    if ggTrace { print("TRACE patched GOT \(n)") }
+    let ok = ggFlexGlassButtonInstall(MemoryLayout<_Glass>.size, MemoryLayout<_Glass>.alignment)
+    if ggTrace { print("TRACE patched GOT \(ok ? 2 : 0)") }
 }

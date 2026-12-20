@@ -61,9 +61,13 @@ $tool set menuGlass off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.me
 $tool set menuIcons off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuIcons 2>/dev/null)" = 0 ] && ok "set menuIcons off" || bad "set menuIcons off"
 $tool set menuIcons on >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.menuIcons 2>/dev/null)" = 1 ] && ok "set menuIcons on" || bad "set menuIcons on"
 $tool set spotlightCampo off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.spotlightCampo 2>/dev/null)" = 0 ] && ok "set spotlightCampo off" || bad "set spotlightCampo off"
+for key in controlLens alertGlow servicesRollover toolbarConfigGlass notificationGlassButtons spotlightDock fastControlCenter systemUI island legibility appRecipes; do
+    $tool set $key off >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.$key 2>/dev/null)" = 0 ] && ok "set $key off" || bad "set $key off"
+    $tool set $key on >/dev/null 2>&1 && [ "$(defaults read $GG_PREFS GGApp.$key 2>/dev/null)" = 1 ] && ok "set $key on" || bad "set $key on"
+done
 $tool set abc on >/dev/null 2>&1 && bad "set with an unknown key must fail" || ok "set with an unknown key fails"
 print "test log line" > $t/home/Library/Logs/GoldenGate/ggapp.log
-out=$($tool status 2>&1); print -r -- "$out" | grep -q "test log line" && print -r -- "$out" | grep -q "GGApp.pocket" && ok "status prints settings and log" || bad "status"
+out=$($tool status 2>&1); print -r -- "$out" | grep -q "test log line" && print -r -- "$out" | grep -q "GGApp.pocket" && print -r -- "$out" | grep -q "GGApp.controlLens" && print -r -- "$out" | grep -q "GGLegibility.dylib: present" && ok "status prints settings, dylibs and log" || bad "status"
 $tool xyz >/dev/null 2>&1 && bad "unknown command must fail" || ok "unknown command fails"
 rm -rf $t
 [ $fail -eq 0 ] && print "TOTAL: all passed" || print "TOTAL: some failed"

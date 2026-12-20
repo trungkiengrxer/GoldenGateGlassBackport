@@ -9,6 +9,8 @@
 - (BOOL)_hasActionImage;
 - (NSInteger)preferredImageVisibility;
 - (void)setPreferredImageVisibility:(NSInteger)value;
+- (NSInteger)_imageVisibility;
+- (void)_setImageVisibility:(NSInteger)value;
 @end
 
 @interface TestMenuOwner : NSObject
@@ -73,10 +75,21 @@ int main(void) {
         BOOL installed = [copy respondsToSelector:@selector(preferredImageVisibility)];
         if (getenv("MENU_ICONS_OFF")) {
             check(!installed, "disabled feature does not add visibility API");
+            check(![copy respondsToSelector:@selector(_imageVisibility)]
+                  && ![copy respondsToSelector:@selector(_setImageVisibility:)],
+                  "disabled feature does not add Catalyst private visibility aliases");
             check(copy._applicableImage != nil, "disabled feature keeps native command images");
             check(copy.image == printer, "disabled feature preserves model image");
         } else {
             check(installed, "default-on feature installs visibility API");
+            check([copy respondsToSelector:@selector(_imageVisibility)]
+                  && [copy respondsToSelector:@selector(_setImageVisibility:)],
+                  "default-on feature installs Catalyst private visibility aliases");
+            Method aliasGet = class_getInstanceMethod(NSMenuItem.class, @selector(_imageVisibility));
+            Method aliasSet = class_getInstanceMethod(NSMenuItem.class, @selector(_setImageVisibility:));
+            check(aliasGet && strcmp(method_getTypeEncoding(aliasGet), "q16@0:8") == 0
+                  && aliasSet && strcmp(method_getTypeEncoding(aliasSet), "v24@0:8q16") == 0,
+                  "Catalyst private visibility aliases match AppKit 27.3 method encodings");
             NSImage *(*policy)(NSMenuItem *, BOOL, BOOL, BOOL, BOOL) = dlsym(RTLD_DEFAULT, "gg_menu_image_for_item");
             check(policy != NULL, "shared policy is available to the presentation hook");
             if (!installed || !policy) return 1;
@@ -105,6 +118,7 @@ int main(void) {
             AlwaysVisibleItem *overridden = [[AlwaysVisibleItem alloc] initWithTitle:@"Override" action:@selector(copy:) keyEquivalent:@""];
             [overridden _setActionImage:printer];
             check(policy(overridden, NO, NO, NO, NO) == printer, "subclass visibility getter is respected");
+            check([overridden _imageVisibility] == 1, "_imageVisibility forwards to preferredImageVisibility");
             check(print._applicableImage == printer, "Print symbol/action exception remains visible");
             check(copy._applicableImage == nil, "ordinary command image is hidden");
             check(copy.image == printer, "filter never clears public image");
@@ -125,6 +139,21 @@ int main(void) {
             print.preferredImageVisibility = 2;
             check(print._applicableImage == nil, "explicit never precedes symbol exception");
             print.preferredImageVisibility = 0;
+
+            [copy _setImageVisibility:0];
+            check(copy.preferredImageVisibility == 0 && [copy _imageVisibility] == 0
+                  && copy._applicableImage == nil,
+                  "_setImageVisibility:0 resets preferredImageVisibility and hides command image");
+            [copy _setImageVisibility:1];
+            check(copy.preferredImageVisibility == 1 && [copy _imageVisibility] == 1
+                  && copy._applicableImage == printer,
+                  "_setImageVisibility:1 forwards to setPreferredImageVisibility: and reveals command image");
+            [print _setImageVisibility:2];
+            check(print.preferredImageVisibility == 2 && [print _imageVisibility] == 2
+                  && print._applicableImage == nil,
+                  "_setImageVisibility:2 hides symbol-exception image");
+            [print _setImageVisibility:0];
+            [copy _setImageVisibility:0];
 
             TestMenu *menu = [[TestMenu alloc] initWithTitle:@"Test"];
             TestMenuOwner *owner = [TestMenuOwner new];
@@ -172,6 +201,11 @@ int main(void) {
                   "visibility change invalidates the menu image");
             changing.preferredImageVisibility = 2;
             check(menu.imageNotifications == 1, "unchanged visibility does not notify again");
+            [changing _setImageVisibility:1];
+            check(menu.imageNotifications == 2 && changing._applicableImage == ordinary,
+                  "_setImageVisibility: change invalidates the menu image");
+            [changing _setImageVisibility:1];
+            check(menu.imageNotifications == 2, "unchanged _setImageVisibility: does not notify again");
             [menu removeItem:changing];
             NSMenuItem *reclassified = item(@"Reclassified", @"copy:", ordinary, YES);
             [menu addItem:reclassified];

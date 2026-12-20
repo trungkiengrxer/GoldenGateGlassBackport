@@ -22,6 +22,10 @@ static NSInteger preferredVisibility(id item, SEL selector) {
     return [objc_getAssociatedObject(item, &visibilityKey) integerValue];
 }
 
+static NSInteger legacyImageVisibility(NSMenuItem *item, SEL selector) {
+    return ((NSInteger (*)(id, SEL))objc_msgSend)(item, sel_registerName("preferredImageVisibility"));
+}
+
 static BOOL alwaysVisibleSymbol(NSMenuItem *item, NSImage *image) {
     if (!item.action) return NO;
     NSString *name = ((id (*)(id, SEL))objc_msgSend)(image, sel_registerName("_symbolName"));
@@ -114,6 +118,10 @@ static void setPreferredVisibility(NSMenuItem *item, SEL selector, NSInteger val
     NSImage *oldImage = applicableImage(item, NULL);
     objc_setAssociatedObject(item, &visibilityKey, @(value), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     notifyImageChange(item, oldImage, applicableImage(item, NULL));
+}
+
+static void setLegacyImageVisibility(NSMenuItem *item, SEL selector, NSInteger value) {
+    ((void (*)(id, SEL, NSInteger))objc_msgSend)(item, sel_registerName("setPreferredImageVisibility:"), value);
 }
 
 static NSInteger popupVisibility(NSPopUpButtonCell *cell, SEL selector, NSMenuItem *item) {
@@ -224,6 +232,7 @@ void gg_menu_icons_install(void) {
         || !ggCheckMethod(feature, "NSImage", "_symbolName", "@16@0:8", NO)
         || !ggCheckSymbol(feature, "dyld_program_sdk_at_least")) return;
     SEL getter = sel_registerName("preferredImageVisibility"), setter = sel_registerName("setPreferredImageVisibility:");
+    SEL legacyGetter = sel_registerName("_imageVisibility"), legacySetter = sel_registerName("_setImageVisibility:");
     SEL popup = sel_registerName("defaultMenuItemImageVisibility:");
     if (class_getInstanceMethod(cls, getter) || class_getInstanceMethod(cls, setter)
         || class_getInstanceMethod(NSPopUpButtonCell.class, popup)) {
@@ -241,6 +250,8 @@ void gg_menu_icons_install(void) {
     legacySwiftUIItem = NSClassFromString(@"_TtC7SwiftUI15SwiftUIMenuItem");
     BOOL ok = class_addMethod(cls, getter, (IMP)preferredVisibility, "q16@0:8")
         && class_addMethod(cls, setter, (IMP)setPreferredVisibility, "v24@0:8q16")
+        && (class_getInstanceMethod(cls, legacyGetter) || class_addMethod(cls, legacyGetter, (IMP)legacyImageVisibility, "q16@0:8"))
+        && (class_getInstanceMethod(cls, legacySetter) || class_addMethod(cls, legacySetter, (IMP)setLegacyImageVisibility, "v24@0:8q16"))
         && class_addMethod(NSPopUpButtonCell.class, popup, (IMP)popupVisibility, "q24@0:8@16");
     if (ok) ok = ggSwizzle(cls, sel_registerName("_setImage:name:imageType:resettingSize:"), (IMP)setImage, &originalSetImage)
         && ggSwizzle(cls, @selector(initWithCoder:), (IMP)decodeImage, &originalDecode)
