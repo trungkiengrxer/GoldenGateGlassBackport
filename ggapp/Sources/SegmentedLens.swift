@@ -189,12 +189,14 @@ struct GGSegmentedLensModel {
 
     mutating func endPress(target endRect: CGRect) {
         let curMidX = Double(restingFrame.midX)
+        let prevTx = dragTranslation
         let wasDragging = dragging
         pressed = false
         dragging = false
         dragTranslation = 0
         if wasDragging {
-            centerX = GGSpring(value: curMidX, velocity: 0)
+            let clamped = abs(curMidX - (centerX.value + prevTx)) > 0.01
+            centerX = GGSpring(value: curMidX, velocity: clamped ? 0 : centerX.velocity)
         }
         targetCenterX = Double(endRect.midX)
         targetWidth = Double(endRect.width)
@@ -211,26 +213,38 @@ struct GGSegmentedLensModel {
     }
 
     /// Advances all springs by `dt`. Returns true once completely settled at rest.
-    mutating func step(dt: Double, allowLens: Bool, canSettle: Bool = true) -> Bool {
+    mutating func step(dt: Double, allowLens: Bool, canSettle: Bool = true,
+                       stepSlide: Bool = true, stepLift: Bool = true,
+                       beforeSubstep: ((inout GGSegmentedLensModel, Double) -> Void)? = nil) -> Bool {
         // Catch up to the compositor after a synchronous tab reload, bounded to one spring tail.
         var h = min(dt, dragging ? 0.1 : 0.5)
+        var elapsed = 0.0
         let frame = 1.0 / 60
         while h > frame {
-            if advance(frame, allowLens: allowLens, canSettle: canSettle) { return true }
+            elapsed += frame
+            beforeSubstep?(&self, elapsed)
+            if advance(frame, allowLens: allowLens, canSettle: canSettle, stepSlide: stepSlide, stepLift: stepLift) { return true }
             h -= frame
         }
-        return advance(h, allowLens: allowLens, canSettle: canSettle)
+        elapsed += h
+        beforeSubstep?(&self, elapsed)
+        return advance(h, allowLens: allowLens, canSettle: canSettle, stepSlide: stepSlide, stepLift: stepLift)
     }
 
-    private mutating func advance(_ h: Double, allowLens: Bool, canSettle: Bool) -> Bool {
+    private mutating func advance(_ h: Double, allowLens: Bool, canSettle: Bool,
+                                  stepSlide: Bool, stepLift: Bool) -> Bool {
         // 26C5047e 0x196131708: activeSegmentIndex always animates with spring(response: 0.35, dampingFraction: 1.0).
-        centerX.step(to: targetCenterX, response: GGSegmentedLensParams.slideResponse, damping: GGSegmentedLensParams.slideDamping, dt: h)
-        width.step(to: targetWidth, response: GGSegmentedLensParams.slideResponse, damping: GGSegmentedLensParams.slideDamping, dt: h)
+        if stepSlide {
+            centerX.step(to: targetCenterX, response: GGSegmentedLensParams.slideResponse, damping: GGSegmentedLensParams.slideDamping, dt: h)
+            width.step(to: targetWidth, response: GGSegmentedLensParams.slideResponse, damping: GGSegmentedLensParams.slideDamping, dt: h)
+        }
 
         allowsLens = allowLens
         // 26C5047e 0x1961317b0: isLensing animates lift, scale, and opacities with spring(response: 0.25, dampingFraction: 1.0).
-        lift.step(to: pressed && allowLens ? 1 : 0, response: GGSegmentedLensParams.liftResponse,
-                  damping: GGSegmentedLensParams.liftDamping, dt: h)
+        if stepLift {
+            lift.step(to: pressed && allowLens ? 1 : 0, response: GGSegmentedLensParams.liftResponse,
+                      damping: GGSegmentedLensParams.liftDamping, dt: h)
+        }
         if lensOpacity > 0 {
             let rf = restingFrame
             flex.step(center: CGPoint(x: rf.midX, y: rf.midY), size: rf.size,
@@ -301,7 +315,7 @@ private final class GGSegmentedPillView: NSView {
 // Additive compositor spring matching GGSegmentedLensParams.slideResponse / slideDamping (critically damped).
 // Shared across lensView, pillLayer, and label portals so all layers stay in exact phase even when
 // SwiftUI recreates CGDrawingLayers mid-flight or the main thread blocks on synchronous tab work.
-private struct GGActiveSlide {
+struct GGActiveSlide {
     let toX: Double
     let d0: Double
     let v0: Double
@@ -313,15 +327,30 @@ private struct GGActiveSlide {
 
     static let omega = 2 * Double.pi / GGSegmentedLensParams.slideResponse
 
-    static func make(fromX: Double, toX: Double, velocity: Double, fromW: Double, toW: Double, widthVelocity: Double, beginTime: CFTimeInterval) -> GGActiveSlide? {
-        let d0 = fromX - toX
-        guard abs(d0) > 1 else { return nil }
+    private static func settlingDuration(d0: Double, v0: Double) -> CFTimeInterval {
+        let safeD: Double
+        if abs(d0) >= 1e-3 {
+            safeD = d0
+        } else if abs(v0) >= 0.5 {
+            safeD = v0 > 0 ? -1e-3 : 1e-3
+        } else {
+            return 0
+        }
         let probe = CASpringAnimation(keyPath: "position.x")
         probe.mass = 1
         probe.stiffness = omega * omega
         probe.damping = 2 * omega * GGSegmentedLensParams.slideDamping
-        probe.initialVelocity = velocity / (-d0)
-        return GGActiveSlide(toX: toX, d0: d0, v0: velocity, fromW: fromW, toW: toW, vw0: widthVelocity, beginTime: beginTime, duration: probe.settlingDuration)
+        probe.initialVelocity = v0 / (-safeD)
+        return probe.settlingDuration
+    }
+
+    static func make(fromX: Double, toX: Double, velocity: Double, fromW: Double, toW: Double, widthVelocity: Double, beginTime: CFTimeInterval) -> GGActiveSlide? {
+        let d0 = fromX - toX
+        let dw0 = fromW - toW
+        guard abs(d0) > 1 || abs(velocity) > 2.5 || abs(dw0) > 1 || abs(widthVelocity) > 2.5 else { return nil }
+        let dur = max(settlingDuration(d0: d0, v0: velocity), settlingDuration(d0: dw0, v0: widthVelocity))
+        guard dur > 0 else { return nil }
+        return GGActiveSlide(toX: toX, d0: d0, v0: velocity, fromW: fromW, toW: toW, vw0: widthVelocity, beginTime: beginTime, duration: dur)
     }
 
     func offset(at now: CFTimeInterval) -> Double {
@@ -354,7 +383,7 @@ private struct GGActiveSlide {
         return exp(-Self.omega * dt) * (vw0 - Self.omega * (vw0 + Self.omega * dw0) * dt)
     }
 
-    func animation(inverted: Bool = false, anchorOffsetFactor: Double = 0) -> CASpringAnimation? {
+    func animation(anchorOffsetFactor: Double = 0) -> CASpringAnimation? {
         let dw0 = fromW - toW
         let d0Adj = d0 - anchorOffsetFactor * dw0
         let v0Adj = v0 - anchorOffsetFactor * vw0
@@ -371,7 +400,7 @@ private struct GGActiveSlide {
         spring.mass = 1
         spring.stiffness = Self.omega * Self.omega
         spring.damping = 2 * Self.omega * GGSegmentedLensParams.slideDamping
-        spring.fromValue = inverted ? -safeD0 : safeD0
+        spring.fromValue = safeD0
         spring.toValue = 0
         spring.initialVelocity = v0Adj / (-safeD0)
         spring.duration = anchorOffsetFactor == 0 ? duration : max(duration, spring.settlingDuration)
@@ -382,10 +411,21 @@ private struct GGActiveSlide {
 
     func scaleXAnimation(nativeWidth: Double) -> CASpringAnimation? {
         guard nativeWidth > 1 else { return nil }
-        let scaleFrom = fromW / nativeWidth
+        let rawFrom = fromW / nativeWidth
         let scaleTo = toW / nativeWidth
-        let delta = scaleTo - scaleFrom
-        guard abs(delta) > 0.01 else { return nil }
+        let rawDelta = scaleTo - rawFrom
+        let vScale = vw0 / nativeWidth
+        let scaleFrom: Double
+        let delta: Double
+        if abs(rawDelta) >= 1e-3 {
+            scaleFrom = rawFrom
+            delta = rawDelta
+        } else if abs(vScale) >= 0.01 {
+            delta = vScale > 0 ? 1e-3 : -1e-3
+            scaleFrom = scaleTo - delta
+        } else {
+            return nil
+        }
         let spring = CASpringAnimation(keyPath: "transform.scale.x")
         spring.isAdditive = false
         spring.mass = 1
@@ -393,7 +433,7 @@ private struct GGActiveSlide {
         spring.damping = 2 * Self.omega * GGSegmentedLensParams.slideDamping
         spring.fromValue = scaleFrom
         spring.toValue = scaleTo
-        spring.initialVelocity = (vw0 / nativeWidth) / delta
+        spring.initialVelocity = vScale / delta
         spring.duration = max(duration, spring.settlingDuration)
         spring.beginTime = beginTime
         spring.fillMode = .both
@@ -405,7 +445,7 @@ private struct GGActiveSlide {
 // Bidirectional additive compositor spring matching GGSegmentedLensParams.liftResponse / liftDamping (0.25 / 1.0).
 // Runs glass-lens / resting-pill opacity crossfade on WindowServer across both press (0 -> 1) and release (lift -> 0),
 // so the pill never disappears at t=0 or stalls across synchronous app tab-reload blocks.
-private struct GGActiveLift {
+struct GGActiveLift {
     let to: Double
     let d0: Double
     let v0: Double
@@ -623,7 +663,10 @@ final class GGSegmentedLensOverlay: NSView {
     }
 
     private func findNativePillHost() -> NSView? {
-        findNativePillHosts().first
+        findNativePillHosts().first { h in
+            guard let l = h.layer else { return false }
+            return !leafPillLayers(in: l).isEmpty
+        }
     }
 
     private func leafPillLayers(in layer: CALayer) -> [CALayer] {
@@ -809,7 +852,7 @@ final class GGSegmentedLensOverlay: NSView {
             // Pressed-segment highlight
             if sl.bounds.width > 4 && sl.bounds.width <= maxW {
                 suppressNativeLayer(sl)
-            } else if model.allowsLens && sl.bounds.width <= 2 && sl.bounds.height > 4 {
+            } else if model.allowsLens && (model.pressed || model.lift.value > 0 || activeLift != nil) && sl.bounds.width <= 2 && sl.bounds.height > 4 {
                 // 26C5047e 0x1960c3e90..3fe8: lensing controls remove 1pt vertical dividers.
                 suppressNativeLayer(sl)
             }
@@ -871,7 +914,10 @@ final class GGSegmentedLensOverlay: NSView {
             guard let l = h.layer else { return false }
             return leafPillLayers(in: l).contains { abs(nativeFaceMidX($0, in: ctrlLayer) - model.targetCenterX) < 12 }
         } : nil
-        let chosenHost = destHost ?? targets.first
+        let chosenHost = destHost ?? targets.first { h in
+            guard let l = h.layer else { return false }
+            return !leafPillLayers(in: l).isEmpty
+        } ?? targets.first
         let destCenterX = model.dragging ? Double(rf.midX) : model.targetCenterX
         let destWidth = model.dragging ? Double(rf.width) : model.targetWidth
 
@@ -937,8 +983,8 @@ final class GGSegmentedLensOverlay: NSView {
                 } else {
                     face.removeAnimation(forKey: "gg.segmentSlide")
                     face.removeAnimation(forKey: "gg.segmentScaleX")
-                    let scaleX = nativeW > 1 ? destWidth / nativeW : 1.0
-                    let shiftX = destCenterX - nativeMidX - (scaleX - 1.0) * anchorOx
+                    let scaleX = nativeW > 1 ? Double(rf.width) / nativeW : 1.0
+                    let shiftX = Double(rf.midX) - nativeMidX - (scaleX - 1.0) * anchorOx
                     if abs(scaleX - 1.0) > 0.005 || abs(shiftX) > 0.01 {
                         face.transform = CATransform3DConcat(
                             CATransform3DMakeScale(scaleX, 1, 1),
@@ -1019,17 +1065,26 @@ final class GGSegmentedLensOverlay: NSView {
     func prepareRelease(at point: NSPoint) {
         guard model.pressed, let control else { return }
         let now = layerNow()
+        let hadActiveSlide = (activeSlide != nil)
         syncSlide(now: now)
         syncLift(now: now)
+        if !hadActiveSlide && lastTick > 0 {
+            let nowWall = CACurrentMediaTime()
+            if nowWall > lastTick {
+                _ = model.step(dt: min(nowWall - lastTick, 0.1), allowLens: model.allowsLens, canSettle: false, stepSlide: true, stepLift: false)
+                lastTick = nowWall
+            }
+        }
         if model.dragging,
-           control.bounds.insetBy(dx: -16, dy: -16).contains(point),
+           control.bounds.contains(point),
            let idx = segmentIndex(atX: point.x),
            control.isEnabled(forSegment: idx),
            let rect = pillRect(for: idx) {
             let curMidX = Double(model.restingFrame.midX)
+            let clamped = abs(curMidX - (model.centerX.value + model.dragTranslation)) > 0.01
             model.dragging = false
             model.dragTranslation = 0
-            model.centerX = GGSpring(value: curMidX, velocity: 0)
+            model.centerX = GGSpring(value: curMidX, velocity: clamped ? 0 : model.centerX.velocity)
             model.targetCenterX = Double(rect.midX)
             model.targetWidth = Double(rect.width)
         }
@@ -1047,8 +1102,16 @@ final class GGSegmentedLensOverlay: NSView {
 
     func endPress(finalSegment: Int, releasedAt: CFTimeInterval = CACurrentMediaTime()) {
         guard model.pressed else { return }
+        if let control {
+            // Ensure SwiftUI has moved LiftPortalEffect to finalSegment and measured insets (e.g. originSegment == -1)
+            // before computing endRect, trackBounds, or attaching landing transforms/animations.
+            control.layoutSubtreeIfNeeded()
+            if !measuredStyle { sampleNativePillStyle() }
+            model.allowsLens = shouldAllowLens(control)
+        }
         if let control, let endRect = pillRect(for: finalSegment) {
             let now = layerNow()
+            let hadActiveSlide = (activeSlide != nil)
             let hadActiveLift = (activeLift != nil)
             let wasDescending = (activeLift?.to == 0.0)
             syncSlide(now: now)
@@ -1060,22 +1123,23 @@ final class GGSegmentedLensOverlay: NSView {
                 clearLiftAnimations()
                 activeLift = nil
             }
-            if !hadActiveLift {
-                // Cap pre-release catch-up so a starved press never blooms late right on mouse-up.
-                if lastTick > 0 && releasedAt > lastTick {
-                    let preDt = min(releasedAt - lastTick, 1.0 / 30.0)
-                    _ = model.step(dt: preDt, allowLens: model.allowsLens)
-                    lastTick = releasedAt
-                }
+            var advanced = false
+            if !hadActiveSlide && lastTick > 0 && releasedAt > lastTick {
+                _ = model.step(dt: min(releasedAt - lastTick, 0.1), allowLens: model.allowsLens, canSettle: false, stepSlide: true, stepLift: false)
+                advanced = true
             }
+            if !hadActiveLift && lastTick > 0 && releasedAt > lastTick {
+                // Cap pre-release catch-up so a starved press never blooms late right on mouse-up.
+                _ = model.step(dt: min(releasedAt - lastTick, 1.0 / 30.0), allowLens: model.allowsLens, canSettle: false, stepSlide: false, stepLift: true)
+                advanced = true
+            }
+            if advanced { lastTick = releasedAt }
             model.endPress(target: endRect)
             if !wasDescending && model.allowsLens,
                let liftAnim = GGActiveLift.make(from: model.lift.value, to: 0.0, velocity: model.lift.velocity, beginTime: now) {
                 activeLift = liftAnim
                 attachLiftAnimations(liftAnim)
             }
-            // Ensure SwiftUI has moved LiftPortalEffect to finalSegment before re-attaching landing transforms/animations.
-            control.layoutSubtreeIfNeeded()
             lastTick = CACurrentMediaTime()
             let done = !model.pressed && !model.dragging && model.dragTranslation == 0
                 && abs(model.centerX.value - model.targetCenterX) < 0.20 && abs(model.centerX.velocity) < 2.5
@@ -1104,10 +1168,10 @@ final class GGSegmentedLensOverlay: NSView {
         syncLift(now: preNow)
         clearLiftAnimations()
         activeLift = nil
-        control.layoutSubtreeIfNeeded()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         clearNativeLandingStateInTransaction()
         CATransaction.commit()
+        control.layoutSubtreeIfNeeded()
         sampleNativePillStyle()
         guard let startRect = pillRect(for: oldIndex), let endRect = pillRect(for: newIndex) else { return }
         ensurePillViewBelowHost()
@@ -1159,21 +1223,43 @@ final class GGSegmentedLensOverlay: NSView {
         lastTick = now
 
         let lNow = layerNow()
-        syncSlide(now: lNow)
-        syncLift(now: lNow)
+        let slideBefore = activeSlide
+        let liftBefore = activeLift
+        let hTotal = min(dt, model.dragging ? 0.1 : 0.5)
+        let tStart = lNow - hTotal
+        let slideStillRunning = slideBefore.map { lNow < $0.beginTime + $0.duration } ?? false
+        let liftStillRunning = liftBefore.map {
+            lNow < $0.beginTime + $0.duration
+                && !(abs($0.value(at: lNow) - $0.to) < 0.008 && abs($0.velocity(at: lNow)) < 0.10)
+        } ?? false
         let allowLens = lensView != nil && shouldAllowLens(control)
-        // Do not double-integrate springs owned by active compositor animations across main-thread stalls,
-        // and never settle/reset until both compositor animations complete.
-        let syncedX = activeSlide != nil ? model.centerX : nil
-        let syncedW = activeSlide != nil ? model.width : nil
-        let syncedLift = activeLift != nil ? model.lift : nil
-        let settled = model.step(dt: dt, allowLens: allowLens, canSettle: activeLift == nil && activeSlide == nil)
-        if let syncedX { model.centerX = syncedX }
-        if let syncedW { model.width = syncedW }
-        if let syncedLift { model.lift = syncedLift }
+        // Sample compositor-owned springs analytically at each substep so GGSegmentFlex never
+        // double-steps or collapses a stall into a single constant-position impulse.
+        let settled = model.step(
+            dt: dt,
+            allowLens: allowLens,
+            canSettle: !slideStillRunning && !liftStillRunning,
+            stepSlide: slideBefore == nil,
+            stepLift: liftBefore == nil,
+            beforeSubstep: (slideBefore != nil || liftBefore != nil) ? { m, elapsed in
+                let t = tStart + elapsed
+                if let slideBefore {
+                    m.centerX.value = slideBefore.toX + slideBefore.offset(at: t)
+                    m.centerX.velocity = slideBefore.velocity(at: t)
+                    m.width.value = slideBefore.width(at: t)
+                    m.width.velocity = slideBefore.widthVelocity(at: t)
+                }
+                if let liftBefore {
+                    m.lift.value = liftBefore.value(at: t)
+                    m.lift.velocity = liftBefore.velocity(at: t)
+                }
+            } : nil
+        )
         if settled {
             finishImmediately()
         } else {
+            syncSlide(now: lNow)
+            syncLift(now: lNow)
             if !measuredStyle { sampleNativePillStyle() }
             ensurePillViewBelowHost()
             applyVisuals()
@@ -1368,7 +1454,8 @@ final class GGSegmentedLensDriver {
     private var lastMetrics: (Double, Double, Double, Double, Double) = (0, 0, 0, 1, 1)
 
     private func eligible(_ control: NSSegmentedControl) -> Bool {
-        control.trackingMode == .selectOne && control.segmentCount > 1 && control.isEnabled && control.window != nil
+        control.trackingMode == .selectOne && control.segmentCount > 1 && control.isEnabled
+            && control.window != nil && !control.isHiddenOrHasHiddenAncestor
     }
 
     private func overlay(for control: NSSegmentedControl) -> GGSegmentedLensOverlay {

@@ -420,5 +420,78 @@ do {
     expect(maxErr < 1e-9, "fast 30ms release and mid-flight re-press preserve restingOpacity+lensOpacity==1 (maxErr=\(maxErr))")
 }
 
+// Regression (P1-1): analytic substep sampling on a 110ms stall matches continuous 60fps GGSegmentFlex
+// (no double-stepping and no constant-position impulse collapse).
+do {
+    let segFar = CGRect(x: 309, y: 4, width: 72, height: 28)
+    var ref = GGSegmentedLensModel()
+    ref.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    for _ in 0..<11 { _ = ref.step(dt: 1.0 / 60.0, allowLens: true) }
+
+    var stalled = GGSegmentedLensModel()
+    stalled.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    for _ in 0..<2 { _ = stalled.step(dt: 1.0 / 60.0, allowLens: true) }
+    guard let slide = GGActiveSlide.make(fromX: stalled.centerX.value, toX: stalled.targetCenterX, velocity: stalled.centerX.velocity,
+                                         fromW: stalled.width.value, toW: stalled.targetWidth, widthVelocity: stalled.width.velocity, beginTime: 0),
+          let lift = GGActiveLift.make(from: stalled.lift.value, to: 1.0, velocity: stalled.lift.velocity, beginTime: 0) else {
+        expect(false, "active slide/lift created for stall substep test"); exit(1)
+    }
+    let stallDt = 0.11
+    _ = stalled.step(dt: stallDt, allowLens: true, canSettle: false, stepSlide: false, stepLift: false) { m, elapsed in
+        m.centerX.value = slide.toX + slide.offset(at: elapsed)
+        m.centerX.velocity = slide.velocity(at: elapsed)
+        m.width.value = slide.width(at: elapsed)
+        m.width.velocity = slide.widthVelocity(at: elapsed)
+        m.lift.value = lift.value(at: elapsed)
+        m.lift.velocity = lift.velocity(at: elapsed)
+    }
+    for _ in 0..<3 { _ = stalled.step(dt: 1.0 / 60.0, allowLens: true) }
+    let stalledDriftX = Double(stalled.liftedFrame.midX - stalled.restingFrame.midX)
+    let refDriftX = Double(ref.liftedFrame.midX - ref.restingFrame.midX)
+    expect(abs(stalled.scaleX - ref.scaleX) < 0.01 && abs(stalledDriftX - refDriftX) < 0.5,
+           "analytic substep sampling across 110ms stall matches 60fps flex (scaleX \(stalled.scaleX) vs \(ref.scaleX), driftX \(stalledDriftX) vs \(refDriftX))")
+}
+
+// Regression (P1-2): un-clamped sub-pixel drag tremor (0.5pt) preserves centerX.velocity on release;
+// clamped edge release zeroes velocity.
+do {
+    let segFar = CGRect(x: 309, y: 4, width: 72, height: 28)
+    var m = GGSegmentedLensModel()
+    m.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    _ = m.step(dt: 1.0 / 60.0, allowLens: true)
+    let vBefore = m.centerX.velocity
+    m.updateDrag(translation: 0.5)
+    m.endPress(target: segFar)
+    expect(vBefore > 100 && abs(m.centerX.velocity - vBefore) < 1e-6,
+           "un-clamped sub-pixel drag release preserves centerX.velocity (\(m.centerX.velocity) vs \(vBefore))")
+
+    var clamped = GGSegmentedLensModel()
+    clamped.beginPress(from: seg0, target: segFar, cornerRadius: 14, trackMinX: 4, trackMaxX: 385)
+    _ = clamped.step(dt: 1.0 / 60.0, allowLens: true)
+    clamped.updateDrag(translation: -400)
+    clamped.endPress(target: seg0)
+    expect(clamped.centerX.velocity == 0,
+           "clamped edge drag release zeroes centerX.velocity (got \(clamped.centerX.velocity))")
+}
+
+// Regression (P1-3): GGActiveSlide handles d0==0 with unequal widths (no NaN) and scaleXAnimation handles delta==0 with vw0!=0.
+do {
+    if let wOnly = GGActiveSlide.make(fromX: 100, toX: 100, velocity: 0, fromW: 47, toW: 71, widthVelocity: 0, beginTime: 0) {
+        let scale = wOnly.scaleXAnimation(nativeWidth: 71)
+        expect(wOnly.duration.isFinite && wOnly.duration > 0 && scale != nil,
+               "GGActiveSlide.make(d0==0, dw!=0) produces finite duration (\(wOnly.duration)) and scaleXAnimation")
+    } else {
+        expect(false, "GGActiveSlide.make(d0==0, dw!=0) must return slide")
+    }
+    if let velOnly = GGActiveSlide.make(fromX: 100, toX: 100, velocity: 0, fromW: 71, toW: 71, widthVelocity: 120, beginTime: 0) {
+        let scale = velOnly.scaleXAnimation(nativeWidth: 71)
+        let iv = (scale?.initialVelocity).map(Double.init) ?? .nan
+        expect(velOnly.duration.isFinite && velOnly.duration > 0 && scale != nil && iv.isFinite,
+               "scaleXAnimation handles delta==0 with non-zero widthVelocity (dur=\(velOnly.duration), iv=\(iv))")
+    } else {
+        expect(false, "GGActiveSlide.make(d0==0, dw==0, vw0!=0) must return slide")
+    }
+}
+
 print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")
 exit(bad == 0 ? 0 : 1)

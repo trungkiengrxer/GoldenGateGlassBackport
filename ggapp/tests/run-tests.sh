@@ -218,6 +218,37 @@ s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" != *"SPOTLIGHT"* ]] &
 defaults delete $prefs GGApp.disable
 rm -rf $t/home-spl; for i in 1 2 3; do spl $t/sys/Spotlight.app/Contents/MacOS/host >/dev/null; done
 s=$(spl $t/sys/Spotlight.app/Contents/MacOS/host); [[ "$s" != *"SPOTLIGHT"* ]] && ok "Spotlight: 3 early deaths -> guard, no GGSpotlight" || bad "spotlight guard" "$s"
+# Notification Center glass text buttons: in NotificationCenter.app GGLegibility loads GGNotificationUI.dylib from its
+# directory (gated on GGApp.systemUI, GGApp.appRecipes, GGApp.notificationGlassButtons, and the systemUI crash guard).
+mkdir -p $t/nclib && cp $loader $bdir/GGApp.dylib $bdir/GGLegibility.dylib $t/nclib/
+print '#include <stdio.h>\n__attribute__((constructor)) static void f(void) { printf("NOTIFUI:loaded\\n"); fflush(stdout); }' > $t/fakenotifui.c
+clang -arch x86_64 -dynamiclib -o $t/nclib/GGNotificationUI.dylib $t/fakenotifui.c
+ncui() { env GG_PREFS=$prefs GG_HOME=$t/home-ncui GG_FAKE_BUILD=25G72 GG_NOTIF_UI_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/nclib/GGAppLoader.dylib $1 2>/dev/null | tr '\n' ' '; }
+s=$(ncui $t/sys/NotificationCenter.app/Contents/MacOS/host); [[ "$s" == *"NOTIFUI:loaded"*"GGAPP:nodylib"* ]] && ok "NotificationCenter -> loads GGNotificationUI, no GGApp" || bad "notifui in NotificationCenter" "$s"
+s=$(ncui $t/sys/Dock.app/Contents/MacOS/host); [[ "$s" != *"NOTIFUI"* ]] && ok "Dock -> no GGNotificationUI" || bad "notifui in Dock" "$s"
+defaults write $prefs GGApp.systemUI -bool NO
+rm -rf $t/home-ncui-sys
+s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ncui-sys GG_FAKE_BUILD=25G72 GG_NOTIF_UI_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/nclib/GGAppLoader.dylib $t/sys/NotificationCenter.app/Contents/MacOS/host 2>/dev/null | tr '\n' ' ')
+[[ "$s" != *"NOTIFUI"* ]] && ok "GGApp.systemUI NO -> no GGNotificationUI" || bad "notifui systemUI NO" "$s"
+grep -q 'feature notificationButtons=off (systemUI disabled in settings)' $t/home-ncui-sys/Library/Logs/GoldenGate/ggapp.log \
+    && ok "NotificationCenter, GGApp.systemUI NO -> logs notificationButtons=off" || bad "notifui systemUI off log" "$(cat $t/home-ncui-sys/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
+defaults delete $prefs GGApp.systemUI; defaults write $prefs GGApp.appRecipes -bool NO
+rm -rf $t/home-ncui-rec
+s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ncui-rec GG_FAKE_BUILD=25G72 GG_NOTIF_UI_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/nclib/GGAppLoader.dylib $t/sys/NotificationCenter.app/Contents/MacOS/host 2>/dev/null | tr '\n' ' ')
+[[ "$s" != *"NOTIFUI"* ]] && ok "GGApp.appRecipes NO -> no GGNotificationUI" || bad "notifui appRecipes NO" "$s"
+grep -q 'feature notificationButtons=off (appRecipes disabled in settings)' $t/home-ncui-rec/Library/Logs/GoldenGate/ggapp.log \
+    && ok "NotificationCenter, GGApp.appRecipes NO -> logs notificationButtons=off" || bad "notifui appRecipes off log" "$(cat $t/home-ncui-rec/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
+defaults delete $prefs GGApp.appRecipes; defaults write $prefs GGApp.notificationGlassButtons -bool NO
+rm -rf $t/home-ncui-off
+s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ncui-off GG_FAKE_BUILD=25G72 GG_NOTIF_UI_FORCE_LOAD=1 DYLD_INSERT_LIBRARIES=$t/nclib/GGAppLoader.dylib $t/sys/NotificationCenter.app/Contents/MacOS/host 2>/dev/null | tr '\n' ' ')
+[[ "$s" != *"NOTIFUI"* ]] && ok "GGApp.notificationGlassButtons NO -> no GGNotificationUI" || bad "notifui toggle NO" "$s"
+grep -q 'feature notificationButtons=off (disabled in settings)' $t/home-ncui-off/Library/Logs/GoldenGate/ggapp.log \
+    && ok "NotificationCenter, GGApp.notificationGlassButtons NO -> logs notificationButtons=off" || bad "notifui toggle off log" "$(cat $t/home-ncui-off/Library/Logs/GoldenGate/ggapp.log 2>/dev/null)"
+defaults delete $prefs GGApp.notificationGlassButtons; defaults write $prefs GGApp.disable -bool YES
+s=$(ncui $t/sys/NotificationCenter.app/Contents/MacOS/host); [[ "$s" != *"NOTIFUI"* ]] && ok "GGApp.disable -> no GGNotificationUI" || bad "notifui disable" "$s"
+defaults delete $prefs GGApp.disable
+rm -rf $t/home-ncui; for i in 1 2 3; do ncui $t/sys/NotificationCenter.app/Contents/MacOS/host >/dev/null; done
+s=$(ncui $t/sys/NotificationCenter.app/Contents/MacOS/host); [[ "$s" != *"NOTIFUI"* ]] && ok "NotificationCenter: 3 early deaths -> guard, no GGNotificationUI" || bad "notifui guard" "$s"
 # The host app injects DYLD_INSERT_LIBRARIES (GGAppLoader in the same directory) into the extension launch configuration (AppexEnv.m).
 s=$(env GG_PREFS=$prefs GG_HOME=$t/home-ax GG_FAKE_BUILD=25G72 HOST_APPEXENV=1 DYLD_INSERT_LIBRARIES=$dylib $H 2>/dev/null | sed -n 's/^APPEXENV://p')
 L=${dylib:h:A}/GGAppLoader.dylib
@@ -258,6 +289,9 @@ zsh $here/compatibility.sh || fail=1
 zsh $here/menu-icons.sh || fail=1
 zsh $here/voice-memos.sh || fail=1
 zsh $here/spotlight.sh || fail=1
+zsh $here/notification-buttons.sh || fail=1
+zsh $here/control-lens.sh || fail=1
+zsh $here/alert-glow.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
     DYLD_LIBRARY_PATH=$bdir $t/handshake || { cat $t/err; fail=1; }

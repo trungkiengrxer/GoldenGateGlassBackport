@@ -294,11 +294,16 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     // Only route the shader's extra effects through the clear family. SegmentedMaterial
     // owns the actual ControlClearSpec keys. An unmarked identity face means t=0 in interp_sig26.
     if (s.control) return @{@"inputClampPreserveHue": @(gg_recipe_encode(GG_R_CLEAR, false, s.dark, ggFlagOf(f), a))};
-    bool nc = s.recipe == GG_R_CHICLET || s.recipe == GG_R_NOTIF;
-    // Notification cards: surfaceSize(.medium) = recipe computed with short side 166; the "x" button (20..24 pt) has no
+    // Notification cards: surfaceSize(.medium) = recipe computed with short side 166; buttons (20..24 pt) have no
     // surfaceSize. Simplification: cards and buttons are told apart by a 40 pt threshold, other large regular glass in
     // NotificationCenter (if any) is also computed with 166.
-    if (s.recipe == GG_R_NOTIF && x >= 40) x = 166;
+    // On 27.3, non-subdued text/action buttons (Clear, Clear All, Show Less, Close) use _Glass.regular (GG_R_REGULAR,
+    // no shadowVibrancy), while cards (x >= 40) and subdued small close buttons keep NotificationCenterRecipe (GG_R_NOTIF).
+    if (s.recipe == GG_R_NOTIF) {
+        if (x >= 40) x = 166;
+        else if (!face.subdued) { s.recipe = GG_R_REGULAR; s.inactive = false; }
+    }
+    bool nc = s.recipe == GG_R_CHICLET || s.recipe == GG_R_NOTIF;
     // Widgets/cards: the code's inactive bit carries subdued (the shader does not apply inactive to these two recipes).
     int32_t code = gg_recipe_encode(s.recipe, nc ? face.subdued : s.inactive, s.dark, ggFlagOf(f), a);
     GG27Params p = gg27_recipe_params(s.recipe, s.dark, s.inactive, a, x);

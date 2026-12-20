@@ -20,6 +20,14 @@ BOOL gg_segmented_material_supported(void) {
         !ggCheckVWT(feature, GLASS "13ContentEffectVMa", 1, 1) || !ggCheckVWT(feature, GLASS "7OptionsVMa", 8, 8)) return NO;
 
     return ggCheckSymbol(feature, CONFIG "7controlAEvgZ") &&
+           ggCheckSymbol(feature, GLASS "13ContentEffectV5lenseAEvgZ") &&
+           ggCheckSymbol(feature, GLASS "7OptionsV26excludeControlDisplacementAEvgZ") &&
+           ggCheckSymbol(feature, CONFIG "7optionsAC7OptionsVvg") &&
+           ggCheckSymbol(feature, CONFIG "7optionsAC7OptionsVvs") &&
+           ggCheckSymbol(feature, CONFIG "13contentEffectyAeC07ContentH0VF") &&
+           ggCheckSymbol(feature, GLASS "13configurationA2C13ConfigurationV_tcfC") &&
+           ggCheckSymbol(feature, "$s7SwiftUI8MaterialVAAE8providerACx_tcAA0C8ProviderRzlufC") &&
+           ggCheckSymbol(feature, GLASS "7SwiftUI0dE0AAMc") &&
            ggCheckMethod(feature, "CAPortalLayer", "setSourceLayer:", "v24@0:8@16", NO) &&
            ggCheckMethod(feature, "CAPortalLayer", "setHidesSourceLayer:", "v20@0:8c16", NO) &&
            ggCheckMethod(feature, "CASDFLayer", "setEffect:", "v24@0:8@16", NO) &&

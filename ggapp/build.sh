@@ -55,5 +55,22 @@ swiftc -target x86_64-apple-macos26.0 -O -module-name GGSpotlight -emit-library 
     -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGSpotlight.dylib \
     -framework AppKit -framework QuartzCore -framework CoreGraphics -framework Foundation \
     $here/Sources/Spring.swift ${here:h}/island/Sources/SpotlightWire.swift $here/Spotlight/SpotlightCampo.swift $b/obj/spotlight-entry.o
-codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib $b/GGSpotlight.dylib 2>/dev/null
-echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib, $b/GGLegibility.dylib and $b/GGSpotlight.dylib"
+# GGNotificationUI.dylib: macOS 27.3 Notification Center glass text buttons (weak-linked SwiftUI, loaded by GGLegibility only in NotificationCenter.app).
+clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -I $here/NotificationUI -c -o $b/obj/notif-buttons.o $here/NotificationUI/NotificationButtons.m
+link_notif() {
+    local out=$1; shift
+    swiftc -target x86_64-apple-macos26.0 -O -module-name GGNotificationUI -emit-library -o $out \
+        -I $b/fake -Xlinker -weak_framework -Xlinker SwiftUI -framework Foundation \
+        -Xlinker -install_name -Xlinker /Users/Shared/GoldenGate/GGNotificationUI.dylib \
+        $here/NotificationUI/NotificationButtons.swift $b/obj/notif-buttons.o "$@"
+}
+print 'const char *const gg_notif_spi_syms[] = {0};' > $b/obj/notif-spisyms.c
+clang -arch x86_64 -c -o $b/obj/notif-spisyms.o $b/obj/notif-spisyms.c
+link_notif $b/obj/notif-pass1.dylib $b/obj/notif-spisyms.o
+{ print 'const char *const gg_notif_spi_syms[] = {'
+  nm -u $b/obj/notif-pass1.dylib | sed 's/^ *_//' | grep 'SwiftUI' | sed 's/.*/  "&",/'
+  print '  0};'; } > $b/obj/notif-spisyms.c
+clang -arch x86_64 -c -o $b/obj/notif-spisyms.o $b/obj/notif-spisyms.c
+link_notif $b/GGNotificationUI.dylib $b/obj/notif-spisyms.o
+codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib $b/GGSpotlight.dylib $b/GGNotificationUI.dylib 2>/dev/null
+echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib, $b/GGLegibility.dylib, $b/GGSpotlight.dylib and $b/GGNotificationUI.dylib ($(grep -c '"' $b/obj/notif-spisyms.c) SwiftUI symbols)"

@@ -191,6 +191,153 @@ EOF
     fi
 fi
 
+# 2f. Fail-closed WindowAnimationCoordinator vtable target validation (shifted/corrupted slots inside __text)
+cat > "$t/wac-vtable-test.c" << 'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef const char *(*ValidateFn)(const uint8_t *, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int32_t *);
+
+static void write_rel32(uint8_t *at, uintptr_t from, uintptr_t to) {
+    int32_t rel = (int32_t)((intptr_t)to - (intptr_t)from);
+    memcpy(at, &rel, 4);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+    ValidateFn validate = (ValidateFn)dlsym(h, "gg_spotlight_validate_wac_vtable");
+    if (!validate) { fprintf(stderr, "missing gg_spotlight_validate_wac_vtable\n"); return 2; }
+
+    uint8_t text[2048];
+    memset(text, 0x90, sizeof text);
+    int64_t data[16] = { 8, 16, 24, 32, 40, 48, 88, 112 };
+    uintptr_t tStart = (uintptr_t)text, tEnd = tStart + sizeof text;
+    uintptr_t dStart = (uintptr_t)data, dEnd = dStart + sizeof data;
+
+    // Shared double-getter helper at text + 0x400
+    uint8_t *helper = text + 0x400;
+    static const uint8_t kHelper[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x20,
+        0x48, 0x89, 0xf3,
+        0x48, 0x8b, 0x1b, 0x4a, 0x8d, 0x3c, 0x2b,
+        0xf2, 0x41, 0x0f, 0x10, 0x44, 0x1d, 0x00,
+        0x48, 0x83, 0xc4, 0x20, 0x5b, 0x41, 0x5e, 0x5d, 0xc3
+    };
+    memcpy(helper, kHelper, sizeof kHelper);
+
+    // 5 double thunks at text + 0x000, 0x040, 0x080, 0x0c0, 0x100
+    uintptr_t dblFns[5];
+    for (int i = 0; i < 5; i++) {
+        uint8_t *fn = text + i * 0x40;
+        dblFns[i] = (uintptr_t)fn;
+        static const uint8_t kHead[] = { 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x3d };
+        memcpy(fn, kHead, 7);
+        memset(fn + 7, 0, 4);
+        fn[11] = 0x48; fn[12] = 0x8d; fn[13] = 0x35;
+        write_rel32(fn + 14, (uintptr_t)(fn + 18), (uintptr_t)&data[i]);
+        fn[18] = 0x5d; fn[19] = 0xe9;
+        write_rel32(fn + 20, (uintptr_t)(fn + 24), (uintptr_t)helper);
+    }
+
+    // Inline getters: windowPadding (0x200), horizExpanded (0x280), buttonStates (0x300)
+    static const uint8_t kInlPro[] = { 0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x18 };
+    static const uint8_t kLeaSelf[] = { 0x4a, 0x8d, 0x3c, 0x2b };
+
+    uint8_t *padFn = text + 0x200;
+    memcpy(padFn, kInlPro, 9);
+    padFn[20] = 0x48; padFn[21] = 0x8b; padFn[22] = 0x1d;
+    write_rel32(padFn + 23, (uintptr_t)(padFn + 27), (uintptr_t)&data[5]);
+    memcpy(padFn + 27, kLeaSelf, 4);
+    static const uint8_t kPadLoad[] = {
+        0xf2, 0x41, 0x0f, 0x10, 0x44, 0x1d, 0x00,
+        0xf2, 0x41, 0x0f, 0x10, 0x4c, 0x1d, 0x08,
+        0xf2, 0x41, 0x0f, 0x10, 0x54, 0x1d, 0x10,
+        0xf2, 0x41, 0x0f, 0x10, 0x5c, 0x1d, 0x18,
+    };
+    memcpy(padFn + 40, kPadLoad, sizeof kPadLoad);
+
+    uint8_t *horFn = text + 0x280;
+    memcpy(horFn, kInlPro, 9);
+    horFn[20] = 0x48; horFn[21] = 0x8b; horFn[22] = 0x1d;
+    write_rel32(horFn + 23, (uintptr_t)(horFn + 27), (uintptr_t)&data[6]);
+    memcpy(horFn + 27, kLeaSelf, 4);
+    static const uint8_t kBoolLoad[] = { 0x41, 0x0f, 0xb6, 0x44, 0x1d, 0x00 };
+    memcpy(horFn + 40, kBoolLoad, sizeof kBoolLoad);
+
+    uint8_t *btnFn = text + 0x300;
+    memcpy(btnFn, kInlPro, 9);
+    btnFn[20] = 0x48; btnFn[21] = 0x8b; btnFn[22] = 0x1d;
+    write_rel32(btnFn + 23, (uintptr_t)(btnFn + 27), (uintptr_t)&data[7]);
+    memcpy(btnFn + 27, kLeaSelf, 4);
+    static const uint8_t kArrLoad[] = { 0x49, 0x8b, 0x5c, 0x1d, 0x00, 0x48, 0x89, 0xdf, 0xe8 };
+    memcpy(btnFn + 40, kArrLoad, sizeof kArrLoad);
+
+    // defaultButtonStates thunk at 0x380 -> target at 0x480
+    uint8_t *defTgt = text + 0x480;
+    defTgt[0] = 0x55; defTgt[1] = 0x48; defTgt[2] = 0x89; defTgt[3] = 0xe5;
+    uint8_t *defFn = text + 0x380;
+    static const uint8_t kDefThunk[] = { 0x55, 0x48, 0x89, 0xe5, 0x5d, 0xe9 };
+    memcpy(defFn, kDefThunk, 6);
+    write_rel32(defFn + 6, (uintptr_t)(defFn + 10), (uintptr_t)defTgt);
+
+    uint8_t wac[0x470];
+    memset(wac, 0, sizeof wac);
+    size_t dblOffs[5] = { 0x0f8, 0x128, 0x158, 0x188, 0x1b8 };
+    for (int i = 0; i < 5; i++) memcpy(wac + dblOffs[i], &dblFns[i], sizeof(uintptr_t));
+    uintptr_t pPad = (uintptr_t)padFn, pHor = (uintptr_t)horFn, pBtn = (uintptr_t)btnFn, pDef = (uintptr_t)defFn;
+    memcpy(wac + 0x1e8, &pPad, sizeof(uintptr_t));
+    memcpy(wac + 0x248, &pHor, sizeof(uintptr_t));
+    memcpy(wac + 0x2e8, &pBtn, sizeof(uintptr_t));
+    memcpy(wac + 0x300, &pDef, sizeof(uintptr_t));
+
+    int32_t padValid = 0;
+    const char *eOk = validate(wac, sizeof wac, tStart, tEnd, dStart, dEnd, &padValid);
+
+    // Shifted double slots (swap +0x0f8 and +0x128, both still in __text)
+    uint8_t wacSwap[sizeof wac];
+    memcpy(wacSwap, wac, sizeof wac);
+    memcpy(wacSwap + 0x0f8, &dblFns[1], sizeof(uintptr_t));
+    memcpy(wacSwap + 0x128, &dblFns[0], sizeof(uintptr_t));
+    const char *eSwap = validate(wacSwap, sizeof wacSwap, tStart, tEnd, dStart, dEnd, NULL);
+
+    // Shifted horizExpanded pointing to valid __text function padFn
+    uint8_t wacHor[sizeof wac];
+    memcpy(wacHor, wac, sizeof wac);
+    memcpy(wacHor + 0x248, &pPad, sizeof(uintptr_t));
+    const char *eHor = validate(wacHor, sizeof wacHor, tStart, tEnd, dStart, dEnd, NULL);
+
+    // Corrupted defaultButtonStates pointing to non-thunk padFn inside __text
+    uint8_t wacDef[sizeof wac];
+    memcpy(wacDef, wac, sizeof wac);
+    memcpy(wacDef + 0x300, &pPad, sizeof(uintptr_t));
+    const char *eDef = validate(wacDef, sizeof wacDef, tStart, tEnd, dStart, dEnd, NULL);
+
+    // Corrupted optional windowPadding degrades cleanly without failing required checks
+    uint8_t wacPad[sizeof wac];
+    memcpy(wacPad, wac, sizeof wac);
+    memcpy(wacPad + 0x1e8, &pHor, sizeof(uintptr_t));
+    int32_t padBad = -1;
+    const char *ePad = validate(wacPad, sizeof wacPad, tStart, tEnd, dStart, dEnd, &padBad);
+
+    printf("WAC_OK:%d PAD_OK:%d SWAP:%s HOR:%s DEF:%s OPT_PAD_ERR:%d OPT_PAD_VALID:%d\n",
+           eOk == NULL ? 1 : 0, padValid, eSwap ? eSwap : "NONE", eHor ? eHor : "NONE",
+           eDef ? eDef : "NONE", ePad == NULL ? 0 : 1, padBad);
+    return 0;
+}
+EOF
+if clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -Wall "$t/wac-vtable-test.c" -o "$t/wac-vtable-test" 2>"$t/wac.err"; then
+    wout=$("$t/wac-vtable-test" "$dylib" 2>/dev/null)
+    [[ "$wout" == *"WAC_OK:1 PAD_OK:1 SWAP:vtable double thunk mismatch HOR:vtable horizExpanded getter mismatch DEF:vtable defaultButtonStates mismatch OPT_PAD_ERR:0 OPT_PAD_VALID:0"* ]] \
+        && ok "runtime vtable guard: accepts valid WAC vtable, fails closed on shifted/corrupted __text slots, degrades optional windowPadding cleanly" \
+        || bad "runtime vtable guard" "$wout"
+else
+    bad "compile wac-vtable-test" "$(cat "$t/wac.err")"
+fi
+
 # 3. Verify real host /System/Library/CoreServices/Spotlight.app x86_64 binary still matches our exact contracts
 if [[ -f /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight ]]; then
     meta=$(otool -oV -arch x86_64 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight 2>/dev/null)

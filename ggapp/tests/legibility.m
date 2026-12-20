@@ -239,10 +239,18 @@ int main(void) {
                 {@"inactive widget: legacy blur 10", 0.2, 0.95, 1, {1, 1, 1, 0.1}, 0, 164, 164, GG_R_CHICLET, 0, 0, 0.2, 0.95, 10, 0, -1, -1},
                 {@"notification card light 344x99: x 166 -> blur 4, vibrancy 1", 0.5, 1.03, 1, {1, 1, 1, 0.4}, 0.46, 344, 99,
                  GG_R_NOTIF, 0, 0, 0.4, 1.03, 4, 0.6, 1, 0.25},
+                {@"notification card light 344x80: x 166 -> blur 4, vibrancy 1", 0.5, 1.03, 1, {1, 1, 1, 0.4}, 0.46, 344, 80,
+                 GG_R_NOTIF, 0, 0, 0.4, 1.03, 4, 0.6, 1, 0.25},
                 // Scale from the resolved Spec (blur 4); subdued doubles blur later, at the Parameters level.
                 {@"notification card dark covered (subdued) 344x99: blur 8, black 0.075", 0.15, 0.6, 1, {0, 0, 0, 0.4}, 0.28, 344, 99,
                  GG_R_NOTIF, 1, 1, 0.075, 1.125, 8, 0.42, 1, 0.25},
                 {@"x button subdued 20x20: real x, white 0.96, scale 0.5", 0.5, 0.96, 1, {1, 1, 1, 0.4}, 0.3, 20, 20, GG_R_NOTIF, 0, 1, 0.4, 0.96, 0, 0.42, 1, 0.5},
+                // 27.3 text/action buttons ("Clear", "Clear All", "Show Less", "Banners Only", close icon): _Glass.regular (non-subdued,
+                // x = 20..24 < 40) -> routed to GG_R_REGULAR active without shadowVibrancy (vibrancy stays 0).
+                {@"text button light 80x24: regular active, real x, vibrancy 0, scale 0.5", 0.5, 1.03, 1, {1, 1, 1, 0.4}, 0.3, 80, 24,
+                 GG_R_REGULAR, 0, 0, 0.4, 1.03, 0, 0.6, 0, 0.5},
+                {@"text button dark 80x20: regular active, real x, vibrancy 0, scale 0.5", 0.2, 0.6, 1, {0, 0, 0, 0.4}, 0.3, 80, 20,
+                 GG_R_REGULAR, 1, 0, 0.125, 1.125, 0, 0.6, 0, 0.5},
             };
             setenv("GG_HOST_NC", "1", 1);
             for (int k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {
@@ -261,7 +269,7 @@ int main(void) {
                 double B = [[f valueForKey:@"inputFaceColorMatrixBlack"] doubleValue], W = [[f valueForKey:@"inputFaceColorMatrixWhite"] doubleValue];
                 double blur = [[f valueForKey:@"inputBlurRadius"] doubleValue], refr = [[f valueForKey:@"inputRefractionOpacity"] doubleValue];
                 id vibv = [f valueForKey:@"inputShadowVibrancyContribution"];
-                double vib = vibv ? [vibv doubleValue] : -1, scale = [[layer valueForKey:@"scale"] doubleValue];
+                double vib = vibv ? [vibv doubleValue] : 0, scale = [[layer valueForKey:@"scale"] doubleValue];
                 // The backdrop margin must cover the outer refraction written (a 9.6 margin under a 41.5 refraction clips the
                 // card shadow into a square-edged halo); it never shrinks.
                 double outer = [[f valueForKey:@"inputOuterRefractionAmount"] doubleValue], margin = [[layer valueForKey:@"marginWidth"] doubleValue];

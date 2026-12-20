@@ -2423,6 +2423,12 @@ func runSegmented() {
                     }
                     after(0.1) {
                         let sdProg = segLensDebug()
+                        let host = seg.subviews.first { NSStringFromClass(type(of: $0)).contains("AppKitSegmentedControl") }
+                        let progDividers = (host?.layer?.sublayers ?? []).filter {
+                            type(of: $0) == CALayer.self && $0.backgroundColor != nil && $0.bounds.width <= 2 && $0.bounds.height > 4
+                        }
+                        expect(!progDividers.isEmpty && progDividers.allSatisfy { $0.opacity > 0 },
+                               "[\(pname)] programmatic slide keeps 1pt dividers visible without lens lift (\(progDividers.count) checked)")
                         expect((sdProg["slides"] ?? 0) > slidesBefore && (sdProg["lift"] ?? 1) < 0.01,
                                "[\(pname)] programmatic selection slides without lens lift (slides \(slidesBefore) -> \(sdProg["slides"] ?? -1), lift \(sdProg["lift"] ?? -1))")
                         after(0.8) {
@@ -2520,7 +2526,12 @@ func runSegmented() {
                                     let rest = row(snap(w, "\(pname)-landed").map(NSBitmapImageRep.init(cgImage:))).dropFirst(x).first ?? -1
                                     expect(landing >= 0 && abs(landing - rest) < 0.055, "[\(pname)] landing matches native fill (\(landing) vs \(rest))")
                                     expect(checkedDividers.allSatisfy { $0.opacity > 0 }, "[\(pname)] handoff restores suppressed dividers")
-                                    phase()
+                                    // Extra P1/P2 regressions run after both light and dark phases finish.
+                                    if phases.isEmpty {
+                                        runSegmentedEdgeCases(w, bg)
+                                    } else {
+                                        phase()
+                                    }
                                 }
                             }
                         }
@@ -2530,6 +2541,109 @@ func runSegmented() {
         } }
     }
     after(0.4) { phase() }
+}
+
+private func runSegmentedEdgeCases(_ w: NSWindow, _ bg: NSView) {
+    let seg = segTestDelegate.seg!
+    // 1. P2-5: hidden control does not trigger slides increment on programmatic selectedSegment change.
+    let hidden = NSSegmentedControl(labels: ["One", "Two"], trackingMode: .selectOne, target: nil, action: nil)
+    hidden.selectedSegment = 0
+    hidden.frame = NSRect(x: 20, y: 20, width: 120, height: 28)
+    hidden.isHidden = true
+    bg.addSubview(hidden)
+    let slidesBeforeHidden = segLensDebug()["slides"] ?? 0
+    hidden.selectedSegment = 1
+    expect((segLensDebug()["slides"] ?? -1) == slidesBeforeHidden, "hidden control ignores programmatic slide")
+    hidden.removeFromSuperview()
+
+    // 2. P1-4: releasing a drag 6pt outside control.bounds cancels back to originSegment without premature target flip.
+    seg.selectedSegment = 0
+    let sr = seg.convert(seg.bounds, to: nil)
+    let sp0 = NSPoint(x: sr.minX + 35, y: sr.midY)
+    let sp2 = NSPoint(x: sr.minX + sr.width * 0.65, y: sr.midY)
+    let spOut = NSPoint(x: sp2.x, y: sr.maxY + 6)
+    var sawPrematureTarget = false
+    RunLoop.main.add(Timer(timeInterval: 0.06, repeats: false) { _ in
+        NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: sp2, modifierFlags: [], timestamp: 0,
+            windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+    }, forMode: .common)
+    RunLoop.main.add(Timer(timeInterval: 0.10, repeats: false) { _ in
+        NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: spOut, modifierFlags: [], timestamp: 0,
+            windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+    }, forMode: .common)
+    RunLoop.main.add(Timer(timeInterval: 0.14, repeats: false) { _ in
+        NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: spOut, modifierFlags: [], timestamp: 0,
+            windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+    }, forMode: .common)
+    mouse(w, .leftMouseDown, sp0)
+    // Check immediately after stopTracking returns (no premature forward slide target toward sp2).
+    if let ov = seg.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix(".GGSegmentedLensOverlay") }) {
+        let modelMid = segLensDebug()["centerX"] ?? -1
+        sawPrematureTarget = (ov.layer?.sublayers ?? []).contains { $0.animation(forKey: "gg.segmentSlide") != nil } && modelMid > Double(sr.midX) + 20
+    }
+    expect(seg.selectedSegment == 0 && !sawPrematureTarget,
+           "drag release 6pt outside bounds cancels to originSegment without premature forward target (sel=\(seg.selectedSegment))")
+
+    after(0.7) {
+        // 3. P1-3: dragging narrow toolbar segment ("Timers" ~62pt) onto exact center of wide ("World Clock" ~94pt)
+        // exercises real LiftPortalEffect + gg.segmentScaleX without snapping width instantaneously.
+        seg.selectedSegment = 3
+        // 4. P2-2: control starting with selectedSegment == -1 cleanly measures and settles on first click.
+        let none = NSSegmentedControl(labels: ["Alpha", "Beta"], trackingMode: .selectOne, target: nil, action: nil)
+        none.segmentStyle = .capsule
+        none.selectedSegment = -1
+        none.frame = NSRect(x: 150, y: 115, width: 160, height: 28)
+        bg.addSubview(none)
+        none.layoutSubtreeIfNeeded()
+
+        after(0.7) {
+            let sr2 = seg.convert(seg.bounds, to: nil)
+            let cell = seg.cell as! NSSegmentedCell
+            typealias RectFn = @convention(c) (AnyObject, Selector, Int, NSRect) -> NSRect
+            let rSel = NSSelectorFromString("rectForSegment:inFrame:")
+            let rImp = unsafeBitCast(class_getMethodImplementation(type(of: cell), rSel)!, to: RectFn.self)
+            let r0 = rImp(cell, rSel, 0, seg.bounds)
+            let r3 = rImp(cell, rSel, 3, seg.bounds)
+            let uStart = NSPoint(x: sr2.minX + r3.midX, y: sr2.midY)
+            let uMid = NSPoint(x: sr2.minX + (r3.midX + r0.midX) / 2, y: sr2.midY)
+            let uDest = NSPoint(x: sr2.minX + r0.midX, y: sr2.midY)
+            RunLoop.main.add(Timer(timeInterval: 0.05, repeats: false) { _ in
+                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: uMid, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
+            }, forMode: .common)
+            RunLoop.main.add(Timer(timeInterval: 0.10, repeats: false) { _ in
+                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseDragged, location: uDest, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
+            }, forMode: .common)
+            RunLoop.main.add(Timer(timeInterval: 0.18, repeats: false) { _ in
+                NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: uDest, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+            }, forMode: .common)
+            mouse(w, .leftMouseDown, uStart)
+            let face = segmentNativeFaces(seg).first { $0.animation(forKey: "gg.segmentScaleX") != nil } ?? segmentNativeFaces(seg).first
+            let fp = face?.presentation() ?? face
+            let renderedW = fp.map { $0.bounds.width * abs($0.transform.m11) } ?? 0
+            expect(seg.selectedSegment == 0 && renderedW < r0.width - 8,
+                   "unequal drag to exact wide center animates native pill width smoothly (sel=\(seg.selectedSegment), renderedW=\(renderedW), wideW=\(r0.width))")
+
+            after(0.7) {
+                let nr = none.convert(none.bounds, to: nil)
+                let np1 = NSPoint(x: nr.minX + nr.width * 0.75, y: nr.midY)
+                RunLoop.main.add(Timer(timeInterval: 0.04, repeats: false) { _ in
+                    NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: np1, modifierFlags: [], timestamp: 0,
+                        windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!, atStart: false)
+                }, forMode: .common)
+                mouse(w, .leftMouseDown, np1)
+                after(0.7) {
+                    expect(none.selectedSegment == 1 && (segLensDebug()["active"] ?? 1) == 0,
+                           "selectedSegment == -1 control measures and settles cleanly on first click (sel=\(none.selectedSegment), active=\(segLensDebug()["active"] ?? -1))")
+                    none.removeFromSuperview()
+                    print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed")
+                    exit(bad == 0 ? 0 : 1)
+                }
+            }
+        }
+    }
 }
 
 switch mode {

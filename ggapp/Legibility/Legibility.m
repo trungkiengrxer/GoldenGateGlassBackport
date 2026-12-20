@@ -517,6 +517,7 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         NSDictionary *s = alt ? [NSDictionary dictionaryWithContentsOfFile:@(alt)]
                               : [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
         id systemUI = s[@"GGApp.systemUI"], island = s[@"GGApp.island"], spotlightCampo = s[@"GGApp.spotlightCampo"];
+        id appRecipes = s[@"GGApp.appRecipes"], notifButtons = s[@"GGApp.notificationGlassButtons"];
         BOOL disabled = [s[@"GGApp.disable"] boolValue];
         BOOL windowManager = strstr(exe, "/WindowManager.app/Contents/MacOS/") != NULL;
         BOOL dock = strstr(exe, "/Dock.app/Contents/MacOS/") != NULL;
@@ -525,6 +526,8 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         BOOL on = !windowManager && (systemUI ? [systemUI boolValue] : YES) && !disabled;
         BOOL islandOn = (island ? [island boolValue] : YES) && !disabled;
         BOOL spotlightCampoOn = (spotlightCampo ? [spotlightCampo boolValue] : YES) && !disabled;
+        BOOL appRecipesOn = !appRecipes || [appRecipes boolValue];
+        BOOL notifButtonsOn = !notifButtons || [notifButtons boolValue];
         BOOL obstruction = (windowManager || dock) && islandOn;
         BOOL suppressNotifications = notificationCenter && islandOn;
         // ControlCenter also runs the macOS 27 Dynamic Island (GGIsland.dylib, island/); GGIsland has its own kill switch.
@@ -532,15 +535,24 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         // Spotlight also loads the macOS 27.3 Campo shell (GGSpotlight.dylib) when AppKit is already linked into Spotlight.app.
         BOOL loadSpotlight = spotlight && spotlightCampoOn
             && (NSClassFromString(@"NSApplication") != nil || getenv("GG_SPOTLIGHT_FORCE_LOAD") != NULL);
+        // NotificationCenter also loads GGNotificationUI.dylib (macOS 27.3 glass text buttons) when AppKit/SwiftUI is linked.
+        BOOL loadNotifUI = notificationCenter && on && appRecipesOn && notifButtonsOn
+            && (NSClassFromString(@"NSApplication") != nil || getenv("GG_NOTIF_UI_FORCE_LOAD") != NULL);
         gLegState = on ? "installed" : "systemui:off";
         if (!on && !disabled && !windowManager) {
             gg_legibility_feature("systemUI", NO, "disabled in settings");
             gg_legibility_feature("appRecipes", NO, "systemUI disabled in settings");
+            if (notificationCenter) gg_legibility_feature("notificationButtons", NO, "systemUI disabled in settings");
+        }
+        if (notificationCenter && on && !appRecipesOn) {
+            gg_legibility_feature("notificationButtons", NO, "appRecipes disabled in settings");
+        } else if (notificationCenter && on && !notifButtonsOn) {
+            gg_legibility_feature("notificationButtons", NO, "disabled in settings");
         }
         if (spotlight && !spotlightCampoOn && !disabled) {
             gg_legibility_feature("spotlightCampo", NO, "disabled in settings");
         }
-        if (on || loadIsland || loadSpotlight || obstruction || suppressNotifications) {
+        if (on || loadIsland || loadSpotlight || loadNotifUI || obstruction || suppressNotifications) {
             // Crash guard (system processes do not go through GGApp): counts launches that did not live past 60 s; at 3
             // it stops installing. Same guard directory as GGApp, cleared by `ggapp on`.
             const char *home = getenv("GG_HOME");
@@ -593,6 +605,14 @@ __attribute__((constructor)) static void ggLegibilityInit(void) {
         if (loadSpotlight && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
             NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGSpotlight.dylib"];
             if (!dlopen(p.fileSystemRepresentation, RTLD_NOW)) NSLog(@"GGLegibility: cannot load %@: %s", p, dlerror());
+        }
+        if (loadNotifUI && dladdr((const void *)ggLegibilityInit, &me) && me.dli_fname) {
+            NSString *p = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"GGNotificationUI.dylib"];
+            if (!dlopen(p.fileSystemRepresentation, RTLD_NOW)) {
+                const char *err = dlerror();
+                NSLog(@"GGLegibility: cannot load %@: %s", p, err ?: "unknown error");
+                gg_legibility_feature("notificationButtons", NO, err ?: "dlopen GGNotificationUI.dylib failed");
+            }
         }
         // Install on the first run loop pass (do not call SkyLight in the constructor, before the process has a WindowServer connection).
         if (on) dispatch_async(dispatch_get_main_queue(), ^{ gg_legibility_install(); });

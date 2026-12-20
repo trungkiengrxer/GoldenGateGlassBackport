@@ -322,17 +322,20 @@ __asm__(
     "  retq\n"
 );
 
-static BOOL ggSpotlightTextBounds(uintptr_t *outStart, uintptr_t *outEnd) {
+static BOOL ggSpotlightImageBounds(uintptr_t *textStart, uintptr_t *textEnd, uintptr_t *dataStart, uintptr_t *dataEnd) {
     const char *suffix = "/Spotlight.app/Contents/MacOS/Spotlight";
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name || !hasSuffix(name, suffix)) continue;
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        unsigned long sz = 0;
-        uint8_t *text = getsectiondata(hdr, "__TEXT", "__text", &sz);
-        if (text && sz > 0) {
-            *outStart = (uintptr_t)text;
-            *outEnd = (uintptr_t)text + sz;
+        unsigned long textSz = 0, dataSz = 0;
+        uint8_t *text = getsectiondata(hdr, "__TEXT", "__text", &textSz);
+        uint8_t *data = getsectiondata(hdr, "__DATA", "__data", &dataSz);
+        if (text && textSz > 0 && data && dataSz > 0) {
+            *textStart = (uintptr_t)text;
+            *textEnd = (uintptr_t)text + textSz;
+            *dataStart = (uintptr_t)data;
+            *dataEnd = (uintptr_t)data + dataSz;
             return YES;
         }
     }
@@ -342,6 +345,155 @@ static BOOL ggSpotlightTextBounds(uintptr_t *outStart, uintptr_t *outEnd) {
 static BOOL ggCheckIvarOffset(Class cls, const char *name, ptrdiff_t expected) {
     Ivar iv = class_getInstanceVariable(cls, name);
     return iv != NULL && ivar_getOffset(iv) == expected;
+}
+
+static BOOL ggFindBytes(const uint8_t *hay, size_t hayLen, const uint8_t *needle, size_t needleLen, size_t *outPos) {
+    if (needleLen == 0 || hayLen < needleLen) return NO;
+    for (size_t i = 0; i + needleLen <= hayLen; i++) {
+        if (memcmp(hay + i, needle, needleLen) == 0) {
+            if (outPos) *outPos = i;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL ggVerifyWacDoubleHelper(uintptr_t helper, uintptr_t textStart, uintptr_t textEnd) {
+    if (helper < textStart || helper + 96 > textEnd) return NO;
+    const uint8_t *p = (const uint8_t *)helper;
+    static const uint8_t kPrologue[] = { 0x55, 0x48, 0x89, 0xe5 };
+    static const uint8_t kMovRsiRbx[] = { 0x48, 0x89, 0xf3 };
+    static const uint8_t kLoadOff[] = { 0x48, 0x8b, 0x1b, 0x4a, 0x8d, 0x3c, 0x2b };
+    static const uint8_t kLoadDouble[] = { 0xf2, 0x41, 0x0f, 0x10, 0x44, 0x1d, 0x00 };
+    if (memcmp(p, kPrologue, sizeof kPrologue) != 0) return NO;
+    size_t pos1 = 0, pos2 = 0, pos3 = 0;
+    return ggFindBytes(p, 24, kMovRsiRbx, sizeof kMovRsiRbx, &pos1)
+        && ggFindBytes(p + pos1, 80 - pos1, kLoadOff, sizeof kLoadOff, &pos2)
+        && ggFindBytes(p + pos1 + pos2, 96 - pos1 - pos2, kLoadDouble, sizeof kLoadDouble, &pos3);
+}
+
+// Verify each @Observable CGFloat getter thunk:
+// push rbp; mov rsp,rbp; leaq kp(%rip),%rdi; leaq ivarOff(%rip),%rsi; pop rbp; jmp sharedHelper
+static BOOL ggVerifyWacDoubleThunk(uintptr_t fn, uintptr_t textStart, uintptr_t textEnd,
+                                   uintptr_t dataStart, uintptr_t dataEnd,
+                                   int64_t expectedIvar, uintptr_t *sharedHelper) {
+    if (fn < textStart || fn + 24 > textEnd) return NO;
+    const uint8_t *p = (const uint8_t *)fn;
+    static const uint8_t kHead[] = { 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x3d };
+    static const uint8_t kMid[]  = { 0x48, 0x8d, 0x35 };
+    if (memcmp(p, kHead, sizeof kHead) != 0 || memcmp(p + 11, kMid, sizeof kMid) != 0 || p[18] != 0x5d || p[19] != 0xe9) {
+        return NO;
+    }
+    int32_t relRsi = 0, relJmp = 0;
+    memcpy(&relRsi, p + 14, 4);
+    memcpy(&relJmp, p + 20, 4);
+    uintptr_t ivarCell = (uintptr_t)((intptr_t)(fn + 18) + (intptr_t)relRsi);
+    if (ivarCell < dataStart || ivarCell + sizeof(int64_t) > dataEnd) return NO;
+    int64_t actualIvar = 0;
+    memcpy(&actualIvar, (const void *)ivarCell, sizeof actualIvar);
+    if (actualIvar != expectedIvar) return NO;
+    uintptr_t helper = (uintptr_t)((intptr_t)(fn + 24) + (intptr_t)relJmp);
+    if (*sharedHelper == 0) {
+        if (!ggVerifyWacDoubleHelper(helper, textStart, textEnd)) return NO;
+        *sharedHelper = helper;
+    } else if (*sharedHelper != helper) {
+        return NO;
+    }
+    return YES;
+}
+
+// Verify inline @Observable getter reading the exact ivar offset cell + expected return-type load sequence.
+static BOOL ggVerifyWacInlineGetter(uintptr_t fn, uintptr_t textStart, uintptr_t textEnd,
+                                    uintptr_t dataStart, uintptr_t dataEnd,
+                                    int64_t expectedIvar, const uint8_t *loadSeq, size_t loadLen) {
+    if (fn < textStart || fn + 112 > textEnd) return NO;
+    const uint8_t *p = (const uint8_t *)fn;
+    static const uint8_t kPrologue[] = { 0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x18 };
+    static const uint8_t kLeaSelf[]  = { 0x4a, 0x8d, 0x3c, 0x2b };
+    if (memcmp(p, kPrologue, sizeof kPrologue) != 0) return NO;
+    size_t ivarPos = 0;
+    BOOL foundIvar = NO;
+    for (size_t i = sizeof kPrologue; i + 11 <= 84; i++) {
+        if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x1d && memcmp(p + i + 7, kLeaSelf, sizeof kLeaSelf) == 0) {
+            int32_t rel = 0;
+            memcpy(&rel, p + i + 3, 4);
+            uintptr_t ivarCell = (uintptr_t)((intptr_t)(fn + i + 7) + (intptr_t)rel);
+            if (ivarCell < dataStart || ivarCell + sizeof(int64_t) > dataEnd) return NO;
+            int64_t actualIvar = 0;
+            memcpy(&actualIvar, (const void *)ivarCell, sizeof actualIvar);
+            if (actualIvar == expectedIvar) {
+                ivarPos = i + 11;
+                foundIvar = YES;
+                break;
+            }
+        }
+    }
+    if (!foundIvar) return NO;
+    return ggFindBytes(p + ivarPos, 112 - ivarPos, loadSeq, loadLen, NULL);
+}
+
+static BOOL ggVerifyWacDefaultButtonsThunk(uintptr_t fn, uintptr_t textStart, uintptr_t textEnd) {
+    if (fn < textStart || fn + 10 > textEnd) return NO;
+    const uint8_t *p = (const uint8_t *)fn;
+    static const uint8_t kThunk[] = { 0x55, 0x48, 0x89, 0xe5, 0x5d, 0xe9 };
+    static const uint8_t kFrame[] = { 0x55, 0x48, 0x89, 0xe5 };
+    if (memcmp(p, kThunk, sizeof kThunk) != 0) return NO;
+    int32_t rel = 0;
+    memcpy(&rel, p + 6, 4);
+    uintptr_t target = (uintptr_t)((intptr_t)(fn + 10) + (intptr_t)rel);
+    if (target < textStart || target + sizeof kFrame > textEnd) return NO;
+    return memcmp((const void *)target, kFrame, sizeof kFrame) == 0;
+}
+
+// Fail-closed validator for all 8 required (+1 optional) WindowAnimationCoordinator Swift vtable slots.
+// Exported for offline/unit verification; returns NULL when valid or a concise failure reason otherwise.
+const char *gg_spotlight_validate_wac_vtable(const uint8_t *wacBase, uint32_t classSize,
+                                             uintptr_t textStart, uintptr_t textEnd,
+                                             uintptr_t dataStart, uintptr_t dataEnd,
+                                             int32_t *outPadValid) {
+    if (outPadValid) *outPadValid = 0;
+    if (!wacBase || classSize < 0x310) return "classSize too small";
+    const size_t reqOffsets[8] = { 0x0f8, 0x128, 0x158, 0x188, 0x1b8, 0x248, 0x2e8, 0x300 };
+    uintptr_t fns[8];
+    for (size_t i = 0; i < 8; i++) {
+        memcpy(&fns[i], wacBase + reqOffsets[i], sizeof(uintptr_t));
+        if (fns[i] < textStart || fns[i] >= textEnd) return "vtable slot outside Spotlight __text";
+        for (size_t j = 0; j < i; j++) {
+            if (fns[i] == fns[j]) return "duplicate vtable slot";
+        }
+    }
+    const int64_t dblIvars[5] = { 8, 16, 24, 32, 40 };
+    uintptr_t sharedHelper = 0;
+    for (size_t i = 0; i < 5; i++) {
+        if (!ggVerifyWacDoubleThunk(fns[i], textStart, textEnd, dataStart, dataEnd, dblIvars[i], &sharedHelper)) {
+            return "vtable double thunk mismatch";
+        }
+    }
+    static const uint8_t kBoolLoad[] = { 0x41, 0x0f, 0xb6, 0x44, 0x1d, 0x00 }; // movzbl (%r13,%rbx), %eax
+    if (!ggVerifyWacInlineGetter(fns[5], textStart, textEnd, dataStart, dataEnd, 88, kBoolLoad, sizeof kBoolLoad)) {
+        return "vtable horizExpanded getter mismatch";
+    }
+    static const uint8_t kArrLoad[] = { 0x49, 0x8b, 0x5c, 0x1d, 0x00, 0x48, 0x89, 0xdf, 0xe8 }; // movq (%r13,%rbx),%rbx; movq %rbx,%rdi; callq
+    if (!ggVerifyWacInlineGetter(fns[6], textStart, textEnd, dataStart, dataEnd, 112, kArrLoad, sizeof kArrLoad)) {
+        return "vtable buttonStates getter mismatch";
+    }
+    if (!ggVerifyWacDefaultButtonsThunk(fns[7], textStart, textEnd)) {
+        return "vtable defaultButtonStates mismatch";
+    }
+    if (outPadValid) {
+        uintptr_t padFn = 0;
+        memcpy(&padFn, wacBase + 0x1e8, sizeof(uintptr_t));
+        static const uint8_t kPadLoad[] = {
+            0xf2, 0x41, 0x0f, 0x10, 0x44, 0x1d, 0x00, // movsd (%r13,%rbx), %xmm0
+            0xf2, 0x41, 0x0f, 0x10, 0x4c, 0x1d, 0x08, // movsd 0x8(%r13,%rbx), %xmm1
+            0xf2, 0x41, 0x0f, 0x10, 0x54, 0x1d, 0x10, // movsd 0x10(%r13,%rbx), %xmm2
+            0xf2, 0x41, 0x0f, 0x10, 0x5c, 0x1d, 0x18, // movsd 0x18(%r13,%rbx), %xmm3
+        };
+        if (ggVerifyWacInlineGetter(padFn, textStart, textEnd, dataStart, dataEnd, 48, kPadLoad, sizeof kPadLoad)) {
+            *outPadValid = 1;
+        }
+    }
+    return NULL;
 }
 
 static BOOL ggInstallSwiftHooks(void) {
@@ -357,13 +509,13 @@ static BOOL ggInstallSwiftHooks(void) {
     gSwiftBridgeObjectRetain = (void *(*)(void *))dlsym(RTLD_DEFAULT, "swift_bridgeObjectRetain");
     gSwiftBridgeObjectRelease = (void (*)(void *))dlsym(RTLD_DEFAULT, "swift_bridgeObjectRelease");
 
-    uintptr_t textStart = 0, textEnd = 0;
+    uintptr_t textStart = 0, textEnd = 0, dataStart = 0, dataEnd = 0;
     if (!wacCls) {
         vtableReason = "missing WindowAnimationCoordinator";
     } else if (!gSwiftEmptyArrayStorage || !gSwiftBridgeObjectRetain || !gSwiftBridgeObjectRelease) {
         vtableReason = "missing swift runtime array symbols";
-    } else if (!ggSpotlightTextBounds(&textStart, &textEnd)) {
-        vtableReason = "missing Spotlight __TEXT";
+    } else if (!ggSpotlightImageBounds(&textStart, &textEnd, &dataStart, &dataEnd)) {
+        vtableReason = "missing Spotlight __TEXT/__DATA";
     } else if (!ggCheckIvarOffset(wacCls, "_collapsedWindowHeight", 8)
                || !ggCheckIvarOffset(wacCls, "_immediateWindowHeight", 16)
                || !ggCheckIvarOffset(wacCls, "_animatedWindowHeight", 24)
@@ -375,8 +527,12 @@ static BOOL ggInstallSwiftHooks(void) {
     } else {
         uintptr_t base = (uintptr_t)wacCls;
         uint32_t classSize = *(const uint32_t *)(base + 0x38);
-        if (classSize < 0x310) {
-            vtableReason = "classSize too small";
+        int32_t padSlotValid = 0;
+        const char *vtableErr = gg_spotlight_validate_wac_vtable((const uint8_t *)base, classSize,
+                                                                 textStart, textEnd, dataStart, dataEnd,
+                                                                 &padSlotValid);
+        if (vtableErr) {
+            vtableReason = vtableErr;
         } else {
             struct { size_t off; void **origOut; void *tramp; } slots[] = {
                 { 0x0f8, &gOrigWacCollapsedHeight,    (void *)gg_tramp_wac_collapsed_height },
@@ -388,17 +544,7 @@ static BOOL ggInstallSwiftHooks(void) {
                 { 0x2e8, &gOrigWacButtonStates,       (void *)gg_tramp_wac_button_states },
                 { 0x300, &gOrigWacDefaultButtonStates,(void *)gg_tramp_wac_default_button_states },
             };
-            BOOL allInText = YES;
-            for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
-                uintptr_t fn = *(const uintptr_t *)(base + slots[i].off);
-                if (fn < textStart || fn >= textEnd) {
-                    allInText = NO;
-                    break;
-                }
-            }
-            if (!allInText) {
-                vtableReason = "vtable slot outside Spotlight __text";
-            } else if (!symStd || !symWidth || symStd == symWidth) {
+            if (!symStd || !symWidth || symStd == symWidth) {
                 vtableReason = "missing or ambiguous platter getters";
             } else {
                 gOrigPlatterWidth = symWidth;
@@ -418,14 +564,11 @@ static BOOL ggInstallSwiftHooks(void) {
                     *slot = slots[i].tramp;
                 }
                 gWacWindowPaddingHooked = NO;
-                if (ggCheckIvarOffset(wacCls, "_windowPadding", 48)) {
-                    uintptr_t padFn = *(const uintptr_t *)(base + 0x1e8);
-                    if (padFn >= textStart && padFn < textEnd) {
-                        void **padSlot = (void **)(base + 0x1e8);
-                        gOrigWacWindowPadding = *padSlot;
-                        *padSlot = (void *)gg_tramp_wac_window_padding;
-                        gWacWindowPaddingHooked = YES;
-                    }
+                if (padSlotValid && ggCheckIvarOffset(wacCls, "_windowPadding", 48)) {
+                    void **padSlot = (void **)(base + 0x1e8);
+                    gOrigWacWindowPadding = *padSlot;
+                    *padSlot = (void *)gg_tramp_wac_window_padding;
+                    gWacWindowPaddingHooked = YES;
                 }
                 gSwiftWidthsReady = YES;
                 vtablePatched = YES;

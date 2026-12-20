@@ -253,12 +253,20 @@ def main():
     if not assets.is_dir():
         print("SKIP offline APP checks (apple-bin not present)")
         return
-    with (root / "docs/multi-build/app.tsv").open() as handle:
-        rows = list(csv.reader(handle, delimiter="\t"))[1:]
+    rows = []
+    if "--imports-only" not in sys.argv:
+        with (root / "docs/multi-build/app.tsv").open() as handle:
+            rows = list(csv.reader(handle, delimiter="\t"))[1:]
     manifest = root / "ggapp/build/obj/spisyms.c"
     if len(sys.argv) > 3:
         manifest = Path(sys.argv[3])
     need = checked_imports(manifest)
+    notif_manifest = manifest.with_name("notif-spisyms.c")
+    notif_need = set()
+    if notif_manifest.is_file():
+        for line in notif_manifest.read_text().splitlines():
+            if '"$' in line:
+                notif_need.add("_" + line.split('"')[1])
     builds = sorted(p for p in assets.glob("macos26.*-*") if not p.name.endswith("-supplemental"))
     assert builds, "apple-bin exists but no retained build folders"
     total = 0
@@ -276,6 +284,20 @@ def main():
             images[name] = Image(matches[0])
         exports = images["SwiftUI"].exports() | images["SwiftUICore"].exports()
         assert need <= exports.keys(), (buildid, sorted(need - exports.keys())[:5])
+        if notif_need:
+            assert notif_need <= exports.keys(), (buildid, "GGNotificationUI", sorted(notif_need - exports.keys())[:5])
+            # SwiftUI.ButtonStyle protocol descriptor contract used by GGNotificationUI.dylib.
+            sw = images["SwiftUI"]
+            bs_mp = exports["_$s7SwiftUI11ButtonStyleMp"]
+            assert struct.unpack("<II", sw.read(bs_mp + 12, 8)) == (1, 3), (buildid, "ButtonStyleMp count")
+            bs_flags = [struct.unpack("<I", sw.read(bs_mp + 24 + 12 + i * 8, 4))[0] for i in range(3)]
+            assert bs_flags == [8, 7, 0x11], (buildid, "ButtonStyleMp flags", bs_flags)
+            for idx, req in enumerate((
+                "_$s7SwiftUI11ButtonStyleP4BodyAC_AA4ViewTn",
+                "_$s4Body7SwiftUI11ButtonStylePTl",
+                "_$s7SwiftUI11ButtonStyleP8makeBody13configuration0F0QzAA0cD13ConfigurationV_tFTq",
+            )):
+                assert exports[req] == bs_mp + 36 + idx * 8, (buildid, "ButtonStyleMp anchor", req)
         # SegmentedMaterial.m resolves these resilient entry points at runtime.
         control = {"_$s13DesignLibrary21GlassMaterialProviderV" + suffix for suffix in (
             "Ma", "13ConfigurationVMa", "13ContentEffectVMa", "7OptionsVMa",
@@ -286,7 +308,8 @@ def main():
         missing = control - images["DesignLibrary"].exports().keys()
         assert not missing, (buildid, "segmented control provider", sorted(missing))
         if "--imports-only" in sys.argv:
-            print(f"OK  {buildid} all {len(need)} SwiftUI-related imports exported")
+            suffix = f" + {len(notif_need)} GGNotificationUI imports & ButtonStyleMp" if notif_need else ""
+            print(f"OK  {buildid} all {len(need)} SwiftUI-related imports{suffix} exported")
             total += 1
             continue
         ownrows = [row for row in rows if row[0] == buildid]

@@ -8,3 +8,4 @@ if [[ ! -d $assets ]]; then
     exit 0
 fi
 python3 $here/offline_check.py $root $assets ${GG_BUILD:-${here:h}/build}/obj/spisyms.c "$@"
+python3 $here/spotlight-offline.py $root $assets

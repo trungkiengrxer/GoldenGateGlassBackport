@@ -2,9 +2,9 @@
 """Offline multi-build ABI verification for NotificationSuppression.m and ScreenshotState.swift.
 
 Cross-checks the exact ObjC encodings and Swift ivars declared in source against the
-metadata-only evidence table docs/multi-build/duplicate-suppression.tsv across all 10
-macOS 26.5 - 26.7.3 builds (no Apple binaries required). When apple-bin/ is present,
-also validates the retained text-only .objc.txt dumps for the 5 distinct build groups.
+metadata-only evidence table docs/multi-build/duplicate-suppression.tsv across all 11
+macOS 26.5 - 26.7.4 builds (no Apple binaries required). When apple-bin/ is present,
+also validates the retained text-only .objc.txt dumps for the 6 distinct build groups.
 """
 import csv
 import os
@@ -20,7 +20,7 @@ SC_SRC = ROOT / "ggapp/Sources/ScreenshotState.swift"
 EXPECTED_BUILDS = [
     "25F71", "25F80", "25F84",
     "25G72", "25G76", "25G83",
-    "25G229", "25G241", "25G332", "25G342",
+    "25G229", "25G241", "25G332", "25G342", "25G429",
 ]
 
 REP_META_DIRS = {
@@ -29,6 +29,7 @@ REP_META_DIRS = {
     "25G83":  "macos26.6.2-25G83/metadata",
     "25G229": "macos26.7-25G229/metadata",
     "25G342": "macos26.7.3-25G342/metadata",
+    "25G429": "macos26.7.4-25G429/metadata",
 }
 
 CLASS_MAP = {
