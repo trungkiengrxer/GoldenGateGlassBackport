@@ -165,62 +165,103 @@ static void checkAppearance(void) {
 static void checkImage(const char *path) {
     int fd = open(path, O_RDONLY);
     struct stat st;
-    assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0x39b060);
+    assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0x39b100);
     uint8_t *image = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-    assert(image != MAP_FAILED && !imageFailure((const void *)image));
-    const size_t sites[] = {0x1445a9, 0x1457ee, 0x39ae6c, 0x39acef, 0x241f5c, 0x144c79, 0x39ae9f, 0x26f584};
+    const GGBentoLayout *layout = NULL;
+    assert(image != MAP_FAILED && !imageMatch((const void *)image, &layout) && layout != NULL);
+    // Flip a bit in LC_UUID and confirm fail-closed rejection with zero patching.
+    const struct mach_header_64 *hdr = (const void *)image;
+    struct load_command *cmd = (void *)(hdr + 1);
+    uint8_t *uuidBytes = NULL;
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        if (cmd->cmd == LC_UUID) { uuidBytes = ((struct uuid_command *)cmd)->uuid; break; }
+        cmd = (void *)((uint8_t *)cmd + cmd->cmdsize);
+    }
+    assert(uuidBytes != NULL);
+    uuidBytes[0] ^= 0xff;
+    const char *uuidErr = imageMatch((const void *)image, NULL);
+    assert(uuidErr && strstr(uuidErr, "ControlCenter UUID mismatch: "));
+    images[2] = (const void *)image;
+    assert(gg_bento_install() != NULL);
+    assert(!memcmp(image + layout->presentSite, presentEntry, sizeof presentEntry));
+    assert(!memcmp(image + layout->closeSite, closeEntry, sizeof closeEntry));
+    assert(!memcmp(image + layout->cleanupSite, layout->cleanupEntry, sizeof layout->cleanupEntry));
+    assert(!memcmp(image + layout->deadlineSite, layout->deadlineEntry, sizeof layout->deadlineEntry));
+    assert(!memcmp(image + layout->appearanceSite, layout->appearanceEntry, sizeof layout->appearanceEntry));
+    images[2] = &_mh_execute_header;
+    uuidBytes[0] ^= 0xff;
+    assert(!imageMatch((const void *)image, NULL));
+
+    const size_t sites[] = {
+        layout->presentSite, layout->closeSite, layout->delaySite, layout->replaceCallerSite,
+        layout->fadeStateSite, layout->cleanupSite, layout->deadlineSite, layout->appearanceSite
+    };
     for (unsigned i = 0; i < sizeof sites / sizeof sites[0]; ++i) {
         image[sites[i]] ^= 1;
-        assert(imageFailure((const void *)image));
+        assert(imageMatch((const void *)image, NULL));
         uint8_t openBefore[sizeof presentEntry], closeBefore[sizeof closeEntry], delayBefore[sizeof delayEntry];
-        uint8_t cleanupBefore[sizeof cleanupEntry], deadlineBefore[sizeof deadlineEntry], appearanceBefore[sizeof appearanceEntry];
-        memcpy(appearanceBefore, image + 0x26f584, sizeof appearanceBefore);
-        memcpy(cleanupBefore, image + 0x144c79, sizeof cleanupBefore);
-        memcpy(deadlineBefore, image + 0x39ae9f, sizeof deadlineBefore);
-        memcpy(openBefore, image + 0x1445a9, sizeof openBefore);
-        memcpy(closeBefore, image + 0x1457ee, sizeof closeBefore);
-        memcpy(delayBefore, image + 0x39ae6c, sizeof delayBefore);
+        uint8_t cleanupBefore[sizeof layout->cleanupEntry], deadlineBefore[sizeof layout->deadlineEntry], appearanceBefore[sizeof layout->appearanceEntry];
+        memcpy(appearanceBefore, image + layout->appearanceSite, sizeof appearanceBefore);
+        memcpy(cleanupBefore, image + layout->cleanupSite, sizeof cleanupBefore);
+        memcpy(deadlineBefore, image + layout->deadlineSite, sizeof deadlineBefore);
+        memcpy(openBefore, image + layout->presentSite, sizeof openBefore);
+        memcpy(closeBefore, image + layout->closeSite, sizeof closeBefore);
+        memcpy(delayBefore, image + layout->delaySite, sizeof delayBefore);
         images[2] = (const void *)image;
         assert(gg_bento_install());
-        assert(!memcmp(openBefore, image + 0x1445a9, sizeof openBefore));
-        assert(!memcmp(closeBefore, image + 0x1457ee, sizeof closeBefore));
-        assert(!memcmp(delayBefore, image + 0x39ae6c, sizeof delayBefore));
-        assert(!memcmp(cleanupBefore, image + 0x144c79, sizeof cleanupBefore));
-        assert(!memcmp(deadlineBefore, image + 0x39ae9f, sizeof deadlineBefore));
-        assert(!memcmp(appearanceBefore, image + 0x26f584, sizeof appearanceBefore));
+        assert(!memcmp(openBefore, image + layout->presentSite, sizeof openBefore));
+        assert(!memcmp(closeBefore, image + layout->closeSite, sizeof closeBefore));
+        assert(!memcmp(delayBefore, image + layout->delaySite, sizeof delayBefore));
+        assert(!memcmp(cleanupBefore, image + layout->cleanupSite, sizeof cleanupBefore));
+        assert(!memcmp(deadlineBefore, image + layout->deadlineSite, sizeof deadlineBefore));
+        assert(!memcmp(appearanceBefore, image + layout->appearanceSite, sizeof appearanceBefore));
         images[2] = &_mh_execute_header;
         image[sites[i]] ^= 1;
-        assert(!imageFailure((const void *)image));
+        assert(!imageMatch((const void *)image, NULL));
     }
     // Window allocation/init and SwiftUI state setters are not patch sites.
+    const size_t windowReleaseSite = layout->cleanupSite + 0xd2;
+    const size_t allocationSite = layout->presentSite + 0xe5;
+    const size_t setterSite = layout->appearanceSite - 0x2abe;
+    const size_t nativeFadeSite = layout->fadeStateSite - 0x45;
+    const size_t nativeScheduleSite = layout->deadlineSite + sizeof layout->deadlineEntry;
     uint8_t allocation[40], setter[5], nativeFade[0x600], nativeSchedule[0x147], windowRelease[15];
-    memcpy(windowRelease, image + 0x144d4b, sizeof windowRelease);
-    memcpy(allocation, image + 0x14468e, sizeof allocation);
-    memcpy(setter, image + 0x26cac6, sizeof setter);
-    memcpy(nativeFade, image + 0x241f17, sizeof nativeFade);
-    memcpy(nativeSchedule, image + 0x39aeae, sizeof nativeSchedule);
+    memcpy(windowRelease, image + windowReleaseSite, sizeof windowRelease);
+    memcpy(allocation, image + allocationSite, sizeof allocation);
+    memcpy(setter, image + setterSite, sizeof setter);
+    memcpy(nativeFade, image + nativeFadeSite, sizeof nativeFade);
+    memcpy(nativeSchedule, image + nativeScheduleSite, sizeof nativeSchedule);
     // Install into this private data mapping, not the running test image or the
     // installed ControlCenter. Native continuations are replaced only in the
     // harness, so executing the patched entries never calls unbound Apple imports.
     images[2] = (const void *)image;
     assert(!gg_bento_install());
-    assert(!memcmp(allocation, image + 0x14468e, sizeof allocation));
-    assert(!memcmp(setter, image + 0x26cac6, sizeof setter));
-    assert(!memcmp(nativeFade, image + 0x241f17, sizeof nativeFade));
-    assert(!memcmp(nativeSchedule, image + 0x39aeae, sizeof nativeSchedule));
-    assert(!memcmp(windowRelease, image + 0x144d4b, sizeof windowRelease));
+    assert(!memcmp(allocation, image + allocationSite, sizeof allocation));
+    assert(!memcmp(setter, image + setterSite, sizeof setter));
+    assert(!memcmp(nativeFade, image + nativeFadeSite, sizeof nativeFade));
+    assert(!memcmp(nativeSchedule, image + nativeScheduleSite, sizeof nativeSchedule));
+    assert(!memcmp(windowRelease, image + windowReleaseSite, sizeof windowRelease));
+    assert(bentoClass == (uintptr_t)(image + layout->bentoClass));
+    assert(solariumClass == (uintptr_t)(image + layout->solariumClass));
+    assert(requestReturn == (uintptr_t)(image + layout->replaceCallerSite + sizeof layout->replaceCallerEntry));
+    assert(endModalSession == (void *)(image + layout->endModalSession));
+    assert(presentBody == (void *)(image + layout->presentSite + sizeof presentEntry));
+    assert(closeBody == (void *)(image + layout->closeSite + sizeof closeEntry));
+    assert(deadlineBody == (void *)(image + layout->deadlineSite + sizeof layout->deadlineEntry));
+    assert(cleanupBody == (void *)(image + layout->cleanupSite + sizeof layout->cleanupEntry));
     uintptr_t destination;
-    assert(!memcmp(image + 0x39ae6c, delayEntry, sizeof delayEntry));
-    memcpy(&destination, image + 0x39ae9f + 2, sizeof destination);
-    assert(destination == (uintptr_t)presentationDeadline && image[0x39ae9f + 14] == 0x90);
-    uint8_t *appearancePage = (void *)trunc_page((uintptr_t)image + 0x26f590);
+    assert(!memcmp(image + layout->delaySite, delayEntry, sizeof delayEntry));
+    memcpy(&destination, image + layout->deadlineSite + 2, sizeof destination);
+    assert(destination == (uintptr_t)presentationDeadline && image[layout->deadlineSite + 14] == 0x90);
+    const size_t appearanceCont = layout->appearanceSite + sizeof layout->appearanceEntry;
+    uint8_t *appearancePage = (void *)trunc_page((uintptr_t)image + appearanceCont);
     assert(!mprotect(appearancePage, vm_page_size, PROT_READ | PROT_WRITE));
-    patchJump(image + 0x26f590, (uintptr_t)finishAppearance, 12);
+    patchJump(image + appearanceCont, (uintptr_t)finishAppearance, 12);
     assert(!mprotect(appearancePage, vm_page_size, PROT_READ | PROT_EXEC));
-    assert(appearanceQueue == (void *)(image + 0x5bb238));
-    assert(appearanceBody == (void *)(image + 0x26f590));
+    assert(appearanceQueue == (void *)(image + layout->appearanceQueue));
+    assert(appearanceBody == (void *)(image + appearanceCont));
     appearanceQueue = (void *)nativeAppearanceQueue;
-    appearanceEntryHook = (void *)(image + 0x26f584);
+    appearanceEntryHook = (void *)(image + layout->appearanceSite);
     assert(runAppearance() == 1 && queuedAppearances == releasedAppearances);
     appearanceEntryHook = enqueueAppearance;
     deadlineBody = finishDeadline;
@@ -228,19 +269,20 @@ static void checkImage(const char *path) {
     closeBody = finishClose;
     delayedBody = finishDelayed;
     immediateBody = finishImmediate;
-    cleanupBody = (void *)(image + 0x144c86);
+    const size_t cleanupCont = layout->cleanupSite + sizeof layout->cleanupEntry;
+    cleanupBody = (void *)(image + cleanupCont);
     uintptr_t module = bentoClass, menu[12] = {0}, fade[8] = {0};
     menu[2] = (uintptr_t)fade;
     menu[8] = menu[10] = menu[11] = 1;
     menu[9] = (uintptr_t)&module;
-    uint8_t *endPage = (void *)trunc_page((uintptr_t)image + 0x9b254);
-    patchJump(image + 0x9b254, (uintptr_t)recordNativeEnd, 12);
+    uint8_t *endPage = (void *)trunc_page((uintptr_t)image + layout->endModalSession);
+    patchJump(image + layout->endModalSession, (uintptr_t)recordNativeEnd, 12);
     assert(!mprotect(endPage, vm_page_size, PROT_READ | PROT_EXEC));
-    uint8_t *cleanupPage = (void *)trunc_page((uintptr_t)image + 0x144c86);
+    uint8_t *cleanupPage = (void *)trunc_page((uintptr_t)image + cleanupCont);
     assert(!mprotect(cleanupPage, vm_page_size, PROT_READ | PROT_WRITE));
-    patchJump(image + 0x144c86, (uintptr_t)finishNativeEnd, 14);
+    patchJump(image + cleanupCont, (uintptr_t)finishNativeEnd, 14);
     assert(!mprotect(cleanupPage, vm_page_size, PROT_READ | PROT_EXEC));
-    nativeEndEntry = (void *)(image + 0x144c79);
+    nativeEndEntry = (void *)(image + layout->cleanupSite);
     for (unsigned i = 0; i < 3; ++i) {
         module = i == 0 ? bentoClass : i == 1 ? solariumClass : 3;
         nativeEndTarget = i != 2;
@@ -257,27 +299,29 @@ static void checkImage(const char *path) {
     typedef void (*Present)(uintptr_t *, uintptr_t, uintptr_t, uintptr_t *, uintptr_t *, int, uintptr_t);
     typedef void __attribute__((swiftcall)) (*Close)(int, __attribute__((swift_context)) uintptr_t *);
     presented = 0;
-    ((Present)(image + 0x1445a9))(&module, 11, 22, menu, fade, 1, 33);
+    ((Present)(image + layout->presentSite))(&module, 11, 22, menu, fade, 1, 33);
     assert(presented == 1 && received[6] == 33);
-    ((Close)(image + 0x1457ee))(1, menu);
+    ((Close)(image + layout->closeSite))(1, menu);
     assert(animated == 1 && coordinator == (uintptr_t)menu);
     fade[7] = 1;
     animated = -1;
-    ((Close)(image + 0x1457ee))(1, menu);
+    ((Close)(image + layout->closeSite))(1, menu);
     assert(animated == -1);
     // Execute the original branch bytes, replacing only its test continuations.
-    uint8_t *branchPage = (void *)trunc_page((uintptr_t)image + 0x39ae6c);
-    size_t branchSize = round_page((uintptr_t)image + 0x39b068) - (uintptr_t)branchPage;
+    const size_t delayedCont = layout->delaySite + 0xe;
+    const size_t immediateCont = layout->delaySite + 0x1f0;
+    uint8_t *branchPage = (void *)trunc_page((uintptr_t)image + layout->delaySite);
+    size_t branchSize = round_page((uintptr_t)image + immediateCont + 12) - (uintptr_t)branchPage;
     assert(!mprotect(branchPage, branchSize, PROT_READ | PROT_WRITE));
-    patchJump(image + 0x39ae7a, (uintptr_t)finishDelayed, 12);
-    patchJump(image + 0x39b05c, (uintptr_t)finishImmediate, 12);
+    patchJump(image + delayedCont, (uintptr_t)finishDelayed, 12);
+    patchJump(image + immediateCont, (uintptr_t)finishImmediate, 12);
     assert(!mprotect(branchPage, branchSize, PROT_READ | PROT_EXEC));
-    branchEntry = (void *)(image + 0x39ae6c);
+    branchEntry = (void *)(image + layout->delaySite);
     assert(choose(&module, 1) == 2 && choose(&module, 0) == 1);
     module = 3;
     assert(choose(&module, 1) == 2 && choose(&module, 0) == 1);
     branchEntry = nativePresentationBranch;
-    deadlineEntryHook = (void *)(image + 0x39ae9f);
+    deadlineEntryHook = (void *)(image + layout->deadlineSite);
     module = bentoClass;
     assert(deadline(&module) == 0.0);
     module = solariumClass;
@@ -285,7 +329,7 @@ static void checkImage(const char *path) {
     module = 3;
     assert(deadline(&module) == 0.1 && deadline(NULL) == 0.1);
     deadlineEntryHook = presentationDeadline;
-    cleanupEntryHook = (void *)(image + 0x144c79);
+    cleanupEntryHook = (void *)(image + layout->cleanupSite);
     module = bentoClass;
     checkCleanup(menu, true);
     module = solariumClass;
@@ -395,6 +439,6 @@ int main(int argc, char **argv) {
     images[0] = &_mh_execute_header;
     assert(strstr(gg_bento_install(), "ControlCenter UUID mismatch: "));
     assert(strstr(machFailure("mach_vm_protect", KERN_PROTECTION_FAILURE), "kr=2"));
-    assert(imageFailure(NULL));
+    assert(imageMatch(NULL, NULL));
     puts("OK  Bento native coordination, animation, cancellation, immediate replacement and sibling isolation");
 }

@@ -1,4 +1,4 @@
-// ControlCenter 25G72/25G429, Intel only. Verified identical patch regions and layouts.
+// ControlCenter 25F71-25G429 (macOS 26.5-26.7.4), Intel only. Verified patch regions and layouts.
 // Backport request coordination, not the 27 view ABI.
 #include <stdint.h>
 #include <stdbool.h>
@@ -105,12 +105,63 @@ __attribute__((naked,noinline)) static void enqueueAppearance(void) {
             "movq -0x30(%rbp), %r13; movq %r15, %rdi; jmpq *_appearanceBody(%rip)");
 }
 
-static const uint8_t appearanceEntry[] = {0xe8,0xaf,0xbc,0x34,0x00,0x4c,0x8b,0x6d,0xd0,0x4c,0x89,0xff};
-static const uint8_t cleanupEntry[] = {0x4c,0x8b,0x6d,0xd0,0xe8,0xd2,0x65,0xf5,0xff,0x48,0x8b,0x7b,0x40};
+typedef struct {
+    uint32_t appearanceSite, cleanupSite, presentSite, closeSite;
+    uint32_t delaySite, deadlineSite, replaceCallerSite, fadeStateSite;
+    uint32_t bentoClass, solariumClass, endModalSession, appearanceQueue;
+    uint8_t appearanceEntry[12];
+    uint8_t cleanupEntry[13];
+    uint8_t deadlineEntry[15];
+    uint8_t replaceCallerEntry[8];
+} GGBentoLayout;
+
+typedef struct {
+    uint8_t uuid[16];
+    const GGBentoLayout *layout;
+} GGBentoProfile;
+
 static const uint8_t presentEntry[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
 static const uint8_t closeEntry[] = {0x55,0x48,0x89,0xe5,0x41,0x56,0x41,0x55,0x53,0x50,0x4d,0x89,0xee,0x89,0xfb};
 static const uint8_t delayEntry[] = {0x80,0x7d,0xd4,0x00,0x4c,0x8b,0x75,0x88,0x0f,0x84,0xe2,0x01,0x00,0x00};
-static const uint8_t deadlineEntry[] = {0xf2,0x0f,0x10,0x05,0x71,0x58,0x22,0x00,0x4c,0x8b,0xb5,0xf0,0xfe,0xff,0xff};
+static const uint8_t fadeStateEntry[] = {0x41,0xc6,0x45,0x38,0x01};
+
+// macOS 26.5-26.5.2 (25F71, 25F80, 25F84).
+static const GGBentoLayout layout265 = {
+    .appearanceSite = 0x26f5a4, .cleanupSite = 0x144c99, .presentSite = 0x1445c9, .closeSite = 0x14580e,
+    .delaySite = 0x39aeac, .deadlineSite = 0x39aedf, .replaceCallerSite = 0x39ad2f, .fadeStateSite = 0x241f7c,
+    .bentoClass = 0x7c68c8, .solariumClass = 0x7b1250, .endModalSession = 0x9b254, .appearanceQueue = 0x5bb3c8,
+    .appearanceEntry = {0xe8,0x1f,0xbe,0x34,0x00,0x4c,0x8b,0x6d,0xd0,0x4c,0x89,0xff},
+    .cleanupEntry = {0x4c,0x8b,0x6d,0xd0,0xe8,0xb2,0x65,0xf5,0xff,0x48,0x8b,0x7b,0x40},
+    .deadlineEntry = {0xf2,0x0f,0x10,0x05,0xd1,0x59,0x22,0x00,0x4c,0x8b,0xb5,0xf0,0xfe,0xff,0xff},
+    .replaceCallerEntry = {0x4d,0x89,0xfd,0xe8,0xd7,0xaa,0xda,0xff},
+};
+
+// macOS 26.6-26.7.4 (25G72, 25G76, 25G83, 25G229, 25G241, 25G332, 25G342, 25G429).
+static const GGBentoLayout layout266 = {
+    .appearanceSite = 0x26f584, .cleanupSite = 0x144c79, .presentSite = 0x1445a9, .closeSite = 0x1457ee,
+    .delaySite = 0x39ae6c, .deadlineSite = 0x39ae9f, .replaceCallerSite = 0x39acef, .fadeStateSite = 0x241f5c,
+    .bentoClass = 0x7c68b8, .solariumClass = 0x7b1240, .endModalSession = 0x9b254, .appearanceQueue = 0x5bb238,
+    .appearanceEntry = {0xe8,0xaf,0xbc,0x34,0x00,0x4c,0x8b,0x6d,0xd0,0x4c,0x89,0xff},
+    .cleanupEntry = {0x4c,0x8b,0x6d,0xd0,0xe8,0xd2,0x65,0xf5,0xff,0x48,0x8b,0x7b,0x40},
+    .deadlineEntry = {0xf2,0x0f,0x10,0x05,0x71,0x58,0x22,0x00,0x4c,0x8b,0xb5,0xf0,0xfe,0xff,0xff},
+    .replaceCallerEntry = {0x4d,0x89,0xfd,0xe8,0xf7,0xaa,0xda,0xff},
+};
+
+// Deduplicated x86_64 LC_UUID profiles covering all 11 verified ControlCenter builds.
+static const GGBentoProfile profiles[] = {
+    // 25F71, 25F80, 25F84 (48BFAEA3-5117-38BF-A1E1-CAD309608034)
+    {{0x48,0xbf,0xae,0xa3,0x51,0x17,0x38,0xbf,0xa1,0xe1,0xca,0xd3,0x09,0x60,0x80,0x34}, &layout265},
+    // 25G72, 25G76 (1A9E8863-4F43-373C-9B31-3387D106F3EF)
+    {{0x1a,0x9e,0x88,0x63,0x4f,0x43,0x37,0x3c,0x9b,0x31,0x33,0x87,0xd1,0x06,0xf3,0xef}, &layout266},
+    // 25G83 (3111DA9B-A125-3782-AFAB-08982008FFA0)
+    {{0x31,0x11,0xda,0x9b,0xa1,0x25,0x37,0x82,0xaf,0xab,0x08,0x98,0x20,0x08,0xff,0xa0}, &layout266},
+    // 25G229, 25G241 (77C442BB-69DD-3C2D-B76F-DBF475AF4320)
+    {{0x77,0xc4,0x42,0xbb,0x69,0xdd,0x3c,0x2d,0xb7,0x6f,0xdb,0xf4,0x75,0xaf,0x43,0x20}, &layout266},
+    // 25G332, 25G342 (755D00D7-E286-327B-B2C8-8F0BBBB7CE3D)
+    {{0x75,0x5d,0x00,0xd7,0xe2,0x86,0x32,0x7b,0xb2,0xc8,0x8f,0x0b,0xbb,0xb7,0xce,0x3d}, &layout266},
+    // 25G429 (697711D3-DE9D-33F6-8D7A-830062D3D792)
+    {{0x69,0x77,0x11,0xd3,0xde,0x9d,0x33,0xf6,0x8d,0x7a,0x83,0x00,0x62,0xd3,0xd7,0x92}, &layout266},
+};
 static char detail[192];
 
 static const char *machFailure(const char *step, kern_return_t kr) {
@@ -118,9 +169,7 @@ static const char *machFailure(const char *step, kern_return_t kr) {
     return detail;
 }
 
-static const char *imageFailure(const struct mach_header_64 *h) {
-    static const uint8_t uuid[] = {0x1a,0x9e,0x88,0x63,0x4f,0x43,0x37,0x3c,0x9b,0x31,0x33,0x87,0xd1,0x06,0xf3,0xef};
-    static const uint8_t uuid2674[] = {0x69,0x77,0x11,0xd3,0xde,0x9d,0x33,0xf6,0x8d,0x7a,0x83,0x00,0x62,0xd3,0xd7,0x92};
+static const char *imageMatch(const struct mach_header_64 *h, const GGBentoLayout **matched) {
     if (!h) return "missing main image header";
     if (h->magic != MH_MAGIC_64) return "invalid Mach-O header";
     if (h->cputype != CPU_TYPE_X86_64) return "unsupported ControlCenter architecture";
@@ -130,20 +179,36 @@ static const char *imageFailure(const struct mach_header_64 *h) {
         if (cmd->cmd == LC_UUID) {
             const uint8_t *base = (const void *)h;
             const uint8_t *actual = ((const struct uuid_command *)cmd)->uuid;
-            if (memcmp(actual, uuid, sizeof uuid) && memcmp(actual, uuid2674, sizeof uuid2674)) {
+            const GGBentoLayout *layout = NULL;
+            for (size_t p = 0; p < sizeof profiles / sizeof profiles[0]; ++p) {
+                if (memcmp(actual, profiles[p].uuid, sizeof profiles[p].uuid) == 0) {
+                    layout = profiles[p].layout;
+                    break;
+                }
+            }
+            if (!layout) {
                 uuid_string_t value;
                 uuid_unparse_upper(actual, value);
                 snprintf(detail, sizeof detail, "ControlCenter UUID mismatch: %s", value);
                 return detail;
             }
-            if (memcmp(base + 0x26f584, appearanceEntry, sizeof appearanceEntry)) return "appearance enqueue signature mismatch";
-            if (memcmp(base + 0x144c79, cleanupEntry, sizeof cleanupEntry)) return "cleanup close boundary signature mismatch";
-            if (memcmp(base + 0x1445a9, presentEntry, sizeof presentEntry)) return "present signature mismatch";
-            if (memcmp(base + 0x1457ee, closeEntry, sizeof closeEntry)) return "close signature mismatch";
-            if (memcmp(base + 0x39ae6c, delayEntry, sizeof delayEntry)) return "presentation branch signature mismatch";
-            if (memcmp(base + 0x39ae9f, deadlineEntry, sizeof deadlineEntry)) return "presentation deadline signature mismatch";
-            if (memcmp(base + 0x39acef, "\x4d\x89\xfd\xe8\xf7\xaa\xda\xff", 8)) return "replacement caller signature mismatch";
-            if (memcmp(base + 0x241f5c, "\x41\xc6\x45\x38\x01", 5)) return "fade state signature mismatch";
+            if (memcmp(base + layout->appearanceSite, layout->appearanceEntry, sizeof layout->appearanceEntry))
+                return "appearance enqueue signature mismatch";
+            if (memcmp(base + layout->cleanupSite, layout->cleanupEntry, sizeof layout->cleanupEntry))
+                return "cleanup close boundary signature mismatch";
+            if (memcmp(base + layout->presentSite, presentEntry, sizeof presentEntry))
+                return "present signature mismatch";
+            if (memcmp(base + layout->closeSite, closeEntry, sizeof closeEntry))
+                return "close signature mismatch";
+            if (memcmp(base + layout->delaySite, delayEntry, sizeof delayEntry))
+                return "presentation branch signature mismatch";
+            if (memcmp(base + layout->deadlineSite, layout->deadlineEntry, sizeof layout->deadlineEntry))
+                return "presentation deadline signature mismatch";
+            if (memcmp(base + layout->replaceCallerSite, layout->replaceCallerEntry, sizeof layout->replaceCallerEntry))
+                return "replacement caller signature mismatch";
+            if (memcmp(base + layout->fadeStateSite, fadeStateEntry, sizeof fadeStateEntry))
+                return "fade state signature mismatch";
+            if (matched) *matched = layout;
             return NULL;
         }
         cmd = (const void *)((const uint8_t *)cmd + cmd->cmdsize);
@@ -165,32 +230,33 @@ const char *gg_bento_install(void) {
         const struct mach_header *header = _dyld_get_image_header(i);
         if (header && header->filetype == MH_EXECUTE) { base = (uint8_t *)header; break; }
     }
-    const char *failure = imageFailure((const void *)base);
+    const GGBentoLayout *layout = NULL;
+    const char *failure = imageMatch((const void *)base, &layout);
     if (failure) return failure;
-    bentoClass = (uintptr_t)(base + 0x7c68b8);
-    solariumClass = (uintptr_t)(base + 0x7b1240);
-    requestReturn = (uintptr_t)(base + 0x39acf7);
-    cleanupBody = (void *)(base + 0x144c79 + sizeof cleanupEntry);
-    endModalSession = (void *)(base + 0x9b254);
-    presentBody = (void *)(base + 0x1445a9 + sizeof presentEntry);
-    closeBody = (void *)(base + 0x1457ee + sizeof closeEntry);
-    deadlineBody = (void *)(base + 0x39ae9f + sizeof deadlineEntry);
-    appearanceQueue = (void *)(base + 0x5bb238);
-    appearanceBody = (void *)(base + 0x26f584 + sizeof appearanceEntry);
+    bentoClass = (uintptr_t)(base + layout->bentoClass);
+    solariumClass = (uintptr_t)(base + layout->solariumClass);
+    requestReturn = (uintptr_t)(base + layout->replaceCallerSite + sizeof layout->replaceCallerEntry);
+    cleanupBody = (void *)(base + layout->cleanupSite + sizeof layout->cleanupEntry);
+    endModalSession = (void *)(base + layout->endModalSession);
+    presentBody = (void *)(base + layout->presentSite + sizeof presentEntry);
+    closeBody = (void *)(base + layout->closeSite + sizeof closeEntry);
+    deadlineBody = (void *)(base + layout->deadlineSite + sizeof layout->deadlineEntry);
+    appearanceQueue = (void *)(base + layout->appearanceQueue);
+    appearanceBody = (void *)(base + layout->appearanceSite + sizeof layout->appearanceEntry);
     // Stage and protect all five sites before a single remap. If any step fails,
     // the original executable is untouched. Only these instructions are replaced.
-    mach_vm_address_t start = trunc_page((uintptr_t)base + 0x1445a9);
-    mach_vm_size_t size = round_page((uintptr_t)base + 0x39ae9f + sizeof deadlineEntry) - start;
+    mach_vm_address_t start = trunc_page((uintptr_t)base + layout->presentSite);
+    mach_vm_size_t size = round_page((uintptr_t)base + layout->deadlineSite + sizeof layout->deadlineEntry) - start;
     mach_vm_address_t copy = 0;
     mach_port_t task = mach_task_self();
     kern_return_t kr = mach_vm_allocate(task, &copy, size, VM_FLAGS_ANYWHERE);
     if (kr != KERN_SUCCESS) return machFailure("mach_vm_allocate", kr);
     memcpy((void *)copy, (void *)start, size);
-    patchJump((uint8_t *)copy + ((uintptr_t)base + 0x26f584 - start), (uintptr_t)enqueueAppearance, sizeof appearanceEntry);
-    patchJump((uint8_t *)copy + ((uintptr_t)base + 0x144c79 - start), (uintptr_t)cleanupWindow, sizeof cleanupEntry);
-    patchJump((uint8_t *)copy + ((uintptr_t)base + 0x1445a9 - start), (uintptr_t)present, sizeof presentEntry);
-    patchJump((uint8_t *)copy + ((uintptr_t)base + 0x1457ee - start), (uintptr_t)closeMenu, sizeof closeEntry);
-    patchJump((uint8_t *)copy + ((uintptr_t)base + 0x39ae9f - start), (uintptr_t)presentationDeadline, sizeof deadlineEntry);
+    patchJump((uint8_t *)copy + ((uintptr_t)base + layout->appearanceSite - start), (uintptr_t)enqueueAppearance, sizeof layout->appearanceEntry);
+    patchJump((uint8_t *)copy + ((uintptr_t)base + layout->cleanupSite - start), (uintptr_t)cleanupWindow, sizeof layout->cleanupEntry);
+    patchJump((uint8_t *)copy + ((uintptr_t)base + layout->presentSite - start), (uintptr_t)present, sizeof presentEntry);
+    patchJump((uint8_t *)copy + ((uintptr_t)base + layout->closeSite - start), (uintptr_t)closeMenu, sizeof closeEntry);
+    patchJump((uint8_t *)copy + ((uintptr_t)base + layout->deadlineSite - start), (uintptr_t)presentationDeadline, sizeof layout->deadlineEntry);
     vm_prot_t current, maximum;
     kr = mach_vm_protect(task, copy, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) failure = machFailure("mach_vm_protect", kr);
