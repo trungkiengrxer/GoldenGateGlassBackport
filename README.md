@@ -12,9 +12,7 @@ Backports the Liquid Glass of macOS 27 (Golden Gate) to macOS Tahoe 26.5 and lat
 
 ## Features
 
-Compatibility was checked statically against extracted Apple binaries from 26.5 (25F71), 26.5.1 (25F80), 26.5.2 (25F84), 26.6 (25G72), 26.6.1 (25G76), 26.6.2 (25G83), 26.7 (25G229), 26.7.1 (25G241), 26.7.2 (25G332), and 26.7.3 (25G342). Only 26.6 (25G72) has a local runtime test machine; the other builds are verified statically only. Later 26.x updates can enable features whose checks still pass. The optional `ToolbarControlGroupStyle` export is absent on 26.5.x; the existing toolbar-style fallback remains available.
-
-macOS 26.7.4 (25G429) has an additional verified SkyLight profile. Its patch guards and MIG descriptor pass alongside the ten earlier builds; GGApp's 498 SwiftUI imports, the segmented-material provider exports, and the retained QuartzCore library's exact glass/highlight reflection also pass. This is targeted compatibility coverage, not the complete retained-image APP/Island matrix or a runtime test on 26.7.4. Features still validate their own private contracts. The `fastControlCenter` coordination patch supports both 25G72 and 25G429 after verification of the same five patch sites, eight instruction signatures, class layouts and native continuations; other executable UUIDs still fail closed.
+Compatibility was checked statically against extracted Apple binaries from all 11 retained Intel builds: 26.5 (25F71), 26.5.1 (25F80), 26.5.2 (25F84), 26.6 (25G72), 26.6.1 (25G76), 26.6.2 (25G83), 26.7 (25G229), 26.7.1 (25G241), 26.7.2 (25G332), 26.7.3 (25G342), and 26.7.4 (25G429), including all 11 `Spotlight` executables and hardened `WindowAnimationCoordinator` vtable validation (`gg_spotlight_validate_wac_vtable`). Only 26.6 (25G72) has a local runtime test machine; the other 10 builds are verified statically only. Later 26.x updates can enable features whose checks still pass. The optional `ToolbarControlGroupStyle` export is absent on 26.5.x; the existing toolbar-style fallback remains available. The `fastControlCenter` coordination patch supports both 25G72 and 25G429 after verification of the same five patch sites, eight instruction signatures, class layouts and native continuations; other executable UUIDs still fail closed.
 
 ### Glass rendering in WindowServer (GGGlass)
 
@@ -28,26 +26,33 @@ ggapp is loaded into GUI apps and brings over the macOS 27 behavior that lives i
 |---|---|
 | Interactive glass buttons | glass buttons flex and glow when pressed, including SwiftUI `.glass` button styles |
 | Window controls | macOS 27 close, minimize and zoom buttons, including a QuartzCore Catalyst fallback (`GGWCCatalystHost`) |
-| Toolbar button press | toolbar buttons get the 27 glass press highlight |
+| Toolbar button press | toolbar buttons get the 27 glass press highlight (with 27.3 `max(w, h)` sizing and `small -> large` interpolation) |
+| Segmented control lens | `.selectOne` `NSSegmentedControl` selection pills slide smoothly and lift into a clear 27.3 `ControlClearSpec` lens with masked 1.10x label magnification (`GGApp.segmentedLens`) |
+| Switch & slider lens | `NSSwitch` and linear `NSSlider` (AppKit and SwiftUI) upgrade their press-lifted Aquaduck capsule to macOS 27.3 V2 clear glass (`ControlClearSpec` / `ControlSliderRecipe`) with `FlexInteraction(.liquidLens)` velocity stretch and drift (`GGApp.controlLens`) |
 | Scroll edge effect | the 27 scroll pocket under toolbars and titlebars (ThinFilm, Conditional and Hard styles chosen like 27) |
-| Sidebar | not floating, 27 icon and text colors, semibold selected row, glass search field; Catalyst apps (FaceTime, Podcasts, Books) edge to edge like 27 |
+| Sidebar | not floating, 27 icon and text colors, semibold selected row, flat sidebar toolbar buttons, glass search field; Catalyst apps (FaceTime, Podcasts, Books, Weather) edge to edge like 27 |
 | Interactive menus | glass highlight follows the pointer in menus |
+| Simplified menu icons | macOS 27.3 AppKit menu image visibility filtering with 22 symbol / 33 action exceptions, independent of interactive menus (`GGApp.menuIcons`) |
 | Window corners | macOS 27 window corner radius |
-| Glass transparency slider | the macOS 27 Liquid Glass slider in System Settings > Appearance, localized across 43 languages with the 27 preview; apps, Dock, Control Center, Notification Center and Spotlight follow it |
+| Alert glass glow | macOS 27.3 5% interactive pointer `LittleGlow` on modal and sheet glass alert panels (`_NSAlertPanel`, `GGApp.alertGlow`; 26.6 already renders both as 26 pt Liquid Glass upgraded to 27 `RegularRecipe`) |
+| Glass transparency slider | the macOS 27 Liquid Glass slider in System Settings > Appearance, localized across 43 languages with the 27 preview; apps, Dock, Control Center, Notification Center, and default Spotlight (`GGApp.spotlightCampo=NO`) follow it (Campo Spotlight keeps fixed 27.3 dark glass) |
 | Per-glass recipes | each glass surface gets the macOS 27 recipe (regular, clear, sidebar, menu, Dock, Control Center, widgets, notifications) |
+| Notification Center glass buttons (`GGNotificationUI.dylib`) | Notification Center text buttons ("Clear", "Show Less", "Clear All Notifications") render with macOS 27.3 Regular Liquid Glass via a checked Swift witness-table hook (`GGApp.notificationGlassButtons`) |
+| Fast Control Center | 27.3 BentoBox/Solarium request coordination in Control Center on verified `25G72` and `25G429` executables (`GGApp.fastControlCenter`) |
+| Campo Spotlight (`GGSpotlight.dylib`) | macOS 27.3 Campo two-platter dark glass Spotlight UI with in-window 64 pt shadow padding and optional Dynamic Island docking (`GGApp.spotlightCampo`, `GGApp.spotlightDock`) |
 
 ### Dynamic Island (island)
 
 `GGIsland.dylib` runs inside Control Center across single and multi-display setups, with Mission Control obstruction geometry, Lock Screen hosting, and press/hold/swipe gestures matching macOS 27.3:
 
 - **System HUDs and banners:** volume, mute, display brightness, keyboard brightness, Focus mode (with interactive Focus picker), Low Power Mode, battery/charging, and AirPods/Bluetooth accessories.
-- **Live Activities:** Now Playing (artwork color extraction and scrubber), Clock timers, alarms, and stopwatch, FaceTime calls and FaceTime Links ("Waiting for Others", incoming answer/decline, active controls), incoming and Share Sheet outgoing AirDrop transfers, Voice Memos waveform, Screen Recording countdown/stop (`screencaptureui`), and camera/microphone/ScreenCaptureKit sharing controls.
+- **Live Activities:** Now Playing (artwork color extraction and scrubber), Music Recognition / Shazam (`MusicRecognitionMac` listening/match/retry flow), Clock timers, alarms, and stopwatch, FaceTime calls and FaceTime Links ("Waiting for Others", incoming answer/decline, active controls), incoming and Share Sheet outgoing AirDrop transfers, Voice Memos waveform, Screen Recording countdown/stop (`screencaptureui` plus Control Center `SIGINT` stop and `CHSControlService` reload), camera/microphone/ScreenCaptureKit sharing controls, and Campo Spotlight Dynamic Island docking (`SpotlightCampoHost`).
 - **Duplicate UI suppression:** replaces Control Center OSD banners, suppresses redundant Notification Center XPC banners (keeping sounds and interactive prompts), and transiently hides duplicate Control Center Menu Bar items.
 - **Activity API:** client apps can present compact, minimal, and expanded activities via the **Island Activity API** documented in [island/README.md](island/README.md).
 
 ### Management app (Golden Gate Glass)
 
-A 5-pane native SwiftUI app in Applications (**Overview**, **Dynamic Island**, **Effects**, **Feature Status**, **Diagnostics**) shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its **Feature Status** pane filters and groups each feature's last reported on/off status, including reports from sandboxed apps and standalone system UI hosts; hovering a row shows its technical reason and process ID. It provides grouped switches for all supported effects (including Mac Catalyst sidebars), **Dynamic Island** controls (on/off, **Always Show When Idle**, and **Timer Rolling Digits** off by default), live English / Vietnamese UI switching, **Logging** modes (`Errors Only`, `Standard`, `Verbose`), **Excluded after crashes** recovery with "Allow Again", inline **Restart System Interfaces** prompts, log access, global on/off toggles, and an uninstaller. Voice Memos Live Activity has no separate toggle.
+A 5-pane native SwiftUI app in Applications (**Overview**, **Dynamic Island**, **Effects**, **Feature Status**, **Diagnostics**) shows whether this Mac meets the requirements, whether the background helpers run, whether WindowServer loaded GGGlass and whether the current session has the app effects. Its **Feature Status** pane filters and groups each feature's last reported on/off status, including reports from sandboxed apps and standalone system UI hosts; hovering a row shows its technical reason and process ID. It provides grouped switches for user-configurable app and system effects (including **Segmented Control Lens**, **Switch & Slider Lens**, **Alert Glass Glow**, **Simplified Menu Icons**, **Fast Control Center**, **Notification Center Glass Buttons**, and **Mac Catalyst Sidebars**), **Dynamic Island** and **Spotlight** controls (Dynamic Island on/off, **Always Show When Idle**, **Timer Rolling Digits** off by default, **Spotlight Campo UI**, and **Dock Spotlight to Dynamic Island**), live English / Vietnamese UI switching, **Logging** modes (`Errors Only`, `Standard`, `Verbose`), **Excluded after crashes** recovery with "Allow Again", inline **Restart System Interfaces** prompts, log access, global on/off toggles, and an uninstaller. Voice Memos Live Activity has no separate toggle.
 
 ## Install
 
@@ -72,9 +77,8 @@ The package installs everything outside the system volume (`/Library/GoldenGate`
 ## Known limitations
 
 - The scroll edge effect covers the top edge only; table headers are not yet forced to the Hard style, and its opacity does not follow the transparency slider yet.
-- Widgets keep the macOS 26.6 tint matrix (the macOS 27 one is not located yet); text buttons in notifications ("Clear", "Show Less") are not glass yet.
-- Some macOS 27 surfaces do not exist in 26.6 (glass alerts and sheets, the Campo background) and are not recreated.
-- The `liquidLens` controls of macOS 27 (switch, slider, segmented control lens) are not implemented.
+- Some macOS 27 surfaces do not exist in 26.6 and are not recreated: `NSToolbarConfigPanel` glass sheets (modal and sheet `NSAlert` panels already render as Liquid Glass on 26.6 and get 27.3 5% `LittleGlow` via `GGApp.alertGlow`, keeping WindowServer's native alert shadows; general app sheets are not glass windows on 27.3), inline image-attachment Services/Markup rollover glass buttons (`NSServicesRolloverView`), non-Spotlight Campo interactive backgrounds (`_NSCampoTextFormattingBackgroundView` / Siri AI; Spotlight's Campo UI is backported via `GGSpotlight.dylib`), and the touchscreen-only magnified stoplight glass pill (`NSStoplightZoomUIController`).
+- Switch and slider `liquidLens` targets standard Aquaduck `NSSwitch` and linear `NSSlider` controls (circular sliders do not have `liquidLens` on 27.3, and custom-drawn `NSSliderCell` subclasses stay native); segmented control lensing targets AppKit `.selectOne` controls.
 
 ## Build from source
 
@@ -112,7 +116,7 @@ The installer tests use a fake `launchctl` and temporary folders; they do not to
 
 | Folder | Contents |
 |---|---|
-| `ggapp/` | In-app effects: `GGAppLoader.dylib` (the file `DYLD_INSERT_LIBRARIES` points to), `GGApp.dylib`, `GGLegibility.dylib`, the `ggapp` dev tool, tests |
+| `ggapp/` | In-app effects: `GGAppLoader.dylib` (the file `DYLD_INSERT_LIBRARIES` points to), `GGApp.dylib`, `GGLegibility.dylib`, `GGSpotlight.dylib`, `GGNotificationUI.dylib`, the `ggapp` dev tool, tests |
 | `ggglass/` | `GGGlass.dylib` for WindowServer, the `ggglass` dev tool, tests |
 | `island/` | `GGIsland.dylib` for Control Center, the Island Activity API, tests |
 | `installer/` | `ggd` helper (LaunchDaemon and LaunchAgent), the Golden Gate Glass app, package scripts, uninstaller, tests |

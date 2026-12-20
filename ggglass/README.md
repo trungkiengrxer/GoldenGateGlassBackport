@@ -1,6 +1,6 @@
 # GGGlass
 
-A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. Ten builds have full retained-image static coverage; macOS 26.7.4 (25G429) additionally has verified SkyLight guards/MIG and exact retained-library glass/highlight reflection. Runtime tests use macOS 26.6 (25G72), not 26.7.4.
+A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. All 11 retained Intel builds (`25F71..25G429`, 26.5 through 26.7.4) have full retained-image static coverage (SkyLight guards/MIG, Metal, DesignLibrary, and QuartzCore shader/AIR reflection). Runtime tests use macOS 26.6 (25G72), not 26.7.4.
 
 Install it with the package in `installer/` (see the root README). This directory only builds and tests the dylib and its control tool.
 
@@ -9,27 +9,31 @@ Install it with the package in `installer/` (see the root README). This director
 | File | Role |
 |---|---|
 | `Sources/GGGlass/GGGlass.m` | Swizzles the function-creation APIs of `MTLLibrary`. Glass function names in the replacement table return our functions, everything else keeps Apple's |
+| `Sources/GGGlass/SkyLightTable.h` | 6-row LC_UUID SkyLight profile table (`25F71..25G429`), segment-relative offsets, rel32-masked instruction guards, and MIG descriptor checks |
+| `Sources/GGGlass/ShaderABI.h` | Lazy Metal pipeline reflection guards validating glass and highlight uber-shader uniform/texture/config layouts before first replacement |
+| `Sources/GGGlass/EncoderHooks.h` | Lock-free atomic Metal render-encoder hook table (immutable entries published with release/acquire ordering) |
 | `build.sh` | Builds `build/GGGlass.dylib` (x86_64, ad-hoc signed), `build/gg27.metallib` (precompiled shader) and `build/ggtint` |
 | `ggglass` | Control tool: `tint`, `off`, `on`, `status` |
 | `tools/ggtint/ggtint.m` | Writer side of the transparency slider (like 27's `setSystemLegibility`) |
-| `tests/run-tests.sh` | Tests the dylib with the `tests/host.m` process, which does exactly what QuartzCore does |
+| `tests/run-tests.sh` | Tests the dylib with `tests/host.m` (which mirrors QuartzCore), `tests/encoder.m` (lock-free encoder hooks), `tests/handshake.m`, `tests/fault.m`, `tests/features.sh`, and `tests/edr_highlight.swift` (EDR highlight scaling regression) |
 | `tests/cli.sh` | Tests the `ggglass` tool |
 | `tests/features.sh` | No-window feature isolation, lazy activation and forced-failure tests |
-| `tests/offline.sh` | Always checks the 25G429 profile and unknown-UUID rejection, including CI without Apple files. With retained assets, checks SkyLight/Metal images, shader AIR layouts and native recipe coefficients on the ten-build matrix. `build/offline-tests --library <default.metallib>` checks a candidate library with the production glass/highlight reflection guards |
+| `tests/offline.sh` | Always runs `tests/skylight.m --profiles-only` (25G429 profile and unknown-UUID rejection, including CI without Apple files). With retained assets, checks SkyLight/Metal images, shader AIR layouts and native recipe coefficients on the retained build matrix. `build/offline-tests --library <default.metallib>` checks a candidate library with the production glass/highlight reflection guards |
 | `tests/carender.swift` | Exercises the QuartzCore path with `CARenderer`. Result: the glass filter does not run, but the trace shows QuartzCore requesting the `_lph` variants on this Intel GPU |
 
 ## Replaced functions
 
 `glass_background_{sdf_,}{,no_bleed_}{lpf,lph}`: 8 functions, covering the precomputed SDF variant and the variant reading the SDF from a texture. Same list as `glass-harness/shaders/gg27-entries.txt`. QuartzCore uses both variants for the same glass (the texture one while the shape changes and for large glass), so both must be replaced, otherwise the glass flickers.
 
-- The shader recognizes the 14 verified 26.x face recipes (`kSigs26`) and draws the matching Golden Gate recipe: regular active/inactive, clear, Dock (27 `DockRecipe`), inactive menu. Plus two `SidebarRecipe` 27 face signatures sent by ggapp (`GGApp.sidebarGlass`) for sidebar glass -> 27 sidebar.
-- Glass carrying an **app recipe code** (`|inputClampPreserveHue| >= 2048`, ggapp `Legibility/Recipe.m`): the app has already written the real 27 values into the shared keys; the shader does not guess the kind, takes the shared group from the uniforms and only computes the 27-only group (ring, darkSpecular, blur fill, max luma, highlight) from the code (recipe 0..6: regular, clear, sidebar, menu, Dock, Control Center, popover with arrow; inactive; light/dark; slider). GGGlass sets notify state `com.goldengate.glass.abi` = 2 when enabled so ggapp knows the shader understands the codes; otherwise ggapp writes nothing new.
+- The shader recognizes `kSigs26` (19 entries: 17 26.x faces `#0..#16` including 3 adaptive `#5..#7` and 2 pad/phone `#15..#16`, plus 2 `SidebarRecipe` 27 faces `#17..#18` sent by ggapp `GGApp.sidebarGlass`) and draws the matching Golden Gate recipe: regular active/inactive, clear, Dock (27 `DockRecipe`), inactive menu, Control Center, and sidebar.
+- Glass carrying an **app recipe code** (`|inputClampPreserveHue| >= 2048`, ggapp `Legibility/Recipe.m`): the app has already written the real 27 values into the shared keys; the shader does not guess the kind, takes the shared group from the uniforms and only computes the 27-only group (ring, darkSpecular, blur fill, max luma, highlight) from the code (recipe `0..8`: regular, clear, sidebar, menu, Dock, Control Center, popover with arrow, widget `ChicletRecipe`, notification card `NotificationCenterRecipe`; inactive bit encodes `subdued` on recipes 7 and 8; light/dark; slider). GGGlass sets notify state `com.goldengate.glass.abi` = 2 when enabled so ggapp knows the shader understands the codes; otherwise ggapp writes nothing new.
 - Adaptive glass (#5, #6, #7 and any face that does not match: buttons, playback bars): full 27 regular.
 - Mac Control Center (#14): 27 `ControlCenterRecipe` (kVariant 5). Clear base (#13): 27 clear.
 - Show/hide animations (face interpolated from identity to a recipe): 27 glass of the target recipe, following progress.
 - Pad/phone Control Center (#15, #16, not on Mac): **kept as 26.x** via a bit-exact copy.
 - The texture variant finds the glass short side by searching the SDF minimum along an inward ray (`sdf_texture` is an atlas, the texture center may not belong to the glass); harness test: for the same glass, the texture variant differs from the SDF variant by at most 2/255.
 - The 26.x highlight layer (`CASDFKeyFillHighlightEffect`, white alpha 1 when the window is key, drawn over the glass edge): after its own reflection and accessor checks, the `fixed_frag_*` uber shader with constant 28 = 66 is replaced by `gg_no_kf_highlight` (draws nothing), and the same draw through the generic uber shader is skipped. The 27 highlight is drawn in the glass shader.
+- **EDR highlight scaling & lock-free encoder hooks:** `base27` and `gg27_highlight` evaluate in unscaled SDR space and apply `edr_scale` once to RGB (`glass26_replica.metal`, verified by `tests/edr_highlight.swift`), preventing HDR highlight blowout. Metal render-encoder hooks use the lock-free atomic table in `EncoderHooks.h` (`tests/encoder.m`).
 
 ## Usage
 
