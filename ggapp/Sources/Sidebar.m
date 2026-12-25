@@ -175,6 +175,92 @@ static NSUInteger hViewerGlassBehavior(id self, SEL _cmd) {
     return ((NSUInteger (*)(id, SEL))oViewerGlassBehavior)(self, _cmd);
 }
 
+// Keep NSToolbarPlatterView in sync when a sidebar collapse/reopen changes targetFrame mid-animation:
+// AppKit 26.6 animateTheOrigin:/animateTheSize: leave a running Swift spring active if called with ctx.duration == 0
+// or allowsImplicitAnimation == NO, so retarget the active spring with an animated context.
+@interface NSView (GGToolbarPlatterPrivate)
+@property (nonatomic) NSRect targetFrame;
+- (BOOL)animatingOrigin;
+- (BOOL)animatingSize;
+@end
+
+static IMP oPlatterSetTargetFrame, oPlatterAnimOrigin, oPlatterAnimSize, oPlatterDecOrigin, oPlatterDecSize;
+
+static void hPlatterAnimOrigin(NSView *self, SEL _cmd, NSPoint pt) {
+    NSAnimationContext *cur = NSAnimationContext.currentContext;
+    if ([self animatingOrigin] && (cur.duration <= 0 || !cur.allowsImplicitAnimation)) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.25;
+            ctx.allowsImplicitAnimation = YES;
+            ((void (*)(id, SEL, NSPoint))oPlatterAnimOrigin)(self, _cmd, pt);
+        }];
+        return;
+    }
+    ((void (*)(id, SEL, NSPoint))oPlatterAnimOrigin)(self, _cmd, pt);
+}
+
+static void hPlatterAnimSize(NSView *self, SEL _cmd, NSSize sz) {
+    NSAnimationContext *cur = NSAnimationContext.currentContext;
+    if ([self animatingSize] && (cur.duration <= 0 || !cur.allowsImplicitAnimation)) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.25;
+            ctx.allowsImplicitAnimation = YES;
+            ((void (*)(id, SEL, NSSize))oPlatterAnimSize)(self, _cmd, sz);
+        }];
+        return;
+    }
+    ((void (*)(id, SEL, NSSize))oPlatterAnimSize)(self, _cmd, sz);
+}
+
+static void hPlatterSetTargetFrame(NSView *self, SEL _cmd, NSRect rect) {
+    ((void (*)(id, SEL, NSRect))oPlatterSetTargetFrame)(self, _cmd, rect);
+    if (![self animatingOrigin] && !NSEqualPoints(self.frame.origin, rect.origin)) [self setFrameOrigin:rect.origin];
+    if (![self animatingSize] && !NSEqualSizes(self.frame.size, rect.size)) [self setFrameSize:rect.size];
+}
+
+static void hPlatterDecOrigin(NSView *self, SEL _cmd) {
+    ((void (*)(id, SEL))oPlatterDecOrigin)(self, _cmd);
+    if (![self animatingOrigin]) {
+        NSPoint dst = [self targetFrame].origin;
+        if (!NSEqualPoints(self.frame.origin, dst)) [self setFrameOrigin:dst];
+    }
+}
+
+static void hPlatterDecSize(NSView *self, SEL _cmd) {
+    ((void (*)(id, SEL))oPlatterDecSize)(self, _cmd);
+    if (![self animatingSize]) {
+        NSSize dst = [self targetFrame].size;
+        if (!NSEqualSizes(self.frame.size, dst)) [self setFrameSize:dst];
+    }
+}
+
+static BOOL platterMethodOK(Class c, const char *selName, const char *enc) {
+    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    const char *t = m ? method_getTypeEncoding(m) : NULL;
+    return t && strcmp(t, enc) == 0;
+}
+
+static BOOL installToolbarPlatterSync(void) {
+    // Check directly so compatibility.sh fault GG_FAIL_CLASS=NSToolbarPlatterView still leaves sidebar=on.
+    Class platter = NSClassFromString(@"NSToolbarPlatterView");
+    if (!platter
+        || !platterMethodOK(platter, "setTargetFrame:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16")
+        || !platterMethodOK(platter, "targetFrame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8")
+        || !platterMethodOK(platter, "animateTheOrigin:", "v32@0:8{CGPoint=dd}16")
+        || !platterMethodOK(platter, "animateTheSize:", "v32@0:8{CGSize=dd}16")
+        || !platterMethodOK(platter, "animatingOrigin", "c16@0:8")
+        || !platterMethodOK(platter, "animatingSize", "c16@0:8")
+        || !platterMethodOK(platter, "decrementOriginAnimationCount", "v16@0:8")
+        || !platterMethodOK(platter, "decrementSizeAnimationCount", "v16@0:8")) {
+        return NO;
+    }
+    return ggSwizzle(platter, sel_registerName("setTargetFrame:"), (IMP)hPlatterSetTargetFrame, &oPlatterSetTargetFrame)
+        && ggSwizzle(platter, sel_registerName("animateTheOrigin:"), (IMP)hPlatterAnimOrigin, &oPlatterAnimOrigin)
+        && ggSwizzle(platter, sel_registerName("animateTheSize:"), (IMP)hPlatterAnimSize, &oPlatterAnimSize)
+        && ggSwizzle(platter, sel_registerName("decrementOriginAnimationCount"), (IMP)hPlatterDecOrigin, &oPlatterDecOrigin)
+        && ggSwizzle(platter, sel_registerName("decrementSizeAnimationCount"), (IMP)hPlatterDecSize, &oPlatterDecSize);
+}
+
 /// Glass search field like App Store 27. App Store 26.6 has its own NSSearchField subclass that only overrides
 /// searchTextBounds; the Aquaduck provider (26.6 0x7ff8071dbde1, 27 0x18b649ea8) calls
 /// _NSSubclassOverridesAnyOfTheseSelectors with [searchButtonBounds, searchTextBounds, cancelButtonBounds] (27 adds drawRect:),
@@ -307,6 +393,7 @@ void gg_sidebar_install(void) {
           && ggSwizzle(NSClassFromString(@"NSThemeFrame"), sel_registerName("_updateContentLayoutGuideFrame"), (IMP)hContentLayoutGuide, &oContentLayoutGuide)
           && ggSwizzle([NSWindow class], sel_registerName("_sidebarSitsBelowToolbar"), (IMP)hSidebarSitsBelow, &oSidebarSitsBelow)
           && ggSwizzle(NSClassFromString(@"NSToolbarItemViewer"), sel_registerName("glassBehavior"), (IMP)hViewerGlassBehavior, &oViewerGlassBehavior);
-    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d, toolbar glass %d", a, b, c, d, e);
+    BOOL f = e && installToolbarPlatterSync();
+    ggLog(@"sidebar: not floating %d, icon color %d, semibold text %d, SidebarRecipe glass %d, toolbar glass %d, platter sync %d", a, b, c, d, e, f);
     gg_feature_log("sidebar", a && b && c && e, "sidebar swizzle failed");
 }
