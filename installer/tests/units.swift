@@ -53,14 +53,15 @@ enum ModelTests {
               && systemInterfaceService(forExcludedName: "SystemUIServer.app") == "com.apple.SystemUIServer.agent"
               && systemInterfaceService(forExcludedName: "Spotlight.app") == "com.apple.Spotlight",
               "maps remaining system UI guards to launchd agents")
+        check(systemInterfaceService(forExcludedName: "iconservicesagent") == "com.apple.iconservices.iconservicesagent", "maps iconservicesagent guard to launchd agent")
         check(systemInterfaceService(forExcludedName: "com.apple.finder") == nil, "regular app exclusion has no system restart service")
-        check(effects.count == 23 && Set(effects.map(\.key)).count == 23, "all 23 effects, no duplicate keys")
+        check(effects.count == 25 && Set(effects.map(\.key)).count == 25, "all 25 effects, no duplicate keys")
         check(effects.filter { !$0.defaultOn }.map(\.key) == ["sidebarGlass"], "only sidebarGlass is off by default")
         check(effects.contains { $0.key == "sidebarCatalyst" && $0.defaultOn }, "supported Mac Catalyst sidebars have a setting")
         check(!effects.contains { $0.key == "settingsMoof" }, "preview experiment override is not exposed in the app")
         check(islandEffects.count == 6 && Set(islandEffects.map(\.key)).count == 6, "all 6 Dynamic Island settings, no duplicate keys")
         check(spotlightEffects.count == 2 && Set(spotlightEffects.map(\.key)).count == 2, "all 2 Spotlight Campo settings, no duplicate keys")
-        check(allEffects.count == 31 && Set(allEffects.map(\.key)).count == 31 && Set(allEffects.map(\.prefKey)).count == 31, "all 31 settings have unique keys and prefKeys")
+        check(allEffects.count == 33 && Set(allEffects.map(\.key)).count == 33 && Set(allEffects.map(\.prefKey)).count == 33, "all 33 settings have unique keys and prefKeys")
         check(spotlightEffects.map(\.prefKey) == ["GGApp.spotlightCampo", "GGApp.spotlightDock"], "spotlight settings use exact GGApp keys")
         check(spotlightEffects.allSatisfy(\.defaultOn), "spotlight Campo and docking are enabled by default")
         check(!isSpotlightSubtoggleDisabled(key: "spotlightCampo", appOff: false, spotlightOn: false, islandOn: false), "spotlight master stays enabled when spotlight is off")
@@ -91,8 +92,28 @@ enum ModelTests {
               "island changes reload geometry, producer, notification and presentation hosts")
         check(systemInterfaceRestarts(key: "systemUI") == ["com.apple.Dock.agent", "com.apple.controlcenter", "com.apple.notificationcenterui.agent", "com.apple.SystemUIServer.agent", "com.apple.Spotlight"],
               "system glass changes reload every glass host without WindowManager")
-        check(Set(systemInterfaceRestarts(key: "disable")) == Set(systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")),
-              "global switch reloads the union of island and glass hosts")
+        check(systemInterfaceRestarts(key: "iconGlassStyle") == ["com.apple.iconservices.iconservicesagent", "com.apple.Dock.agent", "com.apple.Finder"],
+              "iconGlassStyle restarts iconservicesagent, Dock and Finder")
+        check(systemInterfaceRestarts(key: "iconPack27") == ["com.apple.iconservices.iconservicesagent", "com.apple.Dock.agent", "com.apple.Finder"],
+              "iconPack27 restarts iconservicesagent, Dock and Finder")
+        check(Set(systemInterfaceRestarts(key: "disable")) == Set(systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI") + systemInterfaceRestarts(key: "iconGlassStyle")),
+              "global switch reloads the union of island, glass, and icon hosts")
+        var iconRestartOrder: [String] = []
+        let iconRemaining = applySystemInterfaceRestarts(Set(systemInterfaceRestarts(key: "iconGlassStyle"))) { service in
+            iconRestartOrder.append(service)
+            return true
+        }
+        check(iconRemaining.isEmpty && iconRestartOrder == ["com.apple.iconservices.iconservicesagent", "com.apple.Dock.agent", "com.apple.Finder"],
+              "icon restart reloads iconservicesagent before Dock and Finder")
+        let expectedCachePaths = [
+            "/var/folders/x/C/com.apple.iconservices/store.index",
+            "/var/folders/x/C/com.apple.iconservices/__cache_info__",
+            "/var/folders/x/C/com.apple.dock.iconcache",
+        ]
+        check(iconCachePaths(userCacheDir: "/var/folders/x/C/") == expectedCachePaths
+              && iconCachePaths(userCacheDir: "/var/folders/x/C") == expectedCachePaths
+              && iconCachePaths(userCacheDir: "").isEmpty,
+              "iconCachePaths normalizes trailing slash and skips empty path")
         var restarted: [String] = []
         let remaining = applySystemInterfaceRestarts(Set(systemInterfaceRestarts(key: "island"))) { service in
             restarted.append(service)
@@ -367,13 +388,13 @@ enum ModelTests {
               "Controls & Menus group matches exact keys")
         check(EffectGroup.windowsAndSidebars.groupedEffects.map(\.key) == ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "servicesRollover", "toolbarConfigGlass", "pocket"],
               "Windows & Sidebars group matches exact keys")
-        check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"],
+        check(EffectGroup.transparencyAndRecipes.groupedEffects.map(\.key) == ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "iconGlassStyle", "iconPack27", "settingsSlider"],
               "Transparency & Recipes group matches exact keys")
         check(EffectGroup.extensions.groupedEffects.map(\.key) == ["appex"],
               "Extensions group matches exact keys")
         let groupedKeys = EffectGroup.allCases.flatMap(\.groupedEffects).map(\.key)
         check(groupedKeys.count == effects.count && Set(groupedKeys) == Set(effects.map(\.key)),
-              "effect groups form a complete partition of all 23 effects")
+              "effect groups form a complete partition of all 25 effects")
         check(EffectGroup.allCases.allSatisfy { !$0.title(in: .english).isEmpty && !$0.title(in: .vietnamese).isEmpty && $0.title(in: .english) != $0.title(in: .vietnamese) },
               "all effect group headers are localized in EN and VI")
 
@@ -389,7 +410,7 @@ enum ModelTests {
             !$0.localizedTitle(.vietnamese).isEmpty &&
             !$0.localizedDetail(.vietnamese).isEmpty &&
             $0.localizedDetail(.vietnamese) != $0.detail
-        }, "all 31 effects have complete EN and VI localization")
+        }, "all 33 effects have complete EN and VI localization")
         let customEffect = Effect(key: "customUnknown", title: "Custom Title", detail: "Custom Detail", defaultOn: false)
         check(customEffect.localizedTitle(.vietnamese) == "Custom Title" && customEffect.localizedDetail(.vietnamese) == "Custom Detail",
               "unknown effect falls back to base title and detail")
@@ -491,7 +512,7 @@ enum ModelTests {
             LoginItem(pid: 12, path: "/Users/u/Applications/My App.app"),
             LoginItem(pid: 13, path: "/System/Applications/Mail.app"),
         ], "login item filter: top-level UI apps, recently launched, outside /System/Library")
-        check(systemUIProcesses == ["Dock", "ControlCenter", "NotificationCenter", "SystemUIServer", "Spotlight", "Finder"], "system process list")
+        check(systemUIProcesses == ["Dock", "ControlCenter", "NotificationCenter", "SystemUIServer", "Spotlight", "Finder", "iconservicesagent"], "system process list")
         check(hasLoader(lsofOutput: "p12\nn/x/GGAppLoader.dylib\n", loader: "/x/GGAppLoader.dylib"), "lsof has loader")
         check(!hasLoader(lsofOutput: "p12\nn/y/other.dylib\n", loader: "/x/GGAppLoader.dylib"), "lsof without loader")
         if failed { exit(1) }

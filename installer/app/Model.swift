@@ -84,6 +84,8 @@ private let vietnameseEffectCopy: [String: (title: String, detail: String)] = [
     "fastControlCenter": ("Tối ưu Trung tâm điều khiển", "Dùng điều phối yêu cầu của macOS 27.3 cho bảng Trung tâm điều khiển trên các bản dựng được hỗ trợ."),
     "appRecipes": ("Công thức theo từng bề mặt kính", "Dùng giao diện macOS 27 cho các bề mặt kính được hỗ trợ."),
     "notificationGlassButtons": ("Nút kính Trung tâm thông báo", "Áp dụng Liquid Glass của macOS 27.3 cho các nút chữ trong Trung tâm thông báo."),
+    "iconGlassStyle": ("Kiểu kính biểu tượng macOS 27", "Áp dụng shader ánh sáng kính biểu tượng của macOS 27.3 trong IconRendering."),
+    "iconPack27": ("Biểu tượng hệ thống macOS 27", "Chuyển hướng Assets.car của ứng dụng hệ thống sang gói biểu tượng macOS 27 đã trích xuất."),
     "settingsSlider": ("Thanh trượt Liquid Glass trong Cài đặt hệ thống", "Hiển thị thanh trượt độ trong suốt kính trong Cài đặt hệ thống."),
     "appex": ("Tiện ích mở rộng ứng dụng", "Mở rộng các hiệu ứng cho các tiện ích mở rộng ứng dụng được hỗ trợ."),
     "island": ("Dynamic Island", "Hiển thị Dynamic Island của macOS 27 trong Trung tâm điều khiển."),
@@ -120,6 +122,8 @@ let effects = [
     Effect(key: "fastControlCenter", title: "Fast Control Center", detail: "Use macOS 27.3 request coordination for Control Center panels on supported builds.", defaultOn: true),
     Effect(key: "appRecipes", title: "Per-Glass Recipes", detail: "Use the macOS 27 appearance for supported glass surfaces.", defaultOn: true),
     Effect(key: "notificationGlassButtons", title: "Notification Center Glass Buttons", detail: "Style Notification Center text buttons with macOS 27.3 Liquid Glass.", defaultOn: true),
+    Effect(key: "iconGlassStyle", title: "macOS 27 Icon Glass Style", detail: "Apply macOS 27.3 icon glass highlight shaders in IconRendering.", defaultOn: true),
+    Effect(key: "iconPack27", title: "macOS 27 System Icons", detail: "Redirect system app Assets.car lookups to an extracted macOS 27 icon pack.", defaultOn: true),
 ]
 
 enum EffectGroup: String, CaseIterable, Identifiable {
@@ -137,7 +141,7 @@ enum EffectGroup: String, CaseIterable, Identifiable {
         case .windowsAndSidebars:
             return ["sidebar", "sidebarCatalyst", "sidebarGlass", "windowCorners", "alertGlow", "servicesRollover", "toolbarConfigGlass", "pocket"]
         case .transparencyAndRecipes:
-            return ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "settingsSlider"]
+            return ["legibility", "systemUI", "fastControlCenter", "appRecipes", "notificationGlassButtons", "iconGlassStyle", "iconPack27", "settingsSlider"]
         case .extensions:
             return ["appex"]
         }
@@ -253,11 +257,23 @@ func systemInterfaceRestarts(key: String) -> [String] {
         return ["com.apple.notificationcenterui.agent"]
     case "spotlightCampo":
         return ["com.apple.Spotlight"]
+    case "iconGlassStyle", "iconPack27":
+        return ["com.apple.iconservices.iconservicesagent", "com.apple.Dock.agent", "com.apple.Finder"]
     case "disable":
         var seen = Set<String>()
-        return (systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI")).filter { seen.insert($0).inserted }
+        return (["com.apple.iconservices.iconservicesagent"] + systemInterfaceRestarts(key: "island") + systemInterfaceRestarts(key: "systemUI") + systemInterfaceRestarts(key: "iconGlassStyle")).filter { seen.insert($0).inserted }
     default: return []
     }
+}
+
+func iconCachePaths(userCacheDir: String) -> [String] {
+    let base = userCacheDir.hasSuffix("/") ? String(userCacheDir.dropLast()) : userCacheDir
+    guard !base.isEmpty else { return [] }
+    return [
+        base + "/com.apple.iconservices/store.index",
+        base + "/com.apple.iconservices/__cache_info__",
+        base + "/com.apple.dock.iconcache",
+    ]
 }
 
 func systemInterfaceDisplayName(_ service: String, language: UILanguage = .english) -> String {
@@ -271,6 +287,8 @@ func systemInterfaceDisplayName(_ service: String, language: UILanguage = .engli
     case ("com.apple.notificationcenterui.agent", .vietnamese): return "Trung tâm thông báo"
     case ("com.apple.SystemUIServer.agent", _): return "SystemUIServer"
     case ("com.apple.Spotlight", _): return "Spotlight"
+    case ("com.apple.iconservices.iconservicesagent", _): return "iconservicesagent"
+    case ("com.apple.Finder", _): return "Finder"
     default: return service
     }
 }
@@ -508,6 +526,7 @@ func systemInterfaceService(forExcludedName name: String) -> String? {
     case "SystemUIServer.app": return "com.apple.SystemUIServer.agent"
     case "Spotlight.app": return "com.apple.Spotlight"
     case "WindowManager.app": return "com.apple.WindowManager.agent"
+    case "iconservicesagent": return "com.apple.iconservices.iconservicesagent"
     default: return nil
     }
 }

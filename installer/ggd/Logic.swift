@@ -78,7 +78,7 @@ func loginItems(lsappinfo: String) -> [LoginItem] {
 }
 
 /// System UI processes that start before the agent; launchd relaunches them when they exit.
-let systemUIProcesses = ["Dock", "ControlCenter", "NotificationCenter", "SystemUIServer", "Spotlight", "Finder"]
+let systemUIProcesses = ["Dock", "ControlCenter", "NotificationCenter", "SystemUIServer", "Spotlight", "Finder", "iconservicesagent"]
 
 /// Whether `lsof -p <pid> -Fn` output includes the loader.
 func hasLoader(lsofOutput: String, loader: String) -> Bool {

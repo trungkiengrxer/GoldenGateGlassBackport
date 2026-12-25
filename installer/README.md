@@ -11,7 +11,7 @@ ggapp/build.sh && ggglass/build.sh && island/build.sh && installer/build.sh
 ```
 Produces `installer/build/GoldenGateGlass.pkg` (and `installer/build/Golden Gate Glass.app`, `installer/build/ggd`).
 
-`ggapp/Resources/SettingsPreview/` (49 files: Settings preview images and `Localizable.loctable` across 43 languages) is shipped in the repository. `GG_APP_RESOURCES=<folder>` can override it; if absent, the package still builds and installs and only the System Settings slider preview lacks its images and strings.
+`ggapp/Resources/` (49 files in `SettingsPreview/` plus bundled `Icons27/` macOS 27.3 icon pack) is shipped in the repository and copied into `/Library/GoldenGate/app/Resources/` inside `GoldenGateGlass.pkg`. `GG_APP_RESOURCES=<folder>` can override it; if absent, the package still builds and installs cleanly.
 
 Tests: `installer/tests/run.sh` (pure functions of ggd and the app, feature log parsing and merging, `ggd daemon --once` with fake commands, `check.sh`, `postinstall`, `uninstall.sh`; does not touch the real system). Eligibility checks read every retained 26.x SystemVersion plist in `apple-bin/`, with a matching-host fallback for the reference build. Missing `apple-bin/` prints SKIP; `GG_APPLE_BIN=<path>` selects an isolated test asset root.
 
@@ -26,7 +26,7 @@ The policy preserves explicit visibility requests, popup value images, informati
 | Path | Contents |
 |---|---|
 | `/Library/GoldenGate/` | `GGGlass.dylib`, `gg27.metal`, `gg27.metallib`, `ggd` (root) |
-| `/Library/GoldenGate/app/` | `GGAppLoader.dylib`, `GGApp.dylib`, `GGLegibility.dylib`, `GGSpotlight.dylib` (Campo Spotlight UI, loaded by GGLegibility into Spotlight; off: `defaults write -g GGApp.spotlightCampo -bool NO`), `GGNotificationUI.dylib` (Notification Center 27.3 glass text buttons, loaded by GGLegibility into NotificationCenter; off: `defaults write -g GGApp.notificationGlassButtons -bool NO`), `GGIsland.dylib` (Dynamic Island, loaded by GGLegibility into ControlCenter at every launch; off: `defaults write -g GGApp.island -bool NO`), `Resources/` (root, not 777) |
+| `/Library/GoldenGate/app/` | `GGAppLoader.dylib`, `GGApp.dylib`, `GGLegibility.dylib`, `GGSpotlight.dylib` (Campo Spotlight UI, loaded by GGLegibility into Spotlight; off: `defaults write -g GGApp.spotlightCampo -bool NO`), `GGNotificationUI.dylib` (Notification Center 27.3 glass text buttons, loaded by GGLegibility into NotificationCenter; off: `defaults write -g GGApp.notificationGlassButtons -bool NO`), `GGIcon.dylib` + `ggicon27.metallib` (macOS 27.3 icon glass shaders & `Assets.car` pack redirect, loaded into `iconservicesagent` and apps with `IconRendering`/`IconServices`; off: `GGApp.iconGlassStyle` / `GGApp.iconPack27`), `GGIsland.dylib` (Dynamic Island, loaded by GGLegibility into ControlCenter at every launch; off: `defaults write -g GGApp.island -bool NO`), `Resources/` (root, not 777) |
 | `/Users/Shared/GoldenGate/` | `disable` (kill-switch), GGGlass `settings.plist` |
 | `/Library/LaunchDaemons/com.goldengateglass.daemon.plist` | `ggd daemon`: arms GGGlass for WindowServer, restarts WindowServer once at the login window, sets `DYLD_INSERT_LIBRARIES` for the user right at login |
 | `/Library/LaunchAgents/com.goldengateglass.agent.plist` | `ggd agent`: safety net, relaunches processes that have not loaded the loader |

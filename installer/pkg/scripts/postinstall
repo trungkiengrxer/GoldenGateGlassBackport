@@ -10,7 +10,7 @@ src=$G/.payload
 
 mkdir -p $G/app
 # .metal before metallib: GGGlass only uses gg27.metallib when it is not older than gg27.metal.
-for f in GGGlass.dylib gg27.metal gg27.metallib ggd app/GGAppLoader.dylib app/GGApp.dylib app/GGLegibility.dylib app/GGSpotlight.dylib app/GGNotificationUI.dylib app/GGIsland.dylib; do
+for f in GGGlass.dylib gg27.metal gg27.metallib ggd app/GGAppLoader.dylib app/GGApp.dylib app/GGLegibility.dylib app/GGSpotlight.dylib app/GGNotificationUI.dylib app/GGIcon.dylib app/ggicon27.metallib app/GGIsland.dylib; do
     mv -f $src/$f $G/$f
 done
 touch $G/gg27.metallib
@@ -25,7 +25,7 @@ rm -rf $src
 
 [[ $(id -u) == 0 ]] && chown -R root:wheel $G   # the test (installer/tests/postinstall.sh) does not run as root
 chmod 755 $G $G/app $G/GGGlass.dylib $G/ggd $G/app/*.dylib
-chmod 644 $G/gg27.metal $G/gg27.metallib
+chmod 644 $G/gg27.metal $G/gg27.metallib $G/app/ggicon27.metallib
 [[ ! -d $G/app/Resources ]] || chmod -R u=rwX,go=rX $G/app/Resources
 
 # Reinstall before the restart that finishes a previous uninstall: cancel the scheduled cleanup and the kill-switch it created.
@@ -54,5 +54,29 @@ chmod 644 "$island_alias_plist"
 if [[ -z $T ]]; then
     /bin/launchctl bootout system/com.goldengateglass.daemon 2>/dev/null || true
     /bin/launchctl bootstrap system /Library/LaunchDaemons/com.goldengateglass.daemon.plist
+    /usr/bin/notifyutil -p com.apple.iconservicesd.clearCache.immediately 2>/dev/null || true
+    console_user=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)
+    if [[ -n "$console_user" && "$console_user" != "root" && "$console_user" != "loginwindow" ]]; then
+        console_uid=$(/usr/bin/id -u "$console_user" 2>/dev/null || true)
+        user_cache=$(/usr/bin/su -m "$console_user" -c '/usr/bin/getconf DARWIN_USER_CACHE_DIR' 2>/dev/null || true)
+        user_cache=${user_cache%/}
+        if [[ -n "$user_cache" && -d "$user_cache" && ( "$user_cache" == /var/folders/* || "$user_cache" == /private/var/folders/* ) ]]; then
+            rm -f "$user_cache/com.apple.iconservices/store.index" "$user_cache/com.apple.iconservices/__cache_info__" "$user_cache/com.apple.dock.iconcache" 2>/dev/null || true
+        fi
+        if [[ -n "$console_uid" ]]; then
+            # Wait briefly for ggd to populate DYLD_INSERT_LIBRARIES in the user's gui domain.
+            for _ in 1 2 3 4 5; do
+                env_val=$(/bin/launchctl asuser "$console_uid" /bin/launchctl getenv DYLD_INSERT_LIBRARIES 2>/dev/null || true)
+                [[ "$env_val" == *"/Library/GoldenGate/app/GGAppLoader.dylib"* ]] && break
+                /bin/sleep 0.2
+            done
+            /bin/launchctl kickstart -k "gui/$console_uid/com.apple.iconservices.iconservicesagent" 2>/dev/null || true
+            if [[ -n "$user_cache" && -d "$user_cache" && ( "$user_cache" == /var/folders/* || "$user_cache" == /private/var/folders/* ) ]]; then
+                rm -f "$user_cache/com.apple.dock.iconcache" 2>/dev/null || true
+            fi
+            /bin/launchctl kickstart -k "gui/$console_uid/com.apple.Dock.agent" 2>/dev/null || true
+            /bin/launchctl kickstart -k "gui/$console_uid/com.apple.Finder" 2>/dev/null || true
+        fi
+    fi
 fi
 exit 0

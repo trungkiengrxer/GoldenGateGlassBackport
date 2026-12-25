@@ -13,6 +13,14 @@ final class Store {
     static let loader = "/Library/GoldenGate/app/GGAppLoader.dylib"
     static let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
     static let logsDir = home + "/Library/Logs/GoldenGate"
+    static let userCacheDir: String? = {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let n = confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count)
+        guard n > 0, n <= buf.count else { return nil }
+        let path = String(cString: buf)
+        return path.hasSuffix("/") ? String(path.dropLast()) : path
+    }()
+    static let iconAgentLogDir: String? = userCacheDir.map { $0 + "/com.apple.iconservicesagent/GoldenGate" }
 
     var language: UILanguage = UILanguage.parse(UserDefaults.standard.string(forKey: UILanguage.prefKey))
     private var problemCode: Int32?
@@ -67,7 +75,10 @@ final class Store {
         glassActive = ws > 0 && glassLoaded(log: glassTail, windowServerPID: ws)
         glassFeatures = latestFeatureStatuses(parseFeatureStatuses(log: glassTail), pid: ws)
         let dirs = Array(Set(logDirs())).sorted()
-        let appReports = dirs.flatMap { parseFeatureStatuses(log: tail($0 + "/ggapp.log", bytes: 256 * 1024)) }
+        var appReports = dirs.flatMap { parseFeatureStatuses(log: tail($0 + "/ggapp.log", bytes: 256 * 1024)) }
+        if let iconDir = Self.iconAgentLogDir {
+            appReports += parseFeatureStatuses(log: tail(iconDir + "/ggicon.log", bytes: 256 * 1024))
+        }
         appFeatures = latestFeatureStatuses(appReports)
         let islandReports = parseFeatureStatuses(log: tail(Self.logsDir + "/ggisland.log", bytes: 256 * 1024))
         islandFeatures = latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports))
@@ -108,8 +119,20 @@ final class Store {
 
     func restartSystemInterfaces() {
         let requested = pendingSystemRestarts.isEmpty ? Set(systemInterfaceRestarts(key: "disable")) : pendingSystemRestarts
+        let refreshIcons = requested.contains("com.apple.iconservices.iconservicesagent")
+        if refreshIcons {
+            notify_post("com.apple.iconservicesd.clearCache.immediately")
+            if let cacheDir = Self.userCacheDir {
+                for path in iconCachePaths(userCacheDir: cacheDir) {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+        }
         pendingSystemRestarts = applySystemInterfaceRestarts(requested) { service in
-            run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
+            if service == "com.apple.Dock.agent", refreshIcons, let cacheDir = Self.userCacheDir {
+                try? FileManager.default.removeItem(atPath: cacheDir + "/com.apple.dock.iconcache")
+            }
+            return run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
         }
         if requested.contains("com.apple.SystemUIServer.agent") {
             // RunningBoard suspends ScreenshotControls.appex and defers SIGTERM; force-kill so Control Center reconnects.
@@ -200,7 +223,9 @@ final class Store {
         return [Self.logsDir] + inContainers
     }
 
-    private func guardDirs() -> [String] { logDirs().map { $0 + "/guard" } }
+    private func guardDirs() -> [String] {
+        logDirs().map { $0 + "/guard" } + (Self.iconAgentLogDir.map { [$0 + "/guard"] } ?? [])
+    }
 
     /// Key in the current user's global domain (like `defaults write -g`).
     private func pref(_ key: String) -> Bool? {

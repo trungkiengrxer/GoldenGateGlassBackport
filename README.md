@@ -16,7 +16,7 @@ Compatibility was checked statically against extracted Apple binaries from all 1
 
 ### Glass rendering in WindowServer (GGGlass)
 
-When its shader contracts match, GGGlass replaces the QuartzCore 26.x glass shaders inside WindowServer with a port of the macOS 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). Shader reflection is checked lazily before replacement. SkyLight patch sites use a 6-row table keyed by SkyLight LC_UUID, segment-relative offsets, and rel32-masked guards; an unknown UUID disables the dependent feature. The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
+When its shader contracts match, GGGlass replaces the QuartzCore 26.x glass shaders inside WindowServer with a port of the macOS 27 shaders (refraction, blur, highlights, shadows, light/dark and active/inactive variants). Shader contracts are checked lazily before replacement: exact reflection on Apple drivers, or verified AIR input fingerprints on compatible NullMoth/NVMTL drivers whose nested reflection is incomplete. Late-loaded Metal libraries are discovered after `dlopen` returns. NVMTL profiles cover all 11 retained Intel shader inputs without a GPU-model allowlist; unknown inputs or changed driver contracts keep the original shader. SkyLight patch sites use a 6-row table keyed by SkyLight LC_UUID, segment-relative offsets, and rel32-masked guards; an unknown UUID disables the dependent feature. The shaders are precompiled and cached by the Metal driver after the first boot, so there is no runtime compile cost.
 
 ### In-app behavior (ggapp)
 
@@ -42,6 +42,8 @@ ggapp is loaded into GUI apps and brings over the macOS 27 behavior that lives i
 | Notification Center glass buttons (`GGNotificationUI.dylib`) | Notification Center text buttons ("Clear", "Show Less", "Clear All Notifications") render with macOS 27.3 Regular Liquid Glass via a checked Swift witness-table hook (`GGApp.notificationGlassButtons`) |
 | Fast Control Center | 27.3 BentoBox/Solarium request coordination in Control Center across all 11 retained `25F71..25G429` executables (`GGApp.fastControlCenter`) |
 | Campo Spotlight (`GGSpotlight.dylib`) | macOS 27.3 Campo two-platter dark glass Spotlight UI with in-window 64 pt shadow padding and optional Dynamic Island docking (`GGApp.spotlightCampo`, `GGApp.spotlightDock`) |
+| Icon glass style (`GGIcon.dylib`) | macOS 27.3 `IconRendering` `glassHighlight` and `simplifiedShapeAwareGradientMask` stitchable shaders (`ggicon27.metallib`) inside `iconservicesagent` and apps with `IconRendering` (`GGApp.iconGlassStyle`) |
+| System icon pack (`GGIcon.dylib`) | Redirects `ISAssetCatalogResource` lookups to bundled macOS 27 `Assets.car` catalogs in `/Library/GoldenGate/app/Resources/Icons27/` (override: `/Library/GoldenGate/icons/`) with `imageNameMap` and nil-fallback (`GGApp.iconPack27`, generated via `tools/extract-macos27-icons.py`) |
 
 ### Dynamic Island (island)
 
@@ -80,7 +82,8 @@ The package installs everything outside the system volume (`/Library/GoldenGate`
 
 - Items verified absent on macOS 27.3 (`[NOT ON 27.3]`): scroll pocket opacity following `NSGlassTintAmount`, left/right `NSScrollView` pocket creators (only top/bottom are created by `NSScrollView` on 27.3), separate AirPods L/R/Case multi-ring low battery UI (single battery slot only on 27.3), and general app sheets as glass windows.
 - Items blocked on macOS 26.6 (`[BLOCKED ON 26.6]`): AirPods product looping video (`bluetoothProductIDToVideoAsset:withColor:isCase:`) and `showSmartRoutingAutoConnectedWithUserInfo:completion:`.
-- Other architectural limits: `_NSAlertPanel` keeps WindowServer's native alert shadow rather than 27.3's `_NSGlassEffectWindow` child-window host; non-Spotlight Campo interactive backgrounds (`_NSCampoTextFormattingBackgroundView` / Siri AI; Spotlight's Campo UI is backported via `GGSpotlight.dylib`) and the touchscreen-only magnified stoplight glass pill (`NSStoplightZoomUIController`) are not backported.
+- Other architectural limits: `_NSAlertPanel` keeps WindowServer's native alert shadow rather than 27.3's `_NSGlassEffectWindow` child-window host; non-Spotlight Campo interactive backgrounds (`_NSCampoTextFormattingBackgroundView` / Siri AI; Spotlight's Campo UI is backported separately via `GGSpotlight.dylib`) and the touchscreen-only magnified stoplight glass pill (`NSStoplightZoomUIController`) are not backported.
+- Icon glass style (`GGIcon.dylib`): `clampedPlusL` / `clampedPlusL_v1` requires `+[RBShader setBlendShader:]` (absent on RenderBox 26.6), and 27.3 `chicletDarklights`/`glyphDarklights` passes, `CUINamedIconLayerGroup` refraction fields, and 26.6 `grainOpacity = 0.08` removal are not ported. `ggapp/Resources/Icons27/` bundles changed macOS 27.3 `Assets.car` catalogs inside `GoldenGateGlass.pkg` (same model as `SettingsPreview/`); regenerate with `python3 tools/extract-macos27-icons.py --source <27-root-or-dmg> --output ggapp/Resources/Icons27 --changed-only`.
 - Switch and slider `liquidLens` targets standard Aquaduck `NSSwitch` and linear `NSSlider` controls (circular sliders do not have `liquidLens` on 27.3, and custom-drawn `NSSliderCell` subclasses stay native); SwiftUI `.pickerStyle(.segmented)` uses `NSSegmentedControl` and Mac Catalyst `UISegmentedControl` Liquid Lens is already native on all 11 retained 26.x builds.
 
 ## Build from source
