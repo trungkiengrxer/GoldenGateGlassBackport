@@ -3,7 +3,7 @@ set -u
 export LC_ALL=C
 
 build=${GG_OSVERSION:-$(/usr/sbin/sysctl -n kern.osversion)}
-[[ $build == 25G72 ]] || exit 1
+[[ $build == 25* ]] || exit 1
 arch=${GG_ARCH:-$(/usr/bin/uname -m)}
 [[ $arch == x86_64 ]] || exit 2
 

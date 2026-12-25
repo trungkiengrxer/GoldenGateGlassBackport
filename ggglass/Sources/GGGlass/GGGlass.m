@@ -963,7 +963,7 @@ __attribute__((constructor)) static void ggInit(void) {
         gWarmGroup = dispatch_group_create();
 
         NSString *build = ggBuild();
-        if (![build isEqualToString:@"25G72"]) { ggLog(@"build %@ is not 25G72, doing nothing", build); return; }
+        if (![build hasPrefix:@"25"]) { ggLog(@"build %@ is not macOS 26 (25*), doing nothing", build); return; }
         if ([[NSFileManager defaultManager] fileExistsAtPath:[gRoot stringByAppendingPathComponent:@"disable"]]) {
             ggLog(@"loaded, disabled (kill-switch)"); return;
         }

@@ -29,8 +29,10 @@ expect() {
     fi
 }
 expect 0 'machine meets every requirement'
-GG_OSVERSION=25G80 expect 1 'build other than 25G72'
-GG_OSVERSION=25G80 GG_ARCH=arm64 expect 1 'build checked before architecture'
+GG_OSVERSION=25G342 expect 0 'build 25G342 (26.7.3) accepted'
+GG_OSVERSION=25G450 expect 0 'build 25G450 (26.7.5) accepted'
+GG_OSVERSION=24G80 expect 1 'non-macOS 26 build rejected'
+GG_OSVERSION=24G80 GG_ARCH=arm64 expect 1 'build checked before architecture'
 GG_ARCH=arm64 expect 2 'not Intel'
 SIP_STATUS='System Integrity Protection status: enabled.' expect 3 'SIP enabled'
 custom=$'System Integrity Protection status: unknown (Custom Configuration).\n\nConfiguration:'

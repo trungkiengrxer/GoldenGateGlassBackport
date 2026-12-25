@@ -64,7 +64,9 @@ grep -q "after glass:" $root/ggglass.log 2>/dev/null && { print "FAIL traceDraws
 fresh; touch $root/disable; run >/dev/null 2>&1
 grep -q "skip 26.6 highlight draw" $root/ggglass.log 2>/dev/null && { print "FAIL kill-switch: still skips generic uber draws"; fail=1; } || print "OK  kill-switch: skips no draws"
 fresh; touch $root/disable; check "kill-switch: Apple function" "sdf=glass_background_sdf_lpf" run
-fresh; check "build other than 25G72: Apple function" "sdf=glass_background_sdf_lpf" run GG_FAKE_BUILD=25A100
+fresh; check "non-macOS 26 build: Apple function" "sdf=glass_background_sdf_lpf" run GG_FAKE_BUILD=24A100
+fresh; check "build 25G342: replaces sdf" "sdf=gg27_glass_background_sdf_lpf pipeline=ok" run GG_FAKE_BUILD=25G342
+fresh; check "build 25G450: replaces sdf" "sdf=gg27_glass_background_sdf_lpf pipeline=ok" run GG_FAKE_BUILD=25G450
 fresh; check "missing shader source: Apple function" "sdf=glass_background_sdf_lpf" env GG_ROOT=$root GG_STATE=$root GG_SOURCE=/nonexistent.metal DYLD_INSERT_LIBRARIES=$build/GGGlass.dylib $build/host
 fresh; defaults write $root/settings enabled -bool false; check "settings enabled=false: Apple function" "sdf=glass_background_sdf_lpf" run
 fresh; print 'not metal' > $root/bad.metal

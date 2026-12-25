@@ -9,7 +9,7 @@ struct ContentView: View {
         Form {
             Section("Status") {
                 StatusRow(ok: store.problem == nil, title: "This Mac",
-                          detail: store.problem ?? "macOS 26.6 (25G72), Intel, SIP and AMFI off")
+                          detail: store.problem ?? "macOS 26 (25*), Intel, SIP and AMFI off")
                 StatusRow(ok: store.daemonRunning && store.agentRunning, title: "Background helpers",
                           detail: store.daemonRunning && store.agentRunning ? "Running" : "Not running. Reinstall or restart your Mac.")
                 StatusRow(ok: store.glassActive, title: "WindowServer",

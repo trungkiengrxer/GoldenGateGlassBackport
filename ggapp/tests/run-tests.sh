@@ -30,7 +30,9 @@ H=$t/Host.app/Contents/MacOS/host
 s=$(run $H); [ "$s" = active ] && ok "normal run -> active" || bad "normal" "$s"
 [ ! -f $t/home/Library/Logs/GoldenGate/guard/vn.gg.host.crashes ] && ok "normal exit leaves no crash history" || bad "guard after exit" "file remains"
 grep -q "vn.gg.host" $t/home/Library/Logs/GoldenGate/ggapp.log 2>/dev/null && ok "log written" || bad "log" "missing"
-s=$(run $H GG_FAKE_BUILD=25G71); [ "$s" = inactive:build ] && ok "other build -> no hooks" || bad "build" "$s"
+s=$(run $H GG_FAKE_BUILD=24G71); [ "$s" = inactive:build ] && ok "other build -> no hooks" || bad "build" "$s"
+s=$(run $H GG_FAKE_BUILD=25G342); [ "$s" = active ] && ok "build 25G342 -> active" || bad "build 25G342" "$s"
+s=$(run $H GG_FAKE_BUILD=25G450); [ "$s" = active ] && ok "build 25G450 -> active" || bad "build 25G450" "$s"
 s=$(run $t/host); [ "$s" = inactive:nobundle ] && ok "not an .app -> no hooks" || bad "nobundle" "$s"
 s=$(run $t/Excl.app/Contents/MacOS/host); [ "$s" = inactive:excluded ] && ok "app.exclude -> no hooks" || bad "excluded" "$s"
 defaults write $prefs GGApp.disable -bool YES

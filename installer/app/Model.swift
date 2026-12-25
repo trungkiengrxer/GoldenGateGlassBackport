@@ -27,7 +27,7 @@ let effects = [
 func machineProblem(checkExitCode: Int32) -> String? {
     switch checkExitCode {
     case 0: nil
-    case 1: "This Mac is not running macOS 26.6 (25G72)."
+    case 1: "This Mac is not running macOS 26 (25*)."
     case 2: "Golden Gate Glass requires an Intel Mac."
     case 3: "System Integrity Protection (filesystem) must be disabled."
     case 4: "AMFI must be disabled (amfi_get_out_of_my_way=1 in boot-args)."

@@ -225,7 +225,7 @@ __attribute__((constructor)) static void ggAppInit(void) {
 #if !defined(__x86_64__)
         gState = "inactive:arch"; return;
 #endif
-        if (![buildVersion() isEqualToString:@"25G72"]) { gState = "inactive:build"; return; }
+        if (![buildVersion() hasPrefix:@"25"]) { gState = "inactive:build"; return; }
         NSBundle *mb = [NSBundle mainBundle];
         gBid = mb.bundleIdentifier;
         // .appex: UI panes only (the stage 1 loader already filtered by extension point); GGApp.appex turns it off separately.
