@@ -96,6 +96,8 @@ int main(void) {
         if (!lib) { printf("lib=fail\n"); return 1; }
         void (*installFault)(id) = dlsym(RTLD_DEFAULT, "gg_install_reflection_fault");
         if (installFault) installFault(dev);
+        void (*installLibraryFault)(id) = dlsym(RTLD_DEFAULT, "gg_install_library_fault");
+        if (installLibraryFault) installLibraryFault(lib);
         if (getenv("GG_HOST_FIXED_FIRST")) {
             MTLFunctionConstantValues *values = [MTLFunctionConstantValues new]; BOOL generic = YES;
             [values setConstantValue:&generic type:MTLDataTypeBool atIndex:0];

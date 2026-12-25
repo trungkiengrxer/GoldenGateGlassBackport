@@ -34,7 +34,8 @@
 // (/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) only allows writes to /Library/Logs/WindowServer, /private/tmp
 // and caches; the constructor runs as root before the sandbox is applied, so it can create this directory.
 static NSString *gRoot, *gState, *gSource;
-static BOOL gActive, gTrace, gDebugColor, gDebugSize, gDebugEdge, gDebugScale, gNoHighlight27, gTraceDraws;
+static _Atomic bool gActive;
+static BOOL gTrace, gDebugColor, gDebugSize, gDebugEdge, gDebugScale, gNoHighlight27, gTraceDraws;
 static BOOL gConstantAccessorsOK;
 static _Atomic bool gGlassOK, gHighlightOK;
 static __thread BOOL tCheckingShaderABI;
@@ -43,11 +44,10 @@ static float gTint = 0.5f, gPixelLength = 1.0f;
 static _Atomic uint32_t gLiveTintBits;
 static float ggLiveTint(void) { uint32_t b = atomic_load(&gLiveTintBits); float f; memcpy(&f, &b, 4); return f; }
 static void ggSetLiveTint(float f) { uint32_t b; memcpy(&b, &f, 4); atomic_store(&gLiveTintBits, b); }
-static NSMutableDictionary<NSString *, NSValue *> *gOriginals;   // "Class/selector" -> original IMP
 static NSMutableDictionary<NSString *, id<MTLFunction>> *gCache; // Apple name -> replacement function
 static id<MTLLibrary> gOurLib;
 static dispatch_group_t gCompile, gWarmGroup;
-static NSLock *gLock, *gOrigLock;
+static NSLock *gLock;
 static BOOL gDumpUniforms;
 static void ggInstallDump(id<MTLDevice> dev);
 static void ggInstallLiveAppearance(id<MTLDevice> dev);
@@ -330,7 +330,9 @@ static int ggCfgByte(id<MTLBuffer> buf, NSUInteger offset) {
 }
 
 /// Skips the current draw if it is the 26.6 highlight via the generic uber shader (the original draw is not called).
+static __thread unsigned tDrawDepth;
 static BOOL ggSkipDraw(void) {
+    if (tDrawDepth) return NO; // NVMTL forwards draw overloads internally; one caller draw must be traced only once.
     ggTraceDraw(tOurPSOBound, tGenericBound, tCfgFn);
     if (!atomic_load(&gHighlightOK) || !tGenericBound || tCfgFn != 66) return NO;
     int n = atomic_fetch_add(&gSkipCount, 1) + 1;
@@ -420,6 +422,20 @@ static void ggSetShaderABI(uint64_t value) {
     });
     if (registered) notify_set_state(token, value);
 }
+// Cache proofs per immutable MTLLibrary input, not globally: another library with the same function names must not
+// inherit the first library's proof. Replacing any input dictionary also invalidates its cached proof.
+static NSString *ggNVMTLInputFailure(id library, BOOL highlight) {
+    static char keys[2];
+    NSDictionary *functions = ggNVMTLDictionary(library, "_fns"), *airs = ggNVMTLDictionary(library, "_airs"),
+                 *stages = ggNVMTLDictionary(library, "_stages");
+    NSArray *cached = objc_getAssociatedObject(library, &keys[highlight]);
+    if (!cached || cached[0] != functions || cached[1] != airs || cached[2] != stages) {
+        NSString *failure = ggCheckNVMTLShaders(library, highlight);
+        cached = @[functions ?: NSNull.null, airs ?: NSNull.null, stages ?: NSNull.null, failure ?: NSNull.null];
+        objc_setAssociatedObject(library, &keys[highlight], cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return cached[3] == NSNull.null ? nil : cached[3];
+}
 static BOOL ggEnableGlass(id<MTLLibrary> from) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -443,7 +459,7 @@ static BOOL ggEnableGlass(id<MTLLibrary> from) {
         if (failure) ggSetShaderABI(0);
         ggFeature(@"glassShaders", failure);
     });
-    return atomic_load(&gGlassOK);
+    return atomic_load(&gGlassOK) && (!ggIsNVMTLLibrary(from) || !ggNVMTLInputFailure(from, NO));
 }
 static BOOL ggEnableHighlight(id<MTLLibrary> from) {
     if (!gConstantAccessorsOK) return NO; // Failure and dependency status were emitted eagerly.
@@ -458,7 +474,7 @@ static BOOL ggEnableHighlight(id<MTLLibrary> from) {
         if (!failure) { atomic_store(&gHighlightOK, true); ggInstallHighlightHooks(from.device); }
         ggFeature(@"highlightSuppression", failure);
     });
-    return atomic_load(&gHighlightOK);
+    return atomic_load(&gHighlightOK) && (!ggIsNVMTLLibrary(from) || !ggNVMTLInputFailure(from, YES));
 }
 
 /// Replacement for `name` (nil if not replaced). `cv`: function constants passed by QuartzCore (nil if none).
@@ -475,15 +491,18 @@ static id<MTLFunction> ggReplacement(id<MTLLibrary> from, NSString *name, MTLFun
     return ggCachedOrSpecialize(name, from.device);
 }
 
+// Like EncoderHooks.h, originals are immutable after release/acquire publication. Installers use only C runtime APIs
+// under a separate lock; neither the original lookup nor the shader request path takes that lock.
+typedef struct { Class cls; SEL sel; IMP original; } GGLibraryHook;
+static GGLibraryHook gLibraryHooks[128];
+static _Atomic unsigned gLibraryCount;
+
 static IMP ggOriginal(id self, SEL sel) {
-    IMP imp = NULL;
-    [gOrigLock lock];   // MTLLibrary hooks can run while other classes are still being registered.
-    for (Class c = object_getClass(self); c && !imp; c = class_getSuperclass(c)) {
-        NSValue *v = gOriginals[[NSString stringWithFormat:@"%s/%s", class_getName(c), sel_getName(sel)]];
-        if (v) imp = (IMP)v.pointerValue;
-    }
-    [gOrigLock unlock];
-    return imp;
+    unsigned n = atomic_load_explicit(&gLibraryCount, memory_order_acquire);
+    for (Class c = object_getClass(self); c; c = class_getSuperclass(c))
+        for (unsigned i = 0; i < n; i++)
+            if (gLibraryHooks[i].cls == c && gLibraryHooks[i].sel == sel) return gLibraryHooks[i].original;
+    return NULL;
 }
 
 // MARK: - Replacement implementations
@@ -537,64 +556,68 @@ static void ggNewFunctionWithDescriptorAsync(id self, SEL sel, MTLFunctionDescri
 
 typedef struct { SEL sel; IMP imp; const char *encoding; } GGHook;
 
-/// Swizzles every class conforming to `proto` that has its own implementation (declared on the class itself) of the
-/// selectors in `hooks`. Returns the number of methods replaced. Subclasses that only inherit go through the superclass
-/// (ggOriginal walks the class tree).
-static int ggSwizzleProtocol(Protocol *proto, const GGHook *hooks, size_t nhooks) {
-    unsigned count = 0;
-    Class *classes = objc_copyClassList(&count);
-    int swizzled = 0;
-    // glass.tsv G33-G37, all ten builds: validate every concrete method before replacing any of them.
-    for (unsigned i = 0; i < count; i++) {
-        Class c = classes[i];
-        if (!class_conformsToProtocol(c, proto)) continue;
-        unsigned n = 0; Method *ms = class_copyMethodList(c, &n);
-        for (size_t k = 0; k < nhooks; k++) for (unsigned j = 0; j < n; j++) {
-            if (method_getName(ms[j]) != hooks[k].sel) continue;
-            const char *enc = method_getTypeEncoding(ms[j]);
-            if (!enc || strcmp(enc, hooks[k].encoding)) {
-                ggLog(@"MTLLibrary ABI mismatch: %s %s encoding %s != %s", class_getName(c), sel_getName(hooks[k].sel), enc ?: "null", hooks[k].encoding);
-                free(ms); free(classes); return 0;
-            }
-        }
-        free(ms);
+static Protocol *gLibraryProtocol;
+
+static void ggSwizzleLibraryClass(Class c, const GGHook *hooks, size_t nhooks) {
+    if (!c || !class_conformsToProtocol(c, gLibraryProtocol)) return;
+    // Install ancestors first. Do not hook an override above an already-hooked ancestor: a call to super would otherwise
+    // resolve the subclass original again. Inherited implementations still dispatch through the ancestor's hook.
+    ggSwizzleLibraryClass(class_getSuperclass(c), hooks, nhooks);
+    unsigned count = atomic_load_explicit(&gLibraryCount, memory_order_relaxed);
+    for (Class parent = c; parent; parent = class_getSuperclass(parent))
+        for (unsigned i = 0; i < count; i++) if (gLibraryHooks[i].cls == parent) return;
+    unsigned n = 0; Method *methods = class_copyMethodList(c, &n);
+    unsigned owned = 0;
+    // G33-G37: validate the whole affected class before installing any hooks. One incompatible driver does not disable
+    // other drivers. ponytail: 128 entries cover 25 complete conformers; grow the table if drivers need more, never partially hook.
+    for (unsigned j = 0; j < n; j++) for (size_t k = 0; k < nhooks; k++) {
+        if (method_getName(methods[j]) != hooks[k].sel) continue;
+        const char *encoding = method_getTypeEncoding(methods[j]);
+        if (!encoding || strcmp(encoding, hooks[k].encoding)) { free(methods); return; }
+        owned++;
     }
-    for (unsigned i = 0; i < count; i++) {
-        Class c = classes[i];
-        // Only classes that declare the protocol themselves (_MTLLibrary, _MTLMLLibrary, MTLToolsLibrary): no parent-child
-        // pair is hooked together, so a subclass calling [super ...] cannot make ggOriginal (walking from the object's
-        // class) call itself again.
-        if (!class_conformsToProtocol(c, proto)) continue;
-        unsigned n = 0;
-        Method *ms = class_copyMethodList(c, &n);
-        for (size_t k = 0; k < nhooks; k++)
-            for (unsigned j = 0; j < n; j++) if (method_getName(ms[j]) == hooks[k].sel) {
-                NSString *key = [NSString stringWithFormat:@"%s/%s", class_getName(c), sel_getName(hooks[k].sel)];
-                [gOrigLock lock];
-                BOOL todo = !gOriginals[key];   // never swizzle twice (the original IMP would become the hook itself: infinite recursion)
-                // Save the original IMP before swapping: another thread may enter the hook right after method_setImplementation.
-                if (todo) gOriginals[key] = [NSValue valueWithPointer:(void *)method_getImplementation(ms[j])];
-                [gOrigLock unlock];
-                if (todo) { method_setImplementation(ms[j], hooks[k].imp); swizzled++; }
-                break; }
-        free(ms);
+    if (count + owned > sizeof gLibraryHooks / sizeof *gLibraryHooks) { free(methods); return; }
+    for (unsigned j = 0; j < n; j++) for (size_t k = 0; k < nhooks; k++) {
+        if (method_getName(methods[j]) != hooks[k].sel) continue;
+        gLibraryHooks[count] = (GGLibraryHook){c, hooks[k].sel, method_getImplementation(methods[j])};
+        // Another thread can enter immediately after replacement; publish its original first.
+        atomic_store_explicit(&gLibraryCount, ++count, memory_order_release);
+        method_setImplementation(methods[j], hooks[k].imp);
     }
-    free(classes);
-    return swizzled;
+    free(methods);
 }
 
-static int ggSwizzleLibraries(void) {
-    GGHook hooks[] = {
+static void ggSwizzleLibraries(void) {
+    unsigned count = 0;
+    Class *classes = objc_copyClassList(&count);
+    const GGHook hooks[] = {
         { @selector(newFunctionWithName:), (IMP)ggNewFunctionWithName, "@24@0:8@16" },
         { @selector(newFunctionWithName:constantValues:error:), (IMP)ggNewFunctionWithNameConstants, "@40@0:8@16@24^@32" },
         { @selector(newFunctionWithName:constantValues:completionHandler:), (IMP)ggNewFunctionWithNameConstantsAsync, "v40@0:8@16@24@?32" },
         { @selector(newFunctionWithDescriptor:error:), (IMP)ggNewFunctionWithDescriptor, "@32@0:8@16^@24" },
         { @selector(newFunctionWithDescriptor:completionHandler:), (IMP)ggNewFunctionWithDescriptorAsync, "v32@0:8@16@?24" },
     };
-    int n = ggSwizzleProtocol(@protocol(MTLLibrary), hooks, 5);
-    ggLog(@"swizzled %d methods on MTLLibrary classes", n);
-    return n;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    unsigned before = atomic_load_explicit(&gLibraryCount, memory_order_relaxed);
+    for (unsigned i = 0; i < count; i++) ggSwizzleLibraryClass(classes[i], hooks, 5);
+    unsigned after = atomic_load_explicit(&gLibraryCount, memory_order_relaxed);
+    os_unfair_lock_unlock(&lock);
+    free(classes);
+    if (after != before) ggLog(@"swizzled %u methods on MTLLibrary classes (%u total)", after - before, after);
 }
+
+// Driver classes are not registered in dyld add-image callbacks, and ObjC load-image callbacks hold its non-recursive
+// runtime lock. Rescan after dlopen returns instead, before its caller can request shader functions from the new driver.
+static void *ggDlopen(const char *path, int mode) {
+    uint32_t before = _dyld_image_count();
+    void *handle = dlopen(path, mode);
+    if (handle && gActive && _dyld_image_count() != before) ggSwizzleLibraries();
+    return handle;
+}
+__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *replacement, *original; } ggDlopenHook = {
+    (const void *)&ggDlopen, (const void *)&dlopen
+};
 
 // MARK: - dumpUniforms diagnostics
 // Logs the distinct uniform sets QuartzCore binds (buffer index 1) for pipelines with a glass_* fragment, to tune
@@ -829,29 +852,41 @@ static void ggSetFragBytes(id self, SEL sel, const void *bytes, NSUInteger lengt
 // Draw calls: skip the 26.6 highlight draw via the generic uber shader (ggSkipDraw), otherwise call the original.
 static void ggDraw3(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c);
+    tDrawDepth--;
 }
 static void ggDraw4(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger i) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c, i);
+    tDrawDepth--;
 }
 static void ggDraw5(id self, SEL sel, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger i, NSUInteger b) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, s, c, i, b);
+    tDrawDepth--;
 }
 static void ggDrawIdx5(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, c, it, ib, o);
+    tDrawDepth--;
 }
 static void ggDrawIdx6(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o, NSUInteger i) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))ggEncoderOriginal(self, sel))(self, sel, t, c, it, ib, o, i);
+    tDrawDepth--;
 }
 static void ggDrawIdx8(id self, SEL sel, MTLPrimitiveType t, NSUInteger c, MTLIndexType it, id ib, NSUInteger o, NSUInteger i,
                        NSInteger bv, NSUInteger bi) {
     if (ggSkipDraw()) return;
+    tDrawDepth++;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))ggEncoderOriginal(self, sel))
         (self, sel, t, c, it, ib, o, i, bv, bi);
+    tDrawDepth--;
 }
 
 static void ggEndEncoding(id self, SEL sel) {
@@ -1038,10 +1073,8 @@ __attribute__((constructor)) static void ggInit(void) {
         gSource = source ? @(source) : @"/Library/GoldenGate/gg27.metal";
         [[NSFileManager defaultManager] createDirectoryAtPath:gState withIntermediateDirectories:YES attributes:nil error:nil];
         chmod(gState.fileSystemRepresentation, 0777);   // the ggglass tool (regular user) must be able to delete boots.plist
-        gOriginals = [NSMutableDictionary dictionary];
         gCache = [NSMutableDictionary dictionary];
         gLock = [NSLock new];
-        gOrigLock = [NSLock new];
         gCompile = dispatch_group_create();
         gWarmGroup = dispatch_group_create();
         ggSetShaderABI(0);
@@ -1081,11 +1114,10 @@ __attribute__((constructor)) static void ggInit(void) {
             ggSetLiveTint(fminf(fmaxf(n.floatValue, 0), 1));
             ggLog(@"runtime tint %.2f", ggLiveTint());
         });
-        gActive = ggSwizzleLibraries() > 0;
-        if (!gActive) {
-            ggFeature(@"glassShaders", @"MTLLibrary swizzle failed");
-            ggFeature(@"highlightSuppression", @"MTLLibrary swizzle failed");
-        } else if (!gConstantAccessorsOK) ggFeature(@"highlightSuppression", @"constantAccessors off");
-        ggLog(@"enabled (tint %.2f, pixelLength %.2f, shader %@, app ABI 2)", gTint, gPixelLength, gSource);
+        gLibraryProtocol = @protocol(MTLLibrary);
+        gActive = YES; // Driver classes may not exist yet; shader success is still reported only after lazy reflection.
+        ggSwizzleLibraries();
+        if (!gConstantAccessorsOK) ggFeature(@"highlightSuppression", @"constantAccessors off");
+        ggLog(@"enabled (tint %.2f, pixelLength %.2f, shader %@; waiting for shader ABI checks)", gTint, gPixelLength, gSource);
     }
 }

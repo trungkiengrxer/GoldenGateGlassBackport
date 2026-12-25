@@ -5,6 +5,7 @@
 #import <dlfcn.h>
 #import <mach-o/loader.h>
 #include "../Sources/GGGlass/SkyLightTable.h"
+#include "../Sources/GGGlass/NVMTLShaderABI.h"
 
 static BOOL fault(const char *name) { return getenv("GG_FAULT") && !strcmp(getenv("GG_FAULT"), name); }
 static Class faultClass(const char *name) {
@@ -128,6 +129,26 @@ static id faultPSO(id self, SEL sel, MTLRenderPipelineDescriptor *descriptor, MT
 __attribute__((visibility("default"))) void gg_install_reflection_fault(id<MTLDevice> device) {
     if (!fault("glass_abi") && !fault("fixed_abi") && !fault("fixed_member") && !fault("fixed_nested_member") && !fault("fixed_extra_binding") &&
         !fault("lph_cpf_variant_member") && !fault("lpf_cpf_variant_member")) return;
+    if (object_getClass(device) == objc_lookUpClass("NVMTLDevice")) return; // Its ABI backend verifies library inputs, not incomplete reflection.
     Method method = class_getInstanceMethod(object_getClass(device), @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:));
     originalPSO = (NewPSO)method_setImplementation(method, (IMP)faultPSO);
+}
+
+// Preserve every feature-isolation fault on NVMTL by changing the proof's real input instead of forging metadata the
+// driver cannot supply. A valid IR comment changes the fingerprint without breaking Apple's original shader fallback.
+__attribute__((visibility("default"))) void gg_install_library_fault(id<MTLLibrary> library) {
+    if (!ggIsNVMTLLibrary(library)) return;
+    NSString *name = nil;
+    if (fault("glass_abi")) name = @"glass_background_sdf_lpf";
+    if (fault("fixed_abi") || fault("fixed_member") || fault("fixed_nested_member") || fault("fixed_extra_binding")) name = @"fixed_frag_lph_cph";
+    if (fault("lph_cpf_variant_member")) name = @"fixed_frag_lph_cpf";
+    if (fault("lpf_cpf_variant_member")) name = @"fixed_frag_lpf_cpf";
+    if (!name) return;
+    NSDictionary *original = ggNVMTLDictionary(library, "_airs");
+    NSCAssert(original[name], @"missing fault input");
+    NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
+    for (NSNumber *group in @[@NO, @YES]) for (NSString *key in ggNVMTLShaderNames(group.boolValue)) inputs[key] = original[key];
+    inputs[name] = [original[name] stringByAppendingString:@"\n; GG ABI test input fault\n"];
+    object_setIvar(library, class_getInstanceVariable(object_getClass(library), "_airs"), inputs);
+    printf("source-fingerprint-fault=%s\n", name.UTF8String);
 }

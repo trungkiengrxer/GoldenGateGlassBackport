@@ -2,6 +2,7 @@
 #define GG_SHADER_ABI_H
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#include "NVMTLShaderABI.h"
 
 // glass.tsv G10-G25/G31, all ten builds, and abi/glass-abi-25G72.json.
 typedef struct { const char *name; NSUInteger offset; MTLDataType type; } GGShaderMember;
@@ -105,6 +106,7 @@ static MTLRenderPipelineReflection *ggShaderReflect(id<MTLLibrary> library, id<M
     return pso ? reflection : nil;
 }
 static NSString *ggCheckGlassShaders(id<MTLLibrary> library, IMP original) {
+    if (ggIsNVMTLLibrary(library)) return original ? ggCheckNVMTLShaders(library, NO) : @"shader function API missing";
     IMP pipelineOriginal = class_getMethodImplementation(object_getClass(library.device), @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:));
     if (!original || !pipelineOriginal) return @"shader reflection API missing";
     NSArray *vertices = @[@"sdf_filter_vert_lpf", @"sdf_filter_vert_lph", @"variable_blur_vert_lpf", @"variable_blur_vert_lph"];
@@ -212,6 +214,7 @@ static NSString *ggCheckFixedBindings(MTLRenderPipelineReflection *r, NSUInteger
 static NSString *ggCheckHighlightShaders(id<MTLLibrary> library, IMP original, IMP byName) {
     // glass.tsv G26-G29: exact named vertices/fragment constants and generic layouts for each variant.
     if (!original || !byName) return @"fixed shader function API unavailable";
+    if (ggIsNVMTLLibrary(library)) return ggCheckNVMTLShaders(library, YES);
     for (NSString *name in @[@"fixed_frag_lph_cph", @"fixed_frag_lph_cpf", @"fixed_frag_lpf_cpf",
                             @"fixed_vert_lph_spc", @"fixed_vert_lph_gen", @"fixed_vert_lpf_gen"]) {
         typedef id (*NewName)(id, SEL, NSString *) __attribute__((ns_returns_retained));

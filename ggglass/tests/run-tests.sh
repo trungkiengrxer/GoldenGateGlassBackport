@@ -13,6 +13,8 @@ if sed -n '/^static id ggNewPSO(/,/^static Class ggEncoderClass(/p' $top/Sources
 fi
 clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -o $build/encoder-tests $here/encoder.m || exit 1
 $build/encoder-tests || exit 1
+zsh "$here/late-library.sh" || exit 1
+zsh "$here/nvmtl-abi.sh" || exit 1
 # SkyLight is linked into the host as in WindowServer (to test the coordinated notification type limit patch).
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework Metal -F/System/Library/PrivateFrameworks -framework SkyLight \
     -o $build/host $here/host.m || exit 1

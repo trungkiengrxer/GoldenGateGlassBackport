@@ -55,10 +55,13 @@ if [[ -f "$build/fault.dylib" ]]; then
         checklog "$faultcase coordinated isolation" "feature coordinatedGlass=$coordinated ("
         if [[ $faultcase == *_variant_member ]]; then
             variant=${faultcase%_variant_member}
-            if grep -q "variant-reflection-fault=fixed_frag_$variant" "$root/output" &&
+            if grep -q "source-fingerprint-fault=fixed_frag_$variant" "$root/output" &&
+                grep -q 'feature highlightSuppression=off (NVMTL highlight input fingerprint mismatch)' "$root/ggglass.log"; then
+                print "OK  $faultcase rejected the exact NVMTL variant input"
+            elif grep -q "variant-reflection-fault=fixed_frag_$variant" "$root/output" &&
                 grep -q 'feature highlightSuppression=off (fixed FragmentShaderConfig members ABI)' "$root/ggglass.log"; then
                 print "OK  $faultcase reached exact member reflection"
-            else print "FAIL $faultcase member reflection was not checked"; fail=1; fi
+            else print "FAIL $faultcase variant ABI was not checked"; fail=1; fi
         fi
         if [[ $glass == off ]]; then
             grep -q 'sdf=glass_background_sdf_lpf pipeline=ok' "$root/output" || { print "FAIL $faultcase Apple glass fallback"; fail=1; }
