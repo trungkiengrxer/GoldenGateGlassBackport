@@ -73,4 +73,12 @@ link_notif $b/obj/notif-pass1.dylib $b/obj/notif-spisyms.o
 clang -arch x86_64 -c -o $b/obj/notif-spisyms.o $b/obj/notif-spisyms.c
 link_notif $b/GGNotificationUI.dylib $b/obj/notif-spisyms.o
 codesign -f -s - $b/GGApp.dylib $b/GGAppLoader.dylib $b/GGLegibility.dylib $b/GGSpotlight.dylib $b/GGNotificationUI.dylib 2>/dev/null
-echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib, $b/GGLegibility.dylib, $b/GGSpotlight.dylib and $b/GGNotificationUI.dylib ($(grep -c '"' $b/obj/notif-spisyms.c) SwiftUI symbols)"
+# GGIcon.dylib + ggicon27.metallib: macOS 27.3 icon glass style & Assets.car redirect (loaded into iconservicesagent and apps with IconServices/IconRendering).
+clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 -Wall -dynamiclib \
+    -install_name /Users/Shared/GoldenGate/GGIcon.dylib \
+    -framework Foundation -framework CoreGraphics \
+    -o $b/GGIcon.dylib $here/Icon/GGIcon.m
+xcrun -sdk macosx metal -mmacosx-version-min=26.0 -c -o $b/obj/ggicon27.air $here/Icon/ggicon27.metal
+xcrun -sdk macosx metallib $b/obj/ggicon27.air -o $b/ggicon27.metallib
+codesign -f -s - $b/GGIcon.dylib 2>/dev/null
+echo "built $b/GGApp.dylib ($(grep -c '"' $b/obj/spisyms.c) SPI symbols), $b/GGAppLoader.dylib, $b/GGLegibility.dylib, $b/GGSpotlight.dylib, $b/GGNotificationUI.dylib ($(grep -c '"' $b/obj/notif-spisyms.c) SwiftUI symbols) and $b/GGIcon.dylib + ggicon27.metallib"

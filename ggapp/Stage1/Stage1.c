@@ -44,9 +44,12 @@ __attribute__((constructor)) static void ggStage1(void) {
     unsetenv("DYLD_INSERT_LIBRARIES");
     char exe[PATH_MAX]; uint32_t n = sizeof exe;
     if (_NSGetExecutablePath(exe, &n) != 0) return;
-    if (!strstr(exe, ".app/Contents/MacOS/") && !uiExtension(exe)) return;
-    const char *lib = "GGApp.dylib";
-    for (int i = 0; kSystemUI[i]; i++) if (strstr(exe, kSystemUI[i])) lib = "GGLegibility.dylib";
+    static const char kIconAgent[] = "/CoreServices/iconservicesagent";
+    size_t exeLen = strlen(exe), agentLen = sizeof(kIconAgent) - 1;
+    int isIconAgent = exeLen >= agentLen && strcmp(exe + exeLen - agentLen, kIconAgent) == 0;
+    if (!isIconAgent && !strstr(exe, ".app/Contents/MacOS/") && !uiExtension(exe)) return;
+    const char *lib = isIconAgent ? "GGIcon.dylib" : "GGApp.dylib";
+    if (!isIconAgent) for (int i = 0; kSystemUI[i]; i++) if (strstr(exe, kSystemUI[i])) lib = "GGLegibility.dylib";
     Dl_info me;
     if (!dladdr((const void *)ggStage1, &me) || !me.dli_fname) return;
     char path[PATH_MAX];

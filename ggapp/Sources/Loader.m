@@ -262,6 +262,16 @@ void gg_install_all(void) {
             }
         }
     } else { gg_feature_log("legibility", NO, "disabled in settings"); gg_feature_log("appRecipes", NO, "legibility disabled in settings"); }
+    if ((ggSetting(@"GGApp.iconGlassStyle") || ggSetting(@"GGApp.iconPack27"))
+        && (NSClassFromString(@"ICRFinalizedIcon") || NSClassFromString(@"ISAssetCatalogResource"))) {
+        Dl_info me;
+        if (dladdr((const void *)gg_install_all, &me) && me.dli_fname) {
+            NSString *p = [[@(me.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"GGIcon.dylib"];
+            void *h = dlopen(p.fileSystemRepresentation, RTLD_NOW);
+            void (*f)(void) = h ? dlsym(h, "gg_icon_install") : NULL;
+            if (f) f();
+        }
+    }
 }
 
 static NSArray *kDefaultExclude(void) {

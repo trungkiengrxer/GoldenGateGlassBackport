@@ -292,6 +292,7 @@ zsh $here/flex-glass-button.sh || fail=1
 zsh $here/services-rollover.sh || fail=1
 zsh $here/toolbar-config-glass.sh || fail=1
 zsh $here/pocket-273.sh || fail=1
+zsh $here/icon-tests.sh || fail=1
 zsh $here/cli.sh || fail=1
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework QuartzCore -I ${here:h}/Legibility $bdir/GGLegibility.dylib \
     -o $t/handshake $here/handshake.m 2>$t/err && env GG_HOME=$t/handshake-home GG_PREFS=$t/handshake.plist \
