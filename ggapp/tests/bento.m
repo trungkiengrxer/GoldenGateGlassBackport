@@ -188,25 +188,29 @@ static void checkImage(const char *path) {
     assert(!memcmp(image + layout->cleanupSite, layout->cleanupEntry, sizeof layout->cleanupEntry));
     assert(!memcmp(image + layout->deadlineSite, layout->deadlineEntry, sizeof layout->deadlineEntry));
     assert(!memcmp(image + layout->appearanceSite, layout->appearanceEntry, sizeof layout->appearanceEntry));
+    assert(!memcmp(image + layout->expandAnimSite, layout->expandAnimEntry, sizeof layout->expandAnimEntry));
     images[2] = &_mh_execute_header;
     uuidBytes[0] ^= 0xff;
     assert(!imageMatch((const void *)image, NULL));
 
     const size_t sites[] = {
         layout->presentSite, layout->closeSite, layout->delaySite, layout->replaceCallerSite,
-        layout->fadeStateSite, layout->cleanupSite, layout->deadlineSite, layout->appearanceSite
+        layout->fadeStateSite, layout->cleanupSite, layout->deadlineSite, layout->appearanceSite,
+        layout->expandAnimSite
     };
     for (unsigned i = 0; i < sizeof sites / sizeof sites[0]; ++i) {
         image[sites[i]] ^= 1;
         assert(imageMatch((const void *)image, NULL));
         uint8_t openBefore[sizeof presentEntry], closeBefore[sizeof closeEntry], delayBefore[sizeof delayEntry];
         uint8_t cleanupBefore[sizeof layout->cleanupEntry], deadlineBefore[sizeof layout->deadlineEntry], appearanceBefore[sizeof layout->appearanceEntry];
+        uint8_t expandAnimBefore[sizeof layout->expandAnimEntry];
         memcpy(appearanceBefore, image + layout->appearanceSite, sizeof appearanceBefore);
         memcpy(cleanupBefore, image + layout->cleanupSite, sizeof cleanupBefore);
         memcpy(deadlineBefore, image + layout->deadlineSite, sizeof deadlineBefore);
         memcpy(openBefore, image + layout->presentSite, sizeof openBefore);
         memcpy(closeBefore, image + layout->closeSite, sizeof closeBefore);
         memcpy(delayBefore, image + layout->delaySite, sizeof delayBefore);
+        memcpy(expandAnimBefore, image + layout->expandAnimSite, sizeof expandAnimBefore);
         images[2] = (const void *)image;
         assert(gg_bento_install());
         assert(!memcmp(openBefore, image + layout->presentSite, sizeof openBefore));
@@ -215,6 +219,7 @@ static void checkImage(const char *path) {
         assert(!memcmp(cleanupBefore, image + layout->cleanupSite, sizeof cleanupBefore));
         assert(!memcmp(deadlineBefore, image + layout->deadlineSite, sizeof deadlineBefore));
         assert(!memcmp(appearanceBefore, image + layout->appearanceSite, sizeof appearanceBefore));
+        assert(!memcmp(expandAnimBefore, image + layout->expandAnimSite, sizeof expandAnimBefore));
         images[2] = &_mh_execute_header;
         image[sites[i]] ^= 1;
         assert(!imageMatch((const void *)image, NULL));
@@ -253,6 +258,9 @@ static void checkImage(const char *path) {
     assert(!memcmp(image + layout->delaySite, delayEntry, sizeof delayEntry));
     memcpy(&destination, image + layout->deadlineSite + 2, sizeof destination);
     assert(destination == (uintptr_t)presentationDeadline && image[layout->deadlineSite + 14] == 0x90);
+    int32_t actualEaseRel = 0;
+    memcpy(&actualEaseRel, image + layout->expandAnimSite + 1, sizeof actualEaseRel);
+    assert(image[layout->expandAnimSite] == 0xe8 && actualEaseRel == (int32_t)(layout->easeInOutStub - (layout->expandAnimSite + 5)));
     const size_t appearanceCont = layout->appearanceSite + sizeof layout->appearanceEntry;
     uint8_t *appearancePage = (void *)trunc_page((uintptr_t)image + appearanceCont);
     assert(!mprotect(appearancePage, vm_page_size, PROT_READ | PROT_WRITE));

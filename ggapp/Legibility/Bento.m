@@ -108,11 +108,13 @@ __attribute__((naked,noinline)) static void enqueueAppearance(void) {
 typedef struct {
     uint32_t appearanceSite, cleanupSite, presentSite, closeSite;
     uint32_t delaySite, deadlineSite, replaceCallerSite, fadeStateSite;
+    uint32_t expandAnimSite, easeInOutStub;
     uint32_t bentoClass, solariumClass, endModalSession, appearanceQueue;
     uint8_t appearanceEntry[12];
     uint8_t cleanupEntry[13];
     uint8_t deadlineEntry[15];
     uint8_t replaceCallerEntry[8];
+    uint8_t expandAnimEntry[5];
 } GGBentoLayout;
 
 typedef struct {
@@ -129,22 +131,26 @@ static const uint8_t fadeStateEntry[] = {0x41,0xc6,0x45,0x38,0x01};
 static const GGBentoLayout layout265 = {
     .appearanceSite = 0x26f5a4, .cleanupSite = 0x144c99, .presentSite = 0x1445c9, .closeSite = 0x14580e,
     .delaySite = 0x39aeac, .deadlineSite = 0x39aedf, .replaceCallerSite = 0x39ad2f, .fadeStateSite = 0x241f7c,
+    .expandAnimSite = 0x26de3c, .easeInOutStub = 0x5bace4,
     .bentoClass = 0x7c68c8, .solariumClass = 0x7b1250, .endModalSession = 0x9b254, .appearanceQueue = 0x5bb3c8,
     .appearanceEntry = {0xe8,0x1f,0xbe,0x34,0x00,0x4c,0x8b,0x6d,0xd0,0x4c,0x89,0xff},
     .cleanupEntry = {0x4c,0x8b,0x6d,0xd0,0xe8,0xb2,0x65,0xf5,0xff,0x48,0x8b,0x7b,0x40},
     .deadlineEntry = {0xf2,0x0f,0x10,0x05,0xd1,0x59,0x22,0x00,0x4c,0x8b,0xb5,0xf0,0xfe,0xff,0xff},
     .replaceCallerEntry = {0x4d,0x89,0xfd,0xe8,0xd7,0xaa,0xda,0xff},
+    .expandAnimEntry = {0xe8,0x8b,0xce,0x34,0x00},
 };
 
 // macOS 26.6-26.7.4 (25G72, 25G76, 25G83, 25G229, 25G241, 25G332, 25G342, 25G429).
 static const GGBentoLayout layout266 = {
     .appearanceSite = 0x26f584, .cleanupSite = 0x144c79, .presentSite = 0x1445a9, .closeSite = 0x1457ee,
     .delaySite = 0x39ae6c, .deadlineSite = 0x39ae9f, .replaceCallerSite = 0x39acef, .fadeStateSite = 0x241f5c,
+    .expandAnimSite = 0x26de1c, .easeInOutStub = 0x5bab54,
     .bentoClass = 0x7c68b8, .solariumClass = 0x7b1240, .endModalSession = 0x9b254, .appearanceQueue = 0x5bb238,
     .appearanceEntry = {0xe8,0xaf,0xbc,0x34,0x00,0x4c,0x8b,0x6d,0xd0,0x4c,0x89,0xff},
     .cleanupEntry = {0x4c,0x8b,0x6d,0xd0,0xe8,0xd2,0x65,0xf5,0xff,0x48,0x8b,0x7b,0x40},
     .deadlineEntry = {0xf2,0x0f,0x10,0x05,0x71,0x58,0x22,0x00,0x4c,0x8b,0xb5,0xf0,0xfe,0xff,0xff},
     .replaceCallerEntry = {0x4d,0x89,0xfd,0xe8,0xf7,0xaa,0xda,0xff},
+    .expandAnimEntry = {0xe8,0x1b,0xcd,0x34,0x00},
 };
 
 // Deduplicated x86_64 LC_UUID profiles covering all 11 verified ControlCenter builds.
@@ -208,6 +214,8 @@ static const char *imageMatch(const struct mach_header_64 *h, const GGBentoLayou
                 return "replacement caller signature mismatch";
             if (memcmp(base + layout->fadeStateSite, fadeStateEntry, sizeof fadeStateEntry))
                 return "fade state signature mismatch";
+            if (memcmp(base + layout->expandAnimSite, layout->expandAnimEntry, sizeof layout->expandAnimEntry))
+                return "expand animation signature mismatch";
             if (matched) *matched = layout;
             return NULL;
         }
@@ -243,8 +251,8 @@ const char *gg_bento_install(void) {
     deadlineBody = (void *)(base + layout->deadlineSite + sizeof layout->deadlineEntry);
     appearanceQueue = (void *)(base + layout->appearanceQueue);
     appearanceBody = (void *)(base + layout->appearanceSite + sizeof layout->appearanceEntry);
-    // Stage and protect all five sites before a single remap. If any step fails,
-    // the original executable is untouched. Only these instructions are replaced.
+    // Stage and protect all six sites (5 jumps + 1 animation call redirect) before
+    // a single remap. If any step fails, the original executable is untouched.
     mach_vm_address_t start = trunc_page((uintptr_t)base + layout->presentSite);
     mach_vm_size_t size = round_page((uintptr_t)base + layout->deadlineSite + sizeof layout->deadlineEntry) - start;
     mach_vm_address_t copy = 0;
@@ -257,6 +265,11 @@ const char *gg_bento_install(void) {
     patchJump((uint8_t *)copy + ((uintptr_t)base + layout->presentSite - start), (uintptr_t)present, sizeof presentEntry);
     patchJump((uint8_t *)copy + ((uintptr_t)base + layout->closeSite - start), (uintptr_t)closeMenu, sizeof closeEntry);
     patchJump((uint8_t *)copy + ((uintptr_t)base + layout->deadlineSite - start), (uintptr_t)presentationDeadline, sizeof layout->deadlineEntry);
+    // macOS 27.3 _BentoTransitionCoordinator uses easeInOut(duration: 0.33) with the same %xmm0 input and 0.33 deadline.
+    int32_t easeRel = (int32_t)(layout->easeInOutStub - (layout->expandAnimSite + 5));
+    uint8_t *expandSite = (uint8_t *)copy + ((uintptr_t)base + layout->expandAnimSite - start);
+    expandSite[0] = 0xe8;
+    memcpy(expandSite + 1, &easeRel, sizeof easeRel);
     vm_prot_t current, maximum;
     kr = mach_vm_protect(task, copy, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) failure = machFailure("mach_vm_protect", kr);
