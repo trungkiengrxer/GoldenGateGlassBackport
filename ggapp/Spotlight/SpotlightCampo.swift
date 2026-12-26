@@ -25,6 +25,18 @@ struct GGSpotlightMetrics {
     static let sensorCapWidth: CGFloat = 59.0
     static let edgePadding: CGFloat = 8.0
     static let detachThreshold: CGFloat = 48.0
+    // Standalone top-hit / calculator card top inset inside the 28 pt-rounded results platter
+    // (26.6 SearchUICollectionViewDataSource overwrites top to selectionBorderWidth=2.0 or 0.0 for above-filter-bar top hits;
+    // 16 pt balances the 18 pt horizontal insets and 28 pt concentric outer radius).
+    static let aboveFilterTopInsetStandalone: CGFloat = 16.0
+    static let aboveFilterTopInsetBelowIndexing: CGFloat = 8.0
+
+    static func aboveFilterTopInset(currentTop: CGFloat, leading: CGFloat, indexingBarVisible: Bool) -> CGFloat {
+        let target: CGFloat = indexingBarVisible
+            ? aboveFilterTopInsetBelowIndexing
+            : min(max(leading, 12.0), aboveFilterTopInsetStandalone)
+        return max(currentTop, target)
+    }
 
     // Verified 27.3 CampoSprings
     static let layoutSpringDamping: Double = 0.7
@@ -1295,9 +1307,16 @@ final class GGSpotlightPlatterManager: NSObject {
     private static let selSetAdaptiveAppearance = NSSelectorFromString("set_adaptiveAppearance:")
     private static let selLayoutMargins = NSSelectorFromString("layoutMargins")
     private static let selSetLayoutMargins = NSSelectorFromString("setLayoutMargins:")
+    private static let selSetLayoutMarginsRel = NSSelectorFromString("setLayoutMarginsRelativeArrangement:")
     private static let selSetMinimumLayoutSize = NSSelectorFromString("setMinimumLayoutSize:")
     private static let selSetLayoutSizeWithPriority = NSSelectorFromString("setLayoutSize:withContentPriority:")
     private static let selSetCustomSpacingAfterView = NSSelectorFromString("setCustomSpacing:afterView:")
+    private static let selArrangedSubviews = NSSelectorFromString("arrangedSubviews")
+    private static let selRemoveArrangedSubview = NSSelectorFromString("removeArrangedSubview:")
+    private static let selAddArrangedSubview = NSSelectorFromString("addArrangedSubview:")
+    private static let selInsertArrangedSubviewAtIndex = NSSelectorFromString("insertArrangedSubview:atIndex:")
+    private static let selHorizontalStackView = NSSelectorFromString("horizontalStackView")
+    private static let selStandardTableCellInset = NSSelectorFromString("standardTableCellContentInset")
     private static let blurFilterName = "ggAccessoryBlur"
     private static let blurRadiusKeyPath = "filters.ggAccessoryBlur.inputRadius"
     private static let morphBlurFilterName = "ggMorphContentBlur"
@@ -1314,6 +1333,9 @@ final class GGSpotlightPlatterManager: NSObject {
     private weak var specularRim: GGSpotlightSpecularRimView?
     private weak var resultsPlatter: NSView?
     private weak var lastResultsContentView: NSView?
+    private weak var trackedIndexingView: NSView?
+    private weak var activeIndexingView: NSView?
+    private(set) var isIndexingBarVisibleInResults = false
     private weak var lastNavBar: NSView?
     private weak var lastHostView: NSView?
     private weak var sensorCap: GGSpotlightSensorCapView?
@@ -1582,7 +1604,7 @@ final class GGSpotlightPlatterManager: NSObject {
         if isWaitingForTakeoverCollapse { return }
         if active {
             finishMorphOpenImmediately(panel: panel)
-            clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+            clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
         }
         topShadow?.isHidden = !hasInWindowShadowPadding
         resultsShadow?.isHidden = !hasInWindowShadowPadding || !resultsVisible || isDragInCollapsed
@@ -1594,7 +1616,8 @@ final class GGSpotlightPlatterManager: NSObject {
         resultsAnimToken &+= 1
         resultsVisible = false
         isDragInCollapsed = false
-        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+        isIndexingBarVisibleInResults = false
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
         hideShadowsAndResetEventShape(for: panel)
     }
 
@@ -1745,7 +1768,7 @@ final class GGSpotlightPlatterManager: NSObject {
         cancelPendingOpenCollapse()
         cancelPendingClose()
         cancelFloatingCloseFade()
-        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let waitForLeg1 = delayForLiveActivityCollapse && !reduceMotion
         isWaitingForTakeoverCollapse = waitForLeg1
@@ -1887,13 +1910,14 @@ final class GGSpotlightPlatterManager: NSObject {
                 size: dismissSize,
                 isFlipped: lastIsFlipped,
                 hideOnCompletion: true,
-                keepContentHidden: true
+                keepContentHidden: true,
+                indexingView: isIndexingBarVisibleInResults ? activeIndexingView : nil
             )
             resultsVisible = false
         } else {
             // Immediately hide results card visually via layer opacity (NEVER mutate Spotlight's own results view isHidden,
             // or NUIContainerStackView treats it as removed and stretches SearchNavigationBar to ~400 pt on subsequent opens).
-            clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+            clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             resultsPlatter?.isHidden = true
@@ -1901,6 +1925,10 @@ final class GGSpotlightPlatterManager: NSObject {
             if let resContent = lastResultsContentView {
                 resContent.wantsLayer = true
                 resContent.layer?.opacity = 0.0
+            }
+            if isIndexingBarVisibleInResults, let idxContent = activeIndexingView {
+                idxContent.wantsLayer = true
+                idxContent.layer?.opacity = 0.0
             }
             CATransaction.commit()
             resultsVisible = false
@@ -1996,7 +2024,7 @@ final class GGSpotlightPlatterManager: NSObject {
         self.panel = panel
         panel.alphaValue = 1.0
         panel.contentView?.layer?.removeAllAnimations()
-        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow)
+        clearResultsAnimations(platter: resultsPlatter, content: lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
 
         floatingCloseToken &+= 1
         let token = floatingCloseToken
@@ -2020,6 +2048,7 @@ final class GGSpotlightPlatterManager: NSObject {
             topShadow.flatMap { $0.isHidden ? nil : $0.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } },
             resultsShadow.flatMap { $0.isHidden ? nil : $0.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } },
             resultsVisible ? lastResultsContentView?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } : nil,
+            (resultsVisible && isIndexingBarVisibleInResults) ? activeIndexingView?.layer.map { ($0, $0.presentation()?.opacity ?? $0.opacity) } : nil,
         ].compactMap { $0 }
         for (layer, _) in fadeTargets {
             layer.removeAnimation(forKey: "ggFloatingCloseFade")
@@ -2057,6 +2086,7 @@ final class GGSpotlightPlatterManager: NSObject {
         cancelFloatingCloseFade()
         panel.alphaValue = stayHidden ? 0 : 1
         morphState.resetClosed()
+        isIndexingBarVisibleInResults = false
         restoreMorphVisualsToSettled()
     }
 
@@ -2267,6 +2297,7 @@ final class GGSpotlightPlatterManager: NSObject {
     func setDragInCollapsed(_ collapsed: Bool, panel: NSWindow, animateRestore: Bool = true) {
         guard collapsed != isDragInCollapsed else { return }
         isDragInCollapsed = collapsed
+        let idxView = isIndexingBarVisibleInResults ? activeIndexingView : nil
         if collapsed {
             if hasInWindowShadowPadding && lastTopWindowRect.width > 1.0 {
                 _ = eventShape.update(panel: panel, appKitWindowRects: [lastTopWindowRect])
@@ -2280,17 +2311,18 @@ final class GGSpotlightPlatterManager: NSObject {
                 size: size,
                 isFlipped: lastIsFlipped,
                 hideOnCompletion: true,
-                keepContentHidden: true
+                keepContentHidden: true,
+                indexingView: idxView
             )
         } else {
-            if let contentLayer = lastResultsContentView?.layer {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for contentLayer in [lastResultsContentView?.layer, idxView?.layer].compactMap({ $0 }) {
                 contentLayer.opacity = 1.0
                 contentLayer.transform = CATransform3DIdentity
                 Self.removeBlurFilter(from: contentLayer)
-                CATransaction.commit()
             }
+            CATransaction.commit()
             guard resultsVisible, let rv = resultsPlatter else { return }
             let size = rv.bounds.size.height > 0 ? rv.bounds.size : lastResultsFrame.size
             rv.isHidden = false
@@ -2306,10 +2338,11 @@ final class GGSpotlightPlatterManager: NSObject {
                     content: lastResultsContentView,
                     shadow: hasInWindowShadowPadding ? resultsShadow : nil,
                     size: size,
-                    isFlipped: lastIsFlipped
+                    isFlipped: lastIsFlipped,
+                    indexingView: idxView
                 )
             } else {
-                clearResultsAnimations(platter: rv, content: lastResultsContentView, shadow: resultsShadow)
+                clearResultsAnimations(platter: rv, content: lastResultsContentView, shadow: resultsShadow, indexingView: idxView)
             }
         }
     }
@@ -2361,12 +2394,24 @@ final class GGSpotlightPlatterManager: NSObject {
                 needsHostRelayout = true
             }
         }
+        if syncIndexingViewPlacement(tree: tree, isSplit: willSplit) {
+            needsHostRelayout = true
+        }
         if needsHostRelayout, let host = tree.navHost, !isRelayingOutHost {
             isRelayingOutHost = true
             host.needsLayout = true
             host.layoutSubtreeIfNeeded()
             isRelayingOutHost = false
         }
+        let visibleIndexingView: NSView? = {
+            guard willSplit,
+                  let idxView = activeIndexingView,
+                  idxView.superview === tree.navHost,
+                  !idxView.isHidden,
+                  idxView.frame.height > 1.0 else { return nil }
+            return idxView
+        }()
+        isIndexingBarVisibleInResults = (visibleIndexingView != nil)
 
         let maxAllowedNavBarH = targetTopH + 16.0
         let navBarHeight: CGFloat? = tree.navBar.flatMap {
@@ -2501,6 +2546,7 @@ final class GGSpotlightPlatterManager: NSObject {
                 let resRect = computeResultsPlatterRect(
                     topRect: topRect,
                     resultsSub: tree.resultsView,
+                    indexingSub: visibleIndexingView,
                     fallback: layout.resultsCard ?? .zero,
                     isFlipped: isFlipped
                 )
@@ -2559,28 +2605,46 @@ final class GGSpotlightPlatterManager: NSObject {
                         resShad = nil
                     }
                     configureGlassView(resultsView, cornerRadius: resRadius, isTopPill: false, docked: docked)
-                    clipResultsContainer(tree.resultsView, cornerRadius: resRadius)
-                    if !isDragInCollapsed, let resContent = tree.resultsView, resContent.layer?.opacity != 1.0,
-                       resContent.layer?.animation(forKey: "ggAccessoryOpacity") == nil {
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        resContent.layer?.opacity = 1.0
-                        CATransaction.commit()
+                    if let idxView = visibleIndexingView {
+                        let topCorners: CACornerMask = isFlipped
+                            ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+                            : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                        let bottomCorners: CACornerMask = isFlipped
+                            ? [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                            : [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+                        clipResultsContainer(idxView, cornerRadius: resRadius, maskedCorners: topCorners)
+                        clipResultsContainer(tree.resultsView, cornerRadius: resRadius, maskedCorners: bottomCorners)
+                    } else {
+                        clipResultsContainer(activeIndexingView, cornerRadius: 0)
+                        clipResultsContainer(tree.resultsView, cornerRadius: resRadius)
+                    }
+                    if !isDragInCollapsed {
+                        for sub in [tree.resultsView, visibleIndexingView].compactMap({ $0 }) {
+                            if sub.layer?.opacity != 1.0,
+                               sub.layer?.animation(forKey: "ggAccessoryOpacity") == nil {
+                                CATransaction.begin()
+                                CATransaction.setDisableActions(true)
+                                sub.layer?.opacity = 1.0
+                                CATransaction.commit()
+                            }
+                        }
                     }
                     if appsGesture == .none && !isDragInCollapsed && !resultsVisible && panel.isVisible && !isAwaitingPanelOrderFront {
-                        animateResultsPresent(platter: resultsView, content: tree.resultsView, shadow: resShad, size: resRect.size, isFlipped: isFlipped)
+                        animateResultsPresent(platter: resultsView, content: tree.resultsView, shadow: resShad, size: resRect.size, isFlipped: isFlipped, indexingView: visibleIndexingView)
                     }
                 } else {
-                    clearResultsAnimations(platter: resultsView, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow)
+                    clearResultsAnimations(platter: resultsView, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
                     resultsView.isHidden = true
                     resultsShadow?.isHidden = true
+                    clipResultsContainer(activeIndexingView, cornerRadius: 0)
                     clipResultsContainer(tree.resultsView, cornerRadius: 0)
                 }
             } else {
                 stopObservingResultsContent()
-                clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow)
+                clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
                 resultsPlatter?.isHidden = true
                 resultsShadow?.isHidden = true
+                clipResultsContainer(activeIndexingView, cornerRadius: 0)
                 clipResultsContainer(tree.resultsView, cornerRadius: 0)
             }
             // Only mark results presented once the panel is actually ordered front so animateResultsPresent
@@ -2623,9 +2687,11 @@ final class GGSpotlightPlatterManager: NSObject {
             if let outer = tree.outerGlass {
                 configureGlassView(outer, cornerRadius: layout.isSplit ? layout.resultsRadius : layout.topRadius, isTopPill: true, docked: docked)
             }
-            clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow)
+            clearResultsAnimations(platter: resultsPlatter, content: tree.resultsView ?? lastResultsContentView, shadow: resultsShadow, indexingView: activeIndexingView)
             resultsVisible = false
             isDragInCollapsed = false
+            isIndexingBarVisibleInResults = false
+            clipResultsContainer(activeIndexingView, cornerRadius: 0)
             stopObservingResultsContent()
             topShadow?.isHidden = true
             resultsShadow?.isHidden = true
@@ -2653,21 +2719,27 @@ final class GGSpotlightPlatterManager: NSObject {
     private func computeResultsPlatterRect(
         topRect: CGRect,
         resultsSub: NSView?,
+        indexingSub: NSView? = nil,
         fallback: CGRect,
         isFlipped: Bool
     ) -> CGRect {
         guard let contentSub = resultsSub, !contentSub.isHidden, contentSub.frame.width > 10, contentSub.frame.height >= 16 else {
             return fallback
         }
+        let hasIndexing = (indexingSub != nil && !indexingSub!.isHidden && indexingSub!.frame.height > 1.0)
         if isFlipped {
             let minAllowedY = topRect.maxY + GGSpotlightMetrics.platterGap
-            let topEdge = max(contentSub.frame.minY, minAllowedY)
-            let h = max(0, contentSub.frame.maxY - topEdge)
+            let rawTop = hasIndexing ? min(contentSub.frame.minY, indexingSub!.frame.minY) : contentSub.frame.minY
+            let rawBottom = hasIndexing ? max(contentSub.frame.maxY, indexingSub!.frame.maxY) : contentSub.frame.maxY
+            let topEdge = max(rawTop, minAllowedY)
+            let h = max(0, rawBottom - topEdge)
             return CGRect(x: fallback.minX, y: topEdge, width: fallback.width, height: h)
         } else {
             let maxAllowedY = max(0, topRect.minY - GGSpotlightMetrics.platterGap)
-            let h = max(0, min(contentSub.frame.height, maxAllowedY - contentSub.frame.minY))
-            return CGRect(x: fallback.minX, y: contentSub.frame.minY, width: fallback.width, height: h)
+            let rawBottom = hasIndexing ? min(contentSub.frame.minY, indexingSub!.frame.minY) : contentSub.frame.minY
+            let rawTop = hasIndexing ? max(contentSub.frame.maxY, indexingSub!.frame.maxY) : contentSub.frame.maxY
+            let h = max(0, min(rawTop - rawBottom, maxAllowedY - rawBottom))
+            return CGRect(x: fallback.minX, y: rawBottom, width: fallback.width, height: h)
         }
     }
 
@@ -2731,17 +2803,19 @@ final class GGSpotlightPlatterManager: NSObject {
         content: NSView?,
         shadow: GGSpotlightShadowView?,
         size: CGSize,
-        isFlipped: Bool
+        isFlipped: Bool,
+        indexingView: NSView? = nil
     ) {
         platter.wantsLayer = true
         content?.wantsLayer = true
+        indexingView?.wantsLayer = true
         shadow?.wantsLayer = true
 
         resultsAnimToken &+= 1
         let token = resultsAnimToken
 
-        let visualTargets = [platter.layer, content?.layer].compactMap { $0 }
-        let allTargets = [platter.layer, content?.layer, shadow?.layer].compactMap { $0 }
+        let visualTargets = [platter.layer, content?.layer, indexingView?.layer].compactMap { $0 }
+        let allTargets = [platter.layer, content?.layer, indexingView?.layer, shadow?.layer].compactMap { $0 }
         guard !allTargets.isEmpty else { return }
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -2773,12 +2847,13 @@ final class GGSpotlightPlatterManager: NSObject {
 
         CATransaction.begin()
         if !reduceMotion {
-            CATransaction.setCompletionBlock { [weak self, weak platter, weak content] in
+            CATransaction.setCompletionBlock { [weak self, weak platter, weak content, weak indexingView] in
                 guard let self, self.resultsAnimToken == token else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 if let l = platter?.layer { Self.removeBlurFilter(from: l) }
                 if let l = content?.layer { Self.removeBlurFilter(from: l) }
+                if let l = indexingView?.layer { Self.removeBlurFilter(from: l) }
                 CATransaction.commit()
             }
         }
@@ -2841,17 +2916,19 @@ final class GGSpotlightPlatterManager: NSObject {
         size: CGSize,
         isFlipped: Bool,
         hideOnCompletion: Bool,
-        keepContentHidden: Bool = false
+        keepContentHidden: Bool = false,
+        indexingView: NSView? = nil
     ) {
         platter.wantsLayer = true
         content?.wantsLayer = true
+        indexingView?.wantsLayer = true
         shadow?.wantsLayer = true
 
         resultsAnimToken &+= 1
         let token = resultsAnimToken
 
-        let visualTargets = [platter.layer, content?.layer].compactMap { $0 }
-        let allTargets = [platter.layer, content?.layer, shadow?.layer].compactMap { $0 }
+        let visualTargets = [platter.layer, content?.layer, indexingView?.layer].compactMap { $0 }
+        let allTargets = [platter.layer, content?.layer, indexingView?.layer, shadow?.layer].compactMap { $0 }
         guard !allTargets.isEmpty else {
             if hideOnCompletion {
                 platter.isHidden = true
@@ -2876,7 +2953,7 @@ final class GGSpotlightPlatterManager: NSObject {
         let now = CACurrentMediaTime()
 
         CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak self, weak platter, weak content, weak shadow] in
+        CATransaction.setCompletionBlock { [weak self, weak platter, weak content, weak indexingView, weak shadow] in
             guard let self, self.resultsAnimToken == token else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -2889,7 +2966,7 @@ final class GGSpotlightPlatterManager: NSObject {
                 l.opacity = 1.0
                 l.transform = CATransform3DIdentity
             }
-            if let l = content?.layer {
+            for l in [content?.layer, indexingView?.layer].compactMap({ $0 }) {
                 Self.removeBlurFilter(from: l)
                 if !keepContentHidden {
                     l.opacity = 1.0
@@ -2968,11 +3045,11 @@ final class GGSpotlightPlatterManager: NSObject {
         CATransaction.commit()
     }
 
-    private func clearResultsAnimations(platter: NSView?, content: NSView?, shadow: GGSpotlightShadowView? = nil) {
+    private func clearResultsAnimations(platter: NSView?, content: NSView?, shadow: GGSpotlightShadowView? = nil, indexingView: NSView? = nil) {
         resultsAnimToken &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for layer in [platter?.layer, content?.layer, shadow?.layer].compactMap({ $0 }) {
+        for layer in [platter?.layer, content?.layer, indexingView?.layer, shadow?.layer].compactMap({ $0 }) {
             layer.removeAnimation(forKey: "ggAccessoryOpacity")
             layer.removeAnimation(forKey: "ggAccessoryTransform")
             Self.removeBlurFilter(from: layer)
@@ -2982,7 +3059,11 @@ final class GGSpotlightPlatterManager: NSObject {
         CATransaction.commit()
     }
 
-    private func clipResultsContainer(_ view: NSView?, cornerRadius: CGFloat) {
+    private func clipResultsContainer(
+        _ view: NSView?,
+        cornerRadius: CGFloat,
+        maskedCorners: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+    ) {
         guard let view else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
@@ -2990,6 +3071,7 @@ final class GGSpotlightPlatterManager: NSObject {
         CATransaction.setDisableActions(true)
         layer.cornerRadius = cornerRadius
         layer.cornerCurve = .continuous
+        layer.maskedCorners = maskedCorners
         layer.masksToBounds = cornerRadius > 0
         CATransaction.commit()
     }
@@ -3084,6 +3166,7 @@ final class GGSpotlightPlatterManager: NSObject {
         var navBar: NSView?
         var navHost: NSView?
         var separator: NSView?
+        var indexingView: NSView?
         var resultsView: NSView?
         var backgroundColorViews: [NSView] = []
     }
@@ -3104,6 +3187,9 @@ final class GGSpotlightPlatterManager: NSObject {
                     tree.navBar = view
                     tree.navHost = view.superview
                 }
+                if tree.indexingView == nil && clsName.contains("IndexingView") {
+                    tree.indexingView = view
+                }
                 if clsName.contains("SearchUIBackgroundColorView") {
                     tree.backgroundColorViews.append(view)
                 }
@@ -3120,6 +3206,7 @@ final class GGSpotlightPlatterManager: NSObject {
                 if let id = sub.identifier, Self.ownedViewIdentifiers.contains(id) { continue }
                 if sub === tree.outerGlass { continue }
                 let clsName = NSStringFromClass(type(of: sub))
+                if clsName.contains("IndexingView") { continue }
                 if clsName.contains("LineView") {
                     tree.separator = sub
                 } else if tree.separator == nil && !sub.isHidden && sub.frame.height > 0 && sub.frame.height <= 12.0 {
@@ -3356,6 +3443,168 @@ final class GGSpotlightPlatterManager: NSObject {
     }
 
     private var lastStackSpacing: CGFloat = -1
+    private var lastIndexingStackSpacing: CGFloat = -1
+
+    private static func standardTableCellContentInset() -> CGFloat {
+        if let cls = NSClassFromString("TLKUtilities") as? NSObject.Type,
+           cls.responds(to: selStandardTableCellInset),
+           let meta = object_getClass(cls),
+           let imp = class_getMethodImplementation(meta, selStandardTableCellInset) {
+            typealias GetDoubleIMP = @convention(c) (AnyClass, Selector) -> Double
+            let val = unsafeBitCast(imp, to: GetDoubleIMP.self)(cls, selStandardTableCellInset)
+            if val > 0 && val.isFinite {
+                return CGFloat(val)
+            }
+        }
+        return 18.0
+    }
+
+    private func arrangedSubviews(of view: NSView) -> [NSView]? {
+        guard view.responds(to: Self.selArrangedSubviews),
+              let imp = class_getMethodImplementation(type(of: view), Self.selArrangedSubviews) else {
+            return nil
+        }
+        typealias GetArrIMP = @convention(c) (AnyObject, Selector) -> NSArray?
+        return unsafeBitCast(imp, to: GetArrIMP.self)(view, Self.selArrangedSubviews) as? [NSView]
+    }
+
+    private func removeArrangedSubview(_ subview: NSView, from container: NSView) {
+        if container.responds(to: Self.selRemoveArrangedSubview),
+           let imp = class_getMethodImplementation(type(of: container), Self.selRemoveArrangedSubview) {
+            typealias RemoveIMP = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+            unsafeBitCast(imp, to: RemoveIMP.self)(container, Self.selRemoveArrangedSubview, subview)
+        }
+    }
+
+    private func addArrangedSubview(_ subview: NSView, to container: NSView) {
+        if container.responds(to: Self.selAddArrangedSubview),
+           let imp = class_getMethodImplementation(type(of: container), Self.selAddArrangedSubview) {
+            typealias AddIMP = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+            unsafeBitCast(imp, to: AddIMP.self)(container, Self.selAddArrangedSubview, subview)
+        }
+    }
+
+    private func insertArrangedSubview(_ subview: NSView, at index: Int, in container: NSView) {
+        if container.responds(to: Self.selInsertArrangedSubviewAtIndex),
+           let imp = class_getMethodImplementation(type(of: container), Self.selInsertArrangedSubviewAtIndex) {
+            typealias InsertIMP = @convention(c) (AnyObject, Selector, AnyObject, Int) -> Void
+            unsafeBitCast(imp, to: InsertIMP.self)(container, Self.selInsertArrangedSubviewAtIndex, subview, index)
+        }
+    }
+
+    private func configureIndexingViewForTopPlacement(_ indexingView: NSView) {
+        if let dark = Self.darkAppearance, indexingView.appearance?.name != .darkAqua {
+            indexingView.appearance = dark
+        }
+        if indexingView.responds(to: Self.selSetLayoutMargins),
+           let imp = class_getMethodImplementation(type(of: indexingView), Self.selSetLayoutMargins) {
+            typealias SetMarginsIMP = @convention(c) (AnyObject, Selector, NSEdgeInsets) -> Void
+            unsafeBitCast(imp, to: SetMarginsIMP.self)(indexingView, Self.selSetLayoutMargins, NSEdgeInsetsZero)
+        }
+        let hStack: NSView? = {
+            if indexingView.responds(to: Self.selHorizontalStackView),
+               let imp = class_getMethodImplementation(type(of: indexingView), Self.selHorizontalStackView) {
+                typealias GetViewIMP = @convention(c) (AnyObject, Selector) -> AnyObject?
+                if let obj = unsafeBitCast(imp, to: GetViewIMP.self)(indexingView, Self.selHorizontalStackView) as? NSView {
+                    return obj
+                }
+            }
+            return indexingView.subviews.first { NSStringFromClass(type(of: $0)).contains("NUIContainerStackView") }
+        }()
+        if let hStack {
+            if hStack.responds(to: Self.selSetLayoutMarginsRel),
+               let imp = class_getMethodImplementation(type(of: hStack), Self.selSetLayoutMarginsRel) {
+                typealias SetBoolIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
+                unsafeBitCast(imp, to: SetBoolIMP.self)(hStack, Self.selSetLayoutMarginsRel, true)
+            }
+            if hStack.responds(to: Self.selSetLayoutMargins),
+               let imp = class_getMethodImplementation(type(of: hStack), Self.selSetLayoutMargins) {
+                let inset = Self.standardTableCellContentInset()
+                // Exact macOS 27.2.1 -[SPUIIndexingView initWithPlacement:1] margins.
+                let margins = NSEdgeInsets(top: 18.0, left: inset, bottom: 14.0, right: inset)
+                typealias SetMarginsIMP = @convention(c) (AnyObject, Selector, NSEdgeInsets) -> Void
+                unsafeBitCast(imp, to: SetMarginsIMP.self)(hStack, Self.selSetLayoutMargins, margins)
+            }
+            if let arranged = arrangedSubviews(of: indexingView),
+               arranged.count >= 2,
+               arranged[0] !== hStack,
+               arranged.contains(where: { $0 === hStack }) {
+                // Reorder legacy [separator, horizontalStackView] -> 27.2.1 placement==1 [horizontalStackView, separator].
+                for sub in arranged where sub !== hStack {
+                    removeArrangedSubview(sub, from: indexingView)
+                    sub.removeFromSuperview()
+                    addArrangedSubview(sub, to: indexingView)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func syncIndexingViewPlacement(tree: DiscoveredTree, isSplit: Bool) -> Bool {
+        guard let idxView = tree.indexingView ?? trackedIndexingView else {
+            activeIndexingView = nil
+            isIndexingBarVisibleInResults = false
+            return false
+        }
+        trackedIndexingView = idxView
+        var changed = false
+
+        // macOS 27 SearchNavigationBar no longer owns indexingView (.headonly sets placement=nil).
+        if let navBar = tree.navBar, idxView.superview === navBar {
+            removeArrangedSubview(idxView, from: navBar)
+            idxView.removeFromSuperview()
+            changed = true
+        }
+        configureIndexingViewForTopPlacement(idxView)
+
+        let hasResults = (tree.resultsView != nil && !tree.resultsView!.isHidden && tree.resultsView!.frame.height >= 16.0)
+        if isSplit && hasResults, let host = tree.navHost, let resView = tree.resultsView {
+            if let arranged = arrangedSubviews(of: host),
+               host.responds(to: Self.selInsertArrangedSubviewAtIndex),
+               let resIdx = arranged.firstIndex(where: { $0 === resView }) {
+                let idxIdx = arranged.firstIndex(where: { $0 === idxView })
+                if idxIdx == nil || idxIdx != resIdx - 1 {
+                    if idxIdx != nil {
+                        removeArrangedSubview(idxView, from: host)
+                        idxView.removeFromSuperview()
+                    }
+                    let updatedResIdx = arrangedSubviews(of: host)?.firstIndex(where: { $0 === resView }) ?? 0
+                    insertArrangedSubview(idxView, at: updatedResIdx, in: host)
+                    lastIndexingStackSpacing = -1
+                    changed = true
+                }
+            } else if idxView.superview !== host {
+                host.addSubview(idxView, positioned: .below, relativeTo: resView)
+                lastIndexingStackSpacing = -1
+                changed = true
+            }
+            if host.responds(to: Self.selSetCustomSpacingAfterView),
+               let imp = class_getMethodImplementation(type(of: host), Self.selSetCustomSpacingAfterView),
+               abs(lastIndexingStackSpacing - 0.0) > 0.25 {
+                lastIndexingStackSpacing = 0.0
+                typealias SetSpacingIMP = @convention(c) (AnyObject, Selector, CGFloat, AnyObject) -> Void
+                unsafeBitCast(imp, to: SetSpacingIMP.self)(host, Self.selSetCustomSpacingAfterView, 0.0, idxView)
+                changed = true
+            }
+            activeIndexingView = idxView
+        } else {
+            if let host = tree.navHost, idxView.superview === host {
+                removeArrangedSubview(idxView, from: host)
+                idxView.removeFromSuperview()
+                lastIndexingStackSpacing = -1
+                changed = true
+            } else if let sup = idxView.superview, sup !== tree.navBar {
+                removeArrangedSubview(idxView, from: sup)
+                idxView.removeFromSuperview()
+                lastIndexingStackSpacing = -1
+                changed = true
+            }
+            clipResultsContainer(idxView, cornerRadius: 0)
+            activeIndexingView = nil
+            isIndexingBarVisibleInResults = false
+        }
+        return changed
+    }
 
     @discardableResult
     private func applyStackCustomSpacing(_ spacing: CGFloat, after view: NSView, in host: NSView) -> Bool {
@@ -3703,6 +3952,11 @@ final class GGSpotlightController {
         if finished { stopDockMotion(); syncFrame(for: panel) }
     }
 
+    private static let selReleaseKeyFocus = NSSelectorFromString("_releaseKeyFocus")
+    private var releasedKeyFocusForClose = false
+    var keyFocusReleaser: (() -> Int32)?
+    var appDeactivator: (() -> Void)?
+
     private var isAdjustingFrame = false
     private(set) var isPanelActive = false
     private var isClosingPendingGeometry = false
@@ -3710,6 +3964,57 @@ final class GGSpotlightController {
     private var islandNotifiedActive: Bool { islandClient.claim != nil }
     private var pendingOrigOrderOut: (() -> Void)?
     private var pendingDeferredDismiss: (invoke: () -> Void, cancel: () -> Void)?
+
+    private func drainStolenKeyFocus(deactivateIfActive: Bool = false) {
+        if let releaser = keyFocusReleaser {
+            for _ in 0..<8 {
+                if releaser() != 0 { break }
+            }
+        } else if let app = NSApp,
+                  NSStringFromClass(type(of: app)) == "SPApplication",
+                  app.responds(to: Self.selReleaseKeyFocus),
+                  let imp = class_getMethodImplementation(type(of: app), Self.selReleaseKeyFocus) {
+            typealias ReleaseIMP = @convention(c) (AnyObject, Selector) -> Int32
+            let fn = unsafeBitCast(imp, to: ReleaseIMP.self)
+            for _ in 0..<8 {
+                if fn(app, Self.selReleaseKeyFocus) != 0 { break }
+            }
+        }
+        if deactivateIfActive {
+            if let deactivator = appDeactivator {
+                deactivator()
+            } else if let app = NSApp,
+                      NSStringFromClass(type(of: app)) == "SPApplication",
+                      app.isActive {
+                app.deactivate()
+            }
+        }
+    }
+
+    private func flushDeferredDismiss(for panel: NSWindow) {
+        panel.ignoresMouseEvents = false
+        let deferred = pendingDeferredDismiss
+        pendingDeferredDismiss = nil
+        let runOrderOut = pendingOrigOrderOut
+        pendingOrigOrderOut = nil
+        if let deferred {
+            isRunningDeferredDismiss = true
+            deferred.invoke()
+            isRunningDeferredDismiss = false
+        } else {
+            runOrderOut?()
+        }
+    }
+
+    private func hasAnyOtherVisibleKeySpotlightWindow(excluding panel: NSWindow) -> Bool {
+        guard let windows = NSApp?.windows else { return false }
+        return windows.contains { w in
+            w !== panel
+                && NSStringFromClass(type(of: w)).contains("SPSpotlightPanel")
+                && w.isVisible
+                && w.isKeyWindow
+        }
+    }
     private var handoffLink: CADisplayLink?
     private var pendingHandoffWorkItem: DispatchWorkItem? {
         didSet {
@@ -4280,8 +4585,11 @@ final class GGSpotlightController {
         panel.contentView?.layer?.removeAllAnimations()
         isPanelActive = true
         platterManager.applyDarkAppearance(to: panel)
-        if wasClosing {
-            panel.makeKeyAndOrderFront(nil)
+        if wasClosing && releasedKeyFocusForClose {
+            releasedKeyFocusForClose = false
+            panel.resignKey()
+        } else {
+            releasedKeyFocusForClose = false
         }
         let screen = resolveTargetScreen(for: panel, pullDisplay: pullDisplay)
         preparedTargetScreenInfo = nil
@@ -4460,6 +4768,8 @@ final class GGSpotlightController {
         panel.alphaValue = 1.0
         panel.contentView?.layer?.removeAllAnimations()
         panel.ignoresMouseEvents = true
+        drainStolenKeyFocus(deactivateIfActive: false)
+        releasedKeyFocusForClose = true
         panel.level = GGSpotlightMetrics.dockedSpotlightLevel
         let displayID: UInt32
         if case let .docked(id) = dockMachine.state {
@@ -4499,6 +4809,10 @@ final class GGSpotlightController {
                       isClosingPendingGeometry,
                       pendingDeferredDismiss != nil || pendingOrigOrderOut != nil else {
                     if islandClient.session == session { isClosingPendingGeometry = false }
+                    if !isPanelActive {
+                        flushDeferredDismiss(for: panel)
+                        endInvocation(for: panel)
+                    }
                     return
                 }
             }
@@ -4511,6 +4825,10 @@ final class GGSpotlightController {
               isClosingPendingGeometry,
               pendingDeferredDismiss != nil || pendingOrigOrderOut != nil else {
             if islandClient.session == session { isClosingPendingGeometry = false }
+            if !isPanelActive {
+                flushDeferredDismiss(for: panel)
+                endInvocation(for: panel)
+            }
             return
         }
         isClosingPendingGeometry = false
@@ -4524,36 +4842,52 @@ final class GGSpotlightController {
             handoffAtCollision: handoffAtCollision,
             pullSpeed: pull != nil && fresh?.displayID == displayID ? (fresh?.pullSpeed ?? 0) : 0
         ) { [weak self, weak panel] in
-            guard let self, let panel, self.islandClient.session == session, self.activePanel === panel else { return }
+            guard let self, let panel else { return }
+            if self.isPanelActive && self.islandClient.session != session { return }
+            guard self.islandClient.session == session, self.activePanel === panel else {
+                if !self.isPanelActive {
+                    self.releasedKeyFocusForClose = false
+                    self.flushDeferredDismiss(for: panel)
+                    self.endInvocation(for: panel)
+                }
+                return
+            }
             let handoffGen = self.platterManager.morphGeneration
             // Zero-blink handoff: notify GGIsland .dismissed FIRST while our solid black pill covers the sensor,
             // then hide panel alpha on the next frame BEFORE running gOrigDismissSpotlight(NO) (~61 ms) so
             // SPSpotlightPanel never obscures IslandPanel expanding back into Music / 2-pill Live Activity.
             let tNotify0 = CACurrentMediaTime()
             self.notifyIslandDismissed(for: panel)
+            if self.isPanelActive && self.islandClient.session != session { return }
             guard self.islandClient.session == session, self.activePanel === panel,
-                  self.platterManager.morphGeneration == handoffGen else { return }
+                  self.platterManager.morphGeneration == handoffGen else {
+                if !self.isPanelActive {
+                    self.releasedKeyFocusForClose = false
+                    self.flushDeferredDismiss(for: panel)
+                    self.endInvocation(for: panel)
+                }
+                return
+            }
             let notifyMs = (CACurrentMediaTime() - tNotify0) * 1000.0
             self.platterManager.appendCloseTrace(String(format: "HANDOFF_ISLAND_DISMISSED cost=%.2fms", notifyMs))
             let handoff = DispatchWorkItem { [weak self, weak panel] in
-                guard let self, let panel, self.activePanel === panel, self.islandClient.session == session,
-                      self.platterManager.morphGeneration == handoffGen else { return }
+                guard let self, let panel else { return }
+                if self.isPanelActive && self.islandClient.session != session { return }
+                guard self.activePanel === panel, self.islandClient.session == session,
+                      self.platterManager.morphGeneration == handoffGen else {
+                    if !self.isPanelActive {
+                        self.releasedKeyFocusForClose = false
+                        self.flushDeferredDismiss(for: panel)
+                        self.endInvocation(for: panel)
+                    }
+                    return
+                }
                 let tHandoff0 = CACurrentMediaTime()
                 self.pendingHandoffWorkItem = nil
                 panel.alphaValue = 0.0
                 self.platterManager.hideShadowsAndResetEventShape(for: panel)
-                panel.ignoresMouseEvents = false
-                let deferred = self.pendingDeferredDismiss
-                self.pendingDeferredDismiss = nil
-                let runOrderOut = self.pendingOrigOrderOut
-                self.pendingOrigOrderOut = nil
-                if let deferred {
-                    self.isRunningDeferredDismiss = true
-                    deferred.invoke()
-                    self.isRunningDeferredDismiss = false
-                } else {
-                    runOrderOut?()
-                }
+                self.releasedKeyFocusForClose = false
+                self.flushDeferredDismiss(for: panel)
                 guard self.islandClient.session == session, self.activePanel === panel else { return }
                 panel.alphaValue = 1.0
                 self.endInvocation(for: panel)
@@ -4602,22 +4936,23 @@ final class GGSpotlightController {
         panel.alphaValue = 1.0
         panel.contentView?.layer?.removeAllAnimations()
         panel.ignoresMouseEvents = true
+        drainStolenKeyFocus(deactivateIfActive: false)
+        releasedKeyFocusForClose = true
         let session = islandClient.session
         platterManager.beginFloatingCloseFade(panel: panel) { [weak self, weak panel] in
-            guard let self, let panel, self.activePanel === panel, self.islandClient.session == session else { return }
-            self.platterManager.hideShadowsAndResetEventShape(for: panel)
-            panel.ignoresMouseEvents = false
-            let deferred = self.pendingDeferredDismiss
-            self.pendingDeferredDismiss = nil
-            let runOrderOut = self.pendingOrigOrderOut
-            self.pendingOrigOrderOut = nil
-            if let deferred {
-                self.isRunningDeferredDismiss = true
-                deferred.invoke()
-                self.isRunningDeferredDismiss = false
-            } else {
-                runOrderOut?()
+            guard let self, let panel else { return }
+            if self.isPanelActive && self.islandClient.session != session { return }
+            guard self.activePanel === panel, self.islandClient.session == session else {
+                if !self.isPanelActive {
+                    self.releasedKeyFocusForClose = false
+                    self.flushDeferredDismiss(for: panel)
+                    self.endInvocation(for: panel)
+                }
+                return
             }
+            self.platterManager.hideShadowsAndResetEventShape(for: panel)
+            self.releasedKeyFocusForClose = false
+            self.flushDeferredDismiss(for: panel)
             guard self.islandClient.session == session, self.activePanel === panel else { return }
             self.endInvocation(for: panel)
             if self.islandClient.session == session { self.platterManager.cancelMorphToIdle(panel: panel) }
@@ -4732,7 +5067,9 @@ final class GGSpotlightController {
         preparedTargetScreenInfo = nil
         _ = dockMachine.prepareInvoke(dockEnabled: false, islandAvailable: false, displayID: 0, resetPosition: false)
         pendingOrigOrderOut = nil
-        if let prev = pendingDeferredDismiss {
+        if !isPanelActive && pendingDeferredDismiss != nil {
+            flushDeferredDismiss(for: panel)
+        } else if let prev = pendingDeferredDismiss {
             pendingDeferredDismiss = nil
             prev.cancel()
         }
@@ -4740,6 +5077,10 @@ final class GGSpotlightController {
         platterManager.resetPresentationState()
         platterManager.hideShadowsAndResetEventShape(for: panel)
         panel.level = GGSpotlightMetrics.nativeSpotlightLevel
+        if !isPanelActive && !isCloseMorphOrHandoffActive && !hasAnyOtherVisibleKeySpotlightWindow(excluding: panel) {
+            releasedKeyFocusForClose = false
+            drainStolenKeyFocus(deactivateIfActive: true)
+        }
     }
 
     func handleOrderOut(for panel: NSWindow) {
@@ -5323,6 +5664,16 @@ public func gg_spotlight_const_separator_height() -> Double {
 @_cdecl("gg_spotlight_const_corner_radius")
 public func gg_spotlight_const_corner_radius() -> Double {
     GGSpotlightController.shared.windowCornerRadius()
+}
+
+@_cdecl("gg_spotlight_adjust_above_filter_top_inset")
+public func gg_spotlight_adjust_above_filter_top_inset(_ currentTop: Double, _ leading: Double) -> Double {
+    let indexingVisible = GGSpotlightController.shared.platterManager.isIndexingBarVisibleInResults
+    return Double(GGSpotlightMetrics.aboveFilterTopInset(
+        currentTop: CGFloat(currentTop),
+        leading: CGFloat(leading),
+        indexingBarVisible: indexingVisible
+    ))
 }
 
 @_cdecl("gg_spotlight_on_configure_panel")

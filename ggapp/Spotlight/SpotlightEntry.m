@@ -36,6 +36,7 @@ extern double gg_spotlight_const_width(void);
 extern double gg_spotlight_const_height_collapsed(void);
 extern double gg_spotlight_const_separator_height(void);
 extern double gg_spotlight_const_corner_radius(void);
+extern double gg_spotlight_adjust_above_filter_top_inset(double currentTop, double leading);
 extern void gg_spotlight_on_configure_panel(void *panel);
 extern int32_t gg_spotlight_adjust_incoming_frame(void *panel, double x, double y, double w, double h, NSRect *outRect);
 extern int32_t gg_spotlight_adjust_incoming_origin(void *panel, double x, double y, NSPoint *outOrigin);
@@ -145,6 +146,9 @@ static IMP gOrigConstCollapsedHeight;
 static IMP gOrigConstSeparatorHeight;
 static IMP gOrigConstCornerRadius;
 static IMP gOrigConstWindowPadding;
+static IMP gOrigDataSourceSectionInsets;
+static SEL gSelIsAboveFilterBar;
+static SEL gSelInPreviewPlatter;
 
 #if defined(__x86_64__)
 __attribute__((visibility("hidden"))) void *gOrigPlatterWidth = NULL;
@@ -924,6 +928,22 @@ static BOOL ggSUIAnimDisabled(id self, SEL sel) {
     return NO;
 }
 
+static NSDirectionalEdgeInsets ggDataSourceSectionInsets(id self, SEL sel, id section, NSUInteger sectionIndex, NSInteger totalNumberOfSections, id attributes) {
+    NSDirectionalEdgeInsets insets = ((NSDirectionalEdgeInsets (*)(id, SEL, id, NSUInteger, NSInteger, id))gOrigDataSourceSectionInsets)(self, sel, section, sectionIndex, totalNumberOfSections, attributes);
+    if ([NSThread isMainThread] && sectionIndex == 0 && attributes != nil && gSelIsAboveFilterBar != NULL
+        && [attributes respondsToSelector:gSelIsAboveFilterBar]) {
+        if (gSelInPreviewPlatter != NULL && [attributes respondsToSelector:gSelInPreviewPlatter]
+            && ((BOOL (*)(id, SEL))objc_msgSend)(attributes, gSelInPreviewPlatter)) {
+            return insets;
+        }
+        BOOL isAbove = ((BOOL (*)(id, SEL))objc_msgSend)(attributes, gSelIsAboveFilterBar);
+        if (isAbove) {
+            insets.top = gg_spotlight_adjust_above_filter_top_inset(insets.top, insets.leading);
+        }
+    }
+    return insets;
+}
+
 static void ggRegisterNotifications(void) {
     static int toggleToken = 0;
     if (gg_spotlight_can_toggle_delegate()) {
@@ -1082,6 +1102,32 @@ static void ggSpotlightInstall(BOOL dockEnabled, BOOL isRealSpotlight) {
         gOrigConstSeparatorHeight = ggInstallClassOverride(constCls, sel_registerName("separatorHeight"), (IMP)ggConstSeparatorHeight);
         gOrigConstCornerRadius = ggInstallClassOverride(constCls, sel_registerName("windowCornerRadius"), (IMP)ggConstWindowCornerRadius);
         (void)gOrigConstWidth; (void)gOrigConstCollapsedHeight; (void)gOrigConstSeparatorHeight; (void)gOrigConstCornerRadius;
+
+        Class dsCls = NSClassFromString(@"SearchUICollectionViewDataSource");
+        Class attrCls = NSClassFromString(@"SearchUICollectionViewAttributes");
+        BOOL secInsetsHooked = NO;
+        const char *secInsetsReason = "missing class";
+        if (dsCls && attrCls) {
+            SEL insSel = sel_registerName("sectionsInsetsForSection:sectionIndex:totalNumberOfSections:attributes:");
+            SEL aboveSel = sel_registerName("isAboveFilterBar");
+            SEL previewSel = sel_registerName("inPreviewPlatter");
+            Method insM = class_getInstanceMethod(dsCls, insSel);
+            Method aboveM = class_getInstanceMethod(attrCls, aboveSel);
+            Method previewM = class_getInstanceMethod(attrCls, previewSel);
+            const char *insEnc = insM ? method_getTypeEncoding(insM) : NULL;
+            const char *aboveEnc = aboveM ? method_getTypeEncoding(aboveM) : NULL;
+            const char *previewEnc = previewM ? method_getTypeEncoding(previewM) : NULL;
+            if (insEnc && strstr(insEnc, "dddd") != NULL && aboveEnc && aboveEnc[0] == 'c') {
+                gSelIsAboveFilterBar = aboveSel;
+                gSelInPreviewPlatter = (previewEnc && previewEnc[0] == 'c') ? previewSel : NULL;
+                gOrigDataSourceSectionInsets = ggInstallOverride(dsCls, insSel, (IMP)ggDataSourceSectionInsets);
+                secInsetsHooked = (gOrigDataSourceSectionInsets != NULL);
+                secInsetsReason = secInsetsHooked ? "ok" : "install failed";
+            } else {
+                secInsetsReason = "encoding mismatch";
+            }
+        }
+        ggSpotlightLogFeature("spotlight-searchui-insets", secInsetsHooked, secInsetsReason);
 
         ggRegisterNotifications();
 

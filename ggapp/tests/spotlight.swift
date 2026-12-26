@@ -2289,6 +2289,220 @@ do {
     geomAvail = true
 }
 
+// 11. Regression tests (2026-12-26): indexing view relocation, calculator above-filter top inset, and focus release.
+do {
+    class MockStackView: NSView {
+        var arranged: [NSView] = []
+        var layoutMargins: NSEdgeInsets = NSEdgeInsetsZero
+        var layoutMarginsRelativeArrangement = false
+        override var isFlipped: Bool { true }
+        @objc func arrangedSubviews() -> NSArray { arranged as NSArray }
+        @objc func addArrangedSubview(_ v: NSView) {
+            if !arranged.contains(where: { $0 === v }) { arranged.append(v) }
+            if v.superview !== self { addSubview(v) }
+        }
+        @objc func insertArrangedSubview(_ v: NSView, atIndex idx: Int) {
+            arranged.removeAll { $0 === v }
+            let clamped = max(0, min(idx, arranged.count))
+            arranged.insert(v, at: clamped)
+            if v.superview !== self { addSubview(v) }
+        }
+        @objc func removeArrangedSubview(_ v: NSView) {
+            arranged.removeAll { $0 === v }
+        }
+        @objc func setLayoutMargins(_ m: NSEdgeInsets) { layoutMargins = m }
+        @objc func setLayoutMarginsRelativeArrangement(_ flag: Bool) { layoutMarginsRelativeArrangement = flag }
+        @objc func setCustomSpacing(_ spacing: CGFloat, afterView view: NSView) { _ = spacing; _ = view }
+        @objc func setMinimumLayoutSize(_ size: CGSize) { _ = size }
+    }
+    class MockIndexingStack: NSView {
+        var arranged: [NSView] = []
+        var hStack: MockStackView
+        var layoutMargins: NSEdgeInsets = NSEdgeInsetsZero
+        override var isFlipped: Bool { true }
+        init(frame: NSRect, hStack: MockStackView) {
+            self.hStack = hStack
+            super.init(frame: frame)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        @objc func horizontalStackView() -> NSView { hStack }
+        @objc func arrangedSubviews() -> NSArray { arranged as NSArray }
+        @objc func addArrangedSubview(_ v: NSView) {
+            if !arranged.contains(where: { $0 === v }) { arranged.append(v) }
+            if v.superview !== self { addSubview(v) }
+        }
+        @objc func removeArrangedSubview(_ v: NSView) {
+            arranged.removeAll { $0 === v }
+        }
+        @objc func setLayoutMargins(_ m: NSEdgeInsets) { layoutMargins = m }
+    }
+
+    // Rename subclasses via Objective-C runtime isn't needed since discoverTree matches substring "IndexingView" and "SearchNavigationBar".
+    final class MockSearchNavigationBar: MockStackView {}
+    final class MockSPSpotlightIndexingView: MockIndexingStack {}
+
+    // 11a. aboveFilterTopInset metrics
+    check(approx(Double(GGSpotlightMetrics.aboveFilterTopInset(currentTop: 2.0, leading: 18.0, indexingBarVisible: false)), 16.0)
+          && approx(Double(GGSpotlightMetrics.aboveFilterTopInset(currentTop: 0.0, leading: 18.0, indexingBarVisible: false)), 16.0)
+          && approx(Double(GGSpotlightMetrics.aboveFilterTopInset(currentTop: 0.0, leading: 18.0, indexingBarVisible: true)), 8.0)
+          && approx(Double(GGSpotlightMetrics.aboveFilterTopInset(currentTop: 20.0, leading: 18.0, indexingBarVisible: false)), 20.0)
+          && approx(Double(GGSpotlightMetrics.aboveFilterTopInset(currentTop: 0.0, leading: 10.0, indexingBarVisible: false)), 12.0),
+          "aboveFilterTopInset applies 16 pt standalone (from 0 or 2 pt), 8 pt below indexing bar, clamps leading floor to 12, and preserves larger insets")
+
+    // 11b. Indexing view relocation, placement==1 order & margins, unioned platter rect, corner masks, and detach on collapse
+    let panel = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 844, height: 420),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 844, height: 420))
+    root.wantsLayer = true
+    panel.contentView = root
+    let host = MockStackView(frame: NSRect(x: 0, y: 0, width: 844, height: 420))
+    host.wantsLayer = true
+    root.addSubview(host)
+
+    let navBar = MockSearchNavigationBar(frame: NSRect(x: 0, y: 0, width: 844, height: 90))
+    navBar.wantsLayer = true
+    host.addArrangedSubview(navBar)
+
+    let sep = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 1))
+    let hStack = MockStackView(frame: NSRect(x: 0, y: 0, width: 480, height: 40))
+    let idxView = MockSPSpotlightIndexingView(frame: NSRect(x: 0, y: 90, width: 844, height: 44), hStack: hStack)
+    idxView.wantsLayer = true
+    idxView.addArrangedSubview(sep)      // legacy order: [separator, horizontalStackView]
+    idxView.addArrangedSubview(hStack)
+    navBar.addArrangedSubview(idxView)
+
+    let resView = NSView(frame: NSRect(x: 0, y: 142, width: 844, height: 278))
+    resView.wantsLayer = true
+    host.addArrangedSubview(resView)
+
+    let pm = GGSpotlightPlatterManager()
+    pm.sync(panel: panel, docked: true, unpaddedSize: CGSize(width: 844, height: 420))
+    let topPlatter = host.subviews.first { $0.identifier == GGSpotlightPlatterManager.topPlatterID }
+    let resPlatter = host.subviews.first { $0.identifier == GGSpotlightPlatterManager.resultsPlatterID }
+    let relocatedIdx = host.arranged.firstIndex { $0 === idxView }
+    let resIdx = host.arranged.firstIndex { $0 === resView }
+    check(idxView.superview === host
+          && navBar.arranged.isEmpty
+          && relocatedIdx != nil && resIdx != nil && relocatedIdx == resIdx! - 1
+          && approx(Double(topPlatter?.frame.height ?? 0), 90.0)
+          && approx(Double(topPlatter?.frame.width ?? 0), 480.0),
+          "indexingView relocates out of SearchNavigationBar directly before resultsView while top pill stays 480x90",
+          "superview=\(String(describing: idxView.superview)) arranged=\(host.arranged.count) top=\(String(describing: topPlatter?.frame))")
+    check(idxView.arranged.count == 2 && idxView.arranged[0] === hStack && idxView.arranged[1] === sep
+          && hStack.layoutMarginsRelativeArrangement
+          && approx(Double(hStack.layoutMargins.top), 18.0)
+          && approx(Double(hStack.layoutMargins.bottom), 14.0)
+          && hStack.layoutMargins.left >= 16.0 && hStack.layoutMargins.right >= 16.0,
+          "indexingView uses macOS 27 placement==1 order [horizontalStackView, separator] and margins (18, inset, 14, inset)",
+          "margins=\(hStack.layoutMargins) firstIsHStack=\(idxView.arranged.first === hStack)")
+    check(pm.isIndexingBarVisibleInResults
+          && resPlatter != nil
+          && resPlatter!.frame.minY <= idxView.frame.minY + 8.1
+          && idxView.layer?.maskedCorners == [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+          && resView.layer?.maskedCorners == [.layerMinXMaxYCorner, .layerMaxXMaxYCorner],
+          "visible indexingView unions into results platter rect with split top/bottom rounded corner masks",
+          "resPlatter=\(String(describing: resPlatter?.frame)) idxMask=\(String(describing: idxView.layer?.maskedCorners)) resMask=\(String(describing: resView.layer?.maskedCorners))")
+
+    // Collapse back to single pill -> indexingView must detach cleanly and never inflate top pill
+    resView.isHidden = true
+    host.frame = NSRect(x: 0, y: 0, width: 480, height: 90)
+    pm.sync(panel: panel, docked: true, unpaddedSize: CGSize(width: 480, height: 90))
+    check(idxView.superview == nil && !pm.isIndexingBarVisibleInResults && idxView.layer?.cornerRadius == 0,
+          "collapsed sync detaches indexingView cleanly and resets corner radius",
+          "superview=\(String(describing: idxView.superview)) vis=\(pm.isIndexingBarVisibleInResults)")
+
+    // 11c. Focus release at t=0 without resignKey, mid-close re-invoke resignKey, and non-dropped deferred dismiss on stale morphGeneration
+    final class FocusPanel: NSPanel {
+        var resignKeyCount = 0
+        var makeKeyOrderFrontCount = 0
+        var fakeVisible = true
+        override var isVisible: Bool { fakeVisible }
+        override func resignKey() {
+            resignKeyCount += 1
+            super.resignKey()
+        }
+        override func makeKeyAndOrderFront(_ sender: Any?) {
+            makeKeyOrderFrontCount += 1
+        }
+    }
+    let focusCtrl = GGSpotlightController()
+    focusCtrl.setDockEnabled(true)
+    var remainingFocusSteals: Int32 = 2
+    var releaseCalls = 0
+    var deactivateCalls = 0
+    focusCtrl.keyFocusReleaser = {
+        releaseCalls += 1
+        if remainingFocusSteals > 0 {
+            remainingFocusSteals -= 1
+            return 0
+        }
+        return 1
+    }
+    focusCtrl.appDeactivator = { deactivateCalls += 1 }
+    var focusDismissHook: (() -> Void)?
+    focusCtrl.islandClient.queryGeometryOverride = { displayID in
+        SpotlightGeometryReply(
+            ok: true, displayID: displayID == 0 ? 1 : displayID, islandAvailable: true,
+            sensorRect: SpotlightWireRect(CGRect(x: 726.5, y: 941, width: 59, height: 32)),
+            dropRegion: SpotlightWireRect(CGRect(x: 706.5, y: 821, width: 99, height: 152)),
+            showWhenIdle: true
+        )
+    }
+    focusCtrl.islandClient.sendStateOverride = { event in
+        if event.phase == .dismissed { focusDismissHook?() }
+        return SpotlightAckReply(ok: true, inDropZone: false, dropRegion: nil)
+    }
+    let focusPanel = FocusPanel(contentRect: NSRect(x: 516, y: 851, width: 480, height: 90),
+                                styleMask: [.borderless], backing: .buffered, defer: false)
+    let fContent = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 90))
+    fContent.wantsLayer = true
+    focusPanel.contentView = fContent
+
+    focusCtrl.willInvoke(panel: focusPanel, resetPosition: true)
+    focusCtrl.didInvoke(panel: focusPanel)
+    var deferredInvokes = 0
+    var deferredCancels = 0
+    let intercepted = focusCtrl.interceptDismiss(panel: focusPanel, invoke: { deferredInvokes += 1 }, cancel: { deferredCancels += 1 })
+    check(intercepted && focusPanel.resignKeyCount == 0 && releaseCalls >= 2 && remainingFocusSteals == 0,
+          "docked close drains stolen key focus via releaser at t=0 without calling panel.resignKey()",
+          "intercepted=\(intercepted) resign=\(focusPanel.resignKeyCount) releaseCalls=\(releaseCalls) rem=\(remainingFocusSteals)")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.55))
+    check(deferredInvokes == 1 && deferredCancels == 0 && deactivateCalls >= 1,
+          "docked close completes deferred dismiss and calls appDeactivator on endInvocation",
+          "invokes=\(deferredInvokes) cancels=\(deferredCancels) deactivate=\(deactivateCalls)")
+
+    // Mid-close re-invoke must resignKey once and NOT call makeKeyAndOrderFront inside prepareInvocation
+    focusPanel.resignKeyCount = 0
+    focusPanel.makeKeyOrderFrontCount = 0
+    remainingFocusSteals = 1
+    focusCtrl.willInvoke(panel: focusPanel, resetPosition: true)
+    focusCtrl.didInvoke(panel: focusPanel)
+    _ = focusCtrl.interceptDismiss(panel: focusPanel, invoke: {}, cancel: {})
+    focusCtrl.willInvoke(panel: focusPanel, resetPosition: false)
+    check(focusPanel.resignKeyCount == 1 && focusPanel.makeKeyOrderFrontCount == 0,
+          "mid-close re-invoke calls resignKey once and avoids duplicate makeKeyAndOrderFront in prepareInvocation",
+          "resign=\(focusPanel.resignKeyCount) mkof=\(focusPanel.makeKeyOrderFrontCount)")
+    focusCtrl.handleDismiss(for: focusPanel)
+
+    // Stale morphGeneration bump during .dismissed handoff while !isPanelActive must still flush deferred dismiss
+    var staleInvokes = 0
+    var staleCancels = 0
+    var bumpedOnce = false
+    focusCtrl.willInvoke(panel: focusPanel, resetPosition: true)
+    focusCtrl.didInvoke(panel: focusPanel)
+    focusDismissHook = {
+        guard !bumpedOnce else { return }
+        bumpedOnce = true
+        focusCtrl.platterManager.cancelMorphToIdle(panel: focusPanel, dismissing: true)
+    }
+    _ = focusCtrl.interceptDismiss(panel: focusPanel, invoke: { staleInvokes += 1 }, cancel: { staleCancels += 1 })
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.55))
+    focusDismissHook = nil
+    check(bumpedOnce && staleInvokes == 1 && staleCancels == 0,
+          "stale morphGeneration bump during dismiss handoff while inactive still flushes deferred dismiss",
+          "bumped=\(bumpedOnce) invokes=\(staleInvokes) cancels=\(staleCancels)")
+}
+
 if failures == 0 {
     print("TOTAL: all passed")
     exit(0)

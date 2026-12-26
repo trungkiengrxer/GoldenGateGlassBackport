@@ -192,15 +192,82 @@
 @interface _TtC17SpotlightAppMacOS19SearchNavigationBar : NSView
 @property (nonatomic, strong) NSView *horizontalStackView;
 @property (nonatomic) NSEdgeInsets layoutMargins;
+@property (nonatomic, strong) NSMutableArray<NSView *> *arrangedStorage;
 @end
 
 @implementation _TtC17SpotlightAppMacOS19SearchNavigationBar
+- (NSArray<NSView *> *)arrangedSubviews { return self.arrangedStorage ?: @[]; }
+- (void)addArrangedSubview:(NSView *)v {
+    if (!_arrangedStorage) _arrangedStorage = [NSMutableArray array];
+    if (![_arrangedStorage containsObject:v]) [_arrangedStorage addObject:v];
+    if (v.superview != self) [self addSubview:v];
+}
+- (void)removeArrangedSubview:(NSView *)v { [_arrangedStorage removeObject:v]; }
+@end
+
+@interface SPSpotlightIndexingView : NSView
+@property (nonatomic, strong) NSView *horizontalStackView;
+@property (nonatomic, strong) NSMutableArray<NSView *> *arrangedStorage;
+@property (nonatomic) NSEdgeInsets layoutMargins;
+@end
+
+@implementation SPSpotlightIndexingView
+- (BOOL)isFlipped { return YES; }
+- (NSArray<NSView *> *)arrangedSubviews { return self.arrangedStorage ?: @[]; }
+- (void)addArrangedSubview:(NSView *)v {
+    if (!_arrangedStorage) _arrangedStorage = [NSMutableArray array];
+    if (![_arrangedStorage containsObject:v]) [_arrangedStorage addObject:v];
+    if (v.superview != self) [self addSubview:v];
+}
+- (void)removeArrangedSubview:(NSView *)v { [_arrangedStorage removeObject:v]; }
+@end
+
+@interface GGTestIndexingRowStack : NSView
+@property (nonatomic) NSEdgeInsets layoutMargins;
+@property (nonatomic) BOOL layoutMarginsRelativeArrangement;
+@end
+@implementation GGTestIndexingRowStack
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface SearchUICollectionViewAttributes : NSObject
+@property (nonatomic, assign) BOOL isAboveFilterBar;
+@property (nonatomic, assign) BOOL inPreviewPlatter;
+@end
+@implementation SearchUICollectionViewAttributes
+@end
+
+@interface SearchUICollectionViewDataSource : NSObject
+- (NSDirectionalEdgeInsets)sectionsInsetsForSection:(id)section sectionIndex:(NSUInteger)sectionIndex totalNumberOfSections:(NSInteger)totalNumberOfSections attributes:(SearchUICollectionViewAttributes *)attributes;
+@end
+@implementation SearchUICollectionViewDataSource
+- (NSDirectionalEdgeInsets)sectionsInsetsForSection:(id)section sectionIndex:(NSUInteger)sectionIndex totalNumberOfSections:(NSInteger)totalNumberOfSections attributes:(SearchUICollectionViewAttributes *)attributes {
+    (void)section; (void)totalNumberOfSections;
+    CGFloat top = (attributes.isAboveFilterBar && sectionIndex == 0) ? 2.0 : 0.0;
+    return NSDirectionalEdgeInsetsMake(top, 18.0, 8.0, 18.0);
+}
 @end
 
 @interface GGFlippedNavStack : NSView
+@property (nonatomic, strong) NSMutableArray<NSView *> *arrangedStorage;
 @end
 @implementation GGFlippedNavStack
 - (BOOL)isFlipped { return YES; }
+- (NSArray<NSView *> *)arrangedSubviews { return self.arrangedStorage ?: @[]; }
+- (void)addArrangedSubview:(NSView *)v {
+    if (!_arrangedStorage) _arrangedStorage = [NSMutableArray array];
+    if (![_arrangedStorage containsObject:v]) [_arrangedStorage addObject:v];
+    if (v.superview != self) [self addSubview:v];
+}
+- (void)insertArrangedSubview:(NSView *)v atIndex:(NSInteger)idx {
+    if (!_arrangedStorage) _arrangedStorage = [NSMutableArray array];
+    [_arrangedStorage removeObject:v];
+    if (idx < 0) idx = 0;
+    if (idx > (NSInteger)_arrangedStorage.count) idx = _arrangedStorage.count;
+    [_arrangedStorage insertObject:v atIndex:idx];
+    if (v.superview != self) [self addSubview:v];
+}
+- (void)removeArrangedSubview:(NSView *)v { [_arrangedStorage removeObject:v]; }
 @end
 
 @interface GGTestBackdropLayer : CALayer
@@ -969,6 +1036,61 @@ int main(int argc, const char *argv[]) {
                                             && !floatPanel.ignoresMouseEvents
                                             && (floatTopShadowAfterDismiss == nil || floatTopShadowAfterDismiss.hidden)
                                             && floatTopPlatter != nil && !floatTopPlatter.hidden);
+
+                // Runtime check for SearchUICollectionViewDataSource above-filter-bar top inset hook (2026-12-26)
+                SearchUICollectionViewDataSource *ds = [[SearchUICollectionViewDataSource alloc] init];
+                SearchUICollectionViewAttributes *aboveAttr = [[SearchUICollectionViewAttributes alloc] init];
+                aboveAttr.isAboveFilterBar = YES;
+                SearchUICollectionViewAttributes *previewAttr = [[SearchUICollectionViewAttributes alloc] init];
+                previewAttr.isAboveFilterBar = YES;
+                previewAttr.inPreviewPlatter = YES;
+                SearchUICollectionViewAttributes *belowAttr = [[SearchUICollectionViewAttributes alloc] init];
+                belowAttr.isAboveFilterBar = NO;
+                NSDirectionalEdgeInsets insAbove0 = [ds sectionsInsetsForSection:nil sectionIndex:0 totalNumberOfSections:2 attributes:aboveAttr];
+                NSDirectionalEdgeInsets insPreview0 = [ds sectionsInsetsForSection:nil sectionIndex:0 totalNumberOfSections:2 attributes:previewAttr];
+                NSDirectionalEdgeInsets insBelow0 = [ds sectionsInsetsForSection:nil sectionIndex:0 totalNumberOfSections:2 attributes:belowAttr];
+                NSDirectionalEdgeInsets insAbove1 = [ds sectionsInsetsForSection:nil sectionIndex:1 totalNumberOfSections:2 attributes:aboveAttr];
+                BOOL secInsetsOk = (fabs(insAbove0.top - 16.0) < 0.01
+                                    && fabs(insAbove0.leading - 18.0) < 0.01
+                                    && fabs(insPreview0.top - 2.0) < 0.01
+                                    && fabs(insBelow0.top - 0.0) < 0.01
+                                    && fabs(insAbove1.top - 0.0) < 0.01);
+                printf("CALC_ABOVE_FILTER_INSET_OK:%d\n", secInsetsOk ? 1 : 0);
+
+                // Runtime check for SPSpotlightIndexingView relocation into split results platter (2026-12-26)
+                GGFlippedNavStack *idxHost = [[GGFlippedNavStack alloc] initWithFrame:NSMakeRect(64, 64, 480, 420)];
+                idxHost.wantsLayer = YES;
+                NSView *idxRoot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 608, 548)];
+                idxRoot.wantsLayer = YES;
+                [idxRoot addSubview:idxHost];
+                NSWindow *idxWin = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 200, 608, 548)
+                                                                       styleMask:NSWindowStyleMaskBorderless
+                                                                         backing:NSBackingStoreBuffered defer:NO];
+                idxWin.contentView = idxRoot;
+                _TtC17SpotlightAppMacOS19SearchNavigationBar *idxNav = [[_TtC17SpotlightAppMacOS19SearchNavigationBar alloc] initWithFrame:NSMakeRect(0, 0, 480, 90)];
+                [idxHost addArrangedSubview:idxNav];
+                SPSpotlightIndexingView *idxBar = [[SPSpotlightIndexingView alloc] initWithFrame:NSMakeRect(0, 90, 480, 44)];
+                NSView *idxSep = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 1)];
+                GGTestIndexingRowStack *idxRow = [[GGTestIndexingRowStack alloc] initWithFrame:NSMakeRect(0, 1, 480, 43)];
+                idxBar.horizontalStackView = idxRow;
+                [idxBar addArrangedSubview:idxSep];
+                [idxBar addArrangedSubview:idxRow];
+                [idxNav addArrangedSubview:idxBar];
+                NSView *idxResults = [[NSView alloc] initWithFrame:NSMakeRect(0, 142, 480, 278)];
+                idxResults.wantsLayer = YES;
+                [idxHost addArrangedSubview:idxResults];
+                [(SPSpotlightPanel *)idxWin configureAppearanceAndBehavior];
+                NSArray<NSView *> *idxArr = [idxHost arrangedSubviews];
+                BOOL idxMoved = (idxBar.superview == idxHost
+                                 && [idxNav arrangedSubviews].count == 0
+                                 && idxArr.count >= 3 && idxArr[1] == idxBar && idxArr[2] == idxResults
+                                 && idxBar.arrangedSubviews.count == 2
+                                 && idxBar.arrangedSubviews[0] == idxRow
+                                 && idxBar.arrangedSubviews[1] == idxSep
+                                 && idxRow.layoutMarginsRelativeArrangement
+                                 && fabs(idxRow.layoutMargins.top - 18.0) < 0.01
+                                 && fabs(idxRow.layoutMargins.bottom - 14.0) < 0.01);
+                printf("INDEXING_RELOCATED_OK:%d\n", idxMoved ? 1 : 0);
 
                 printf("DOCK_CLOSE_NO_RESIGN_KEY_T0:%d\n", noResignKeyT0 ? 1 : 0);
                 printf("DOCK_CLOSE_RESULTS_ANIM_T0:%d\n", resultsAnimT0 ? 1 : 0);
