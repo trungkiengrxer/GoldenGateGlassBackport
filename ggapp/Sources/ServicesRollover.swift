@@ -11,7 +11,7 @@
 // - _primaryAction: (0x18a914c60): invokes menu.performActionForItem(at:) (or NSApp.sendAction fallback).
 // - mouseExited: (0x18a914d44): hides the glass view.
 // - hitTest: (0x18a914e30): delegates to super.hitTest:, returning nil when hit == self so clicks on the attachment pass through.
-// 26.6 (11/11 builds 25F71..25G429): NSServicesRolloverView has no glass button and NSGlassEffectView lacks FlexInteraction.
+// 26.6 (12/12 builds 25F71..25G450): NSServicesRolloverView has no glass button and NSGlassEffectView lacks FlexInteraction.
 // Here: swizzle NSServicesRolloverView lifecycle, attach the 27.3 glass + NSComboButton hierarchy via associated state,
 // and drive 27.3 interactive glass (ultraSmall: +2.5 pt lift, BigGlow 0.75, LittleGlow 0.2625) via GGFlexGlow +
 // CAPresentationModifier (AppKit + QuartzCore only, zero SwiftUI SPI). Reduce Transparency suppresses glow; Reduce Motion suppresses lift.

@@ -90,7 +90,7 @@ static NSString *ggCheckNVMTLShaders(id library, BOOL highlight) {
         {"3999537e7fc752367a175cb8b6aa7d20d7c9cf538baf1148088ffb72c7b42e24", "aef7c731c0502feacc86177088bb13ae3792d17af8284c8e92dc533be7110ffe"},
         // 25G332 / 25G342
         {"294418edf3a476baefa73146ed633f49689c3b2957ab9bda563ade8ec8596399", "0100e82e6ccdffd8cbc1e9f50ef7948b016a1a58ddb39b199aecf05f12d507a1"},
-        // 25G429
+        // 25G429 / 25G450
         {"0185c24d8a9c3f4e2a70d3133e4699c169e248dcce4ea8f295ccb85393c2cef7", "99ea1b43b64e3219933f44c7f80e14d939e3dc0706d039f9239418e028dccd7b"}
     };
     for (unsigned i = 0; i < sizeof profiles / sizeof *profiles; i++)

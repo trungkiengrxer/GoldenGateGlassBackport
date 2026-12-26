@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Offline multi-build Bento verification: exercises exact UUID matching, all 8 instruction
 # signatures, 5 private-mapped patch sites, native continuations, and unknown-UUID fail-closed
-# rejection across all 11 Intel macOS 26.5 - 26.7.4 ControlCenter executables.
+# rejection across all 12 Intel macOS 26.5 - 26.7.5 ControlCenter executables.
 # CI-safe: prints SKIP and exits 0 when apple-bin/ is absent.
 set -eu
 here=${0:A:h}
@@ -28,6 +28,7 @@ typeset -a specs=(
     "25G332:macos26.7.2-25G332"
     "25G342:macos26.7.3-25G342"
     "25G429:macos26.7.4-25G429"
+    "25G450:macos26.7.5-25G450"
 )
 
 host_build=$(sw_vers -buildVersion 2>/dev/null || true)

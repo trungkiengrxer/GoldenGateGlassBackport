@@ -213,6 +213,21 @@ struct NotificationButtonsTestMain {
             print("SKIP retained NotificationCenter.x86_64 check (apple-bin not present)")
         }
 
+        // 6. Thin NotificationCenter images of the other retained macOS builds.
+        for path in CommandLine.arguments.dropFirst(2) {
+            let label = URL(fileURLWithPath: path).lastPathComponent
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                expect(false, "read \(label)", path)
+                continue
+            }
+            reason = nil
+            let rc: Int32 = data.withUnsafeBytes { buf in
+                let mh = buf.baseAddress!.assumingMemoryBound(to: mach_header_64.self)
+                return gg_notif_validate_macho_image(mh, buf.count, "NotificationButtonStyle", "NotificationCenterApp", &reason)
+            }
+            expect(rc == 1, "\(label) passes static NotificationButtonStyle validator", reasonString(reason))
+        }
+
         print(gFail == 0 ? "TOTAL: \(gCount)/\(gCount) passed" : "TOTAL: some failed")
         exit(Int32(gFail))
     }

@@ -257,7 +257,7 @@ int main(int argc, const char **argv) {
             }
             }
         }
-        expect(builds==11,@"all 11 retained builds checked");
+        expect(builds==12,@"all 12 retained builds checked");
         printf("TOTAL: %d checks, %d failures\n",checks,failures); return failures ? 1 : 0;
     }
 }

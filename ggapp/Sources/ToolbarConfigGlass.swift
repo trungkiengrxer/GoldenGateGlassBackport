@@ -4,7 +4,7 @@
 //   (0x1000000000), switching to NSGlassContentFrameView (no NSVisualEffectView, clear backgroundColor, r = 16 pt, RegularRecipe).
 // - -[NSToolbarConfigPanel _doOrderWindow:] (0x18ade49f8): sets _effectInteractiveVariantName = [NSGlassEffectView _windowVariantName]
 //   -> SwiftUICore 27.3 FlexInteraction.Settings.window (dim = 160, BigGlow = 0, LittleGlow = 0.05, dissipation = 25, lift = 0).
-// 26.6 (11/11 builds 25F71..25G429):
+// 26.6 (12/12 builds 25F71..25G450):
 // - -[NSToolbarConfigPanel loadData] already adds an NSGlassEffectView (style = 0, .regular) to NSToolbarConfigPanelContentView
 //   when [contentView _hasSolariumAppearance], but leaves cornerRadius at default 8.0 pt, keeps NSThemeFrame's .sheet
 //   NSVisualEffectView behind it, leaves backgroundColor = windowBackgroundColor, and has no interactive LittleGlow.

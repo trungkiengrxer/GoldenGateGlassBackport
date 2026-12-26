@@ -27,7 +27,12 @@ swiftc -target x86_64-apple-macos26.0 -O -parse-as-library -module-name Notifica
 assets=${GG_APPLE_BIN:-${here:h:h}/apple-bin}
 nc_bin="$assets/macos26.6-25G72/nc26/NotificationCenter.x86_64"
 if [[ -f $nc_bin ]]; then
-    env GG_NOTIF_UI_NO_AUTO=1 DYLD_LIBRARY_PATH=$bdir $tmp/notification-buttons-test "$nc_bin" || fail=1
+    typeset -a images=()
+    for image in $assets/macos26.*/bin/*__MacOS/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter(N); do
+        build=${${image#*/bin/}%%__MacOS*}
+        xcrun lipo $image -thin x86_64 -output $tmp/NotificationCenter-$build && images+=($tmp/NotificationCenter-$build) || fail=1
+    done
+    env GG_NOTIF_UI_NO_AUTO=1 DYLD_LIBRARY_PATH=$bdir $tmp/notification-buttons-test "$nc_bin" $images || fail=1
 else
     env GG_NOTIF_UI_NO_AUTO=1 DYLD_LIBRARY_PATH=$bdir $tmp/notification-buttons-test || fail=1
 fi

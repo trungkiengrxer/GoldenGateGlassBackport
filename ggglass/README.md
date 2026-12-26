@@ -1,6 +1,6 @@
 # GGGlass
 
-A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. All 11 retained Intel builds (`25F71..25G429`, 26.5 through 26.7.4) have full retained-image static coverage (SkyLight guards/MIG, Metal, DesignLibrary, and QuartzCore shader/AIR reflection). Runtime tests use macOS 26.6 (25G72), not 26.7.4.
+A userspace dylib loaded into WindowServer that replaces compatible Intel macOS 26.5 to 26.x (before 27) QuartzCore glass shaders with an adapter of the macOS 27 algorithm in `glass-harness/shaders/glass26_replica.metal`. Each feature checks its binary contracts independently. All 12 retained Intel builds (`25F71..25G450`, 26.5 through 26.7.5) have full retained-image static coverage (SkyLight guards/MIG, Metal, DesignLibrary, and QuartzCore shader/AIR reflection). Runtime tests use macOS 26.6 (25G72), not 26.7.x.
 
 Install it with the package in `installer/` (see the root README). This directory only builds and tests the dylib and its control tool.
 
@@ -9,9 +9,9 @@ Install it with the package in `installer/` (see the root README). This director
 | File | Role |
 |---|---|
 | `Sources/GGGlass/GGGlass.m` | Swizzles the function-creation APIs of `MTLLibrary`. Glass function names in the replacement table return our functions, everything else keeps Apple's |
-| `Sources/GGGlass/SkyLightTable.h` | 6-row LC_UUID SkyLight profile table (`25F71..25G429`), segment-relative offsets, rel32-masked instruction guards, and MIG descriptor checks |
+| `Sources/GGGlass/SkyLightTable.h` | 6-row LC_UUID SkyLight profile table (`25F71..25G450`; 26.7.5 shares the 26.7.4 SkyLight UUID), segment-relative offsets, rel32-masked instruction guards, and MIG descriptor checks |
 | `Sources/GGGlass/ShaderABI.h` | Lazy shader contract checks: exact Metal pipeline reflection on Apple drivers, exact verified AIR input fingerprints on compatible NVMTL drivers |
-| `Sources/GGGlass/NVMTLShaderABI.h` | GPU-model-independent NVMTL input contracts: six fingerprint profiles covering all 11 retained Intel builds, binding shader names, bitcode, stages and IR from each actual library |
+| `Sources/GGGlass/NVMTLShaderABI.h` | GPU-model-independent NVMTL input contracts: six fingerprint profiles covering all 12 retained Intel builds, binding shader names, bitcode, stages and IR from each actual library |
 | `Sources/GGGlass/EncoderHooks.h` | Lock-free atomic Metal render-encoder hook table (immutable entries published with release/acquire ordering) |
 | `build.sh` | Builds `build/GGGlass.dylib` (x86_64, ad-hoc signed), `build/gg27.metallib` (precompiled shader) and `build/ggtint` |
 | `ggglass` | Control tool: `tint`, `off`, `on`, `status` |
@@ -19,16 +19,16 @@ Install it with the package in `installer/` (see the root README). This director
 | `tests/run-tests.sh` | Tests the dylib with `tests/host.m` (which mirrors QuartzCore), `tests/encoder.m` (lock-free encoder hooks), `tests/handshake.m`, `tests/fault.m`, `tests/features.sh`, and `tests/edr_highlight.swift` (EDR highlight scaling regression) |
 | `tests/cli.sh` | Tests the `ggglass` tool |
 | `tests/features.sh` | No-window feature isolation, lazy activation and forced-failure tests |
-| `tests/offline.sh` | Always runs `tests/skylight.m --profiles-only` (25G429 profile and unknown-UUID rejection, including CI without Apple files). With retained assets, checks SkyLight/Metal images, shader AIR layouts and native recipe coefficients on the retained build matrix. `build/offline-tests --library <default.metallib>` checks a candidate library with the production glass/highlight reflection guards |
+| `tests/offline.sh` | Always runs `tests/skylight.m --profiles-only` (25G429/25G450 profile and unknown-UUID rejection, including CI without Apple files). With retained assets, checks SkyLight/Metal images, shader AIR layouts and native recipe coefficients on the retained build matrix. `build/offline-tests --library <default.metallib>` checks a candidate library with the production glass/highlight reflection guards |
 | `tests/carender.swift` | Exercises the QuartzCore path with `CARenderer`. Result: the glass filter does not run, but the trace shows QuartzCore requesting the `_lph` variants on this Intel GPU |
 
 ## NullMoth / NVMTL
 
 GGGlass rescans registered Metal library classes after a successful `dlopen` adds images. This covers driver bundles loaded after GGGlass initializes, without a device at startup or an asynchronous first-request race. Shader requests from inside the driver's own `+load` are not intercepted by this post-load path.
 
-Compatible NVMTL libraries use an exact-input guard because their nested Metal reflection is incomplete. Six profiles cover the glass and highlight inputs retained from all 11 Intel builds (`25F71..25G429`). Each fingerprint binds the required entry names, AIR bitcode, shader stages and IR text read from the actual library, not a file reread from disk. Unknown payloads, changed translator representations, missing entries and incompatible library layouts keep the original shader. Proofs are scoped to each library and invalidated if its input dictionaries are replaced. There is no GPU-model or PCI-ID allowlist. Apple driver libraries keep the existing exact reflection checks.
+Compatible NVMTL libraries use an exact-input guard because their nested Metal reflection is incomplete. Six profiles cover the glass and highlight inputs retained from all 12 Intel builds (`25F71..25G450`). Each fingerprint binds the required entry names, AIR bitcode, shader stages and IR text read from the actual library, not a file reread from disk. Unknown payloads, changed translator representations, missing entries and incompatible library layouts keep the original shader. Proofs are scoped to each library and invalidated if its input dictionaries are replaced. There is no GPU-model or PCI-ID allowlist. Apple driver libraries keep the existing exact reflection checks.
 
-Runtime validation currently uses NullMoth 3.4.1 on one Intel 26.6 machine. The other 10 builds have retained-input/offline checks, not live OS sessions; other NVIDIA GPU models have not been runtime-tested. `tests/late-library.sh` and `tests/nvmtl-abi.sh` retain the no-window late-load, source-mutation and per-library proof regressions.
+Runtime validation currently uses NullMoth 3.4.1 on one Intel 26.6 machine. The other 11 builds have retained-input/offline checks, not live OS sessions; other NVIDIA GPU models have not been runtime-tested. `tests/late-library.sh` and `tests/nvmtl-abi.sh` retain the no-window late-load, source-mutation and per-library proof regressions.
 
 ## Replaced functions
 

@@ -71,7 +71,7 @@ int main(int argc, const char **argv) {
             else puts("OK  relocated GOT operand accepted");
         }
         printf("TOTAL: %d build images, %d failures\n", builds, failures);
-        return failures || builds != 10 + [directories containsObject:@"macos26.7.4-25G429"];
+        return failures || builds != 10 + [directories containsObject:@"macos26.7.4-25G429"] + [directories containsObject:@"macos26.7.5-25G450"];
 #endif
     }
 }

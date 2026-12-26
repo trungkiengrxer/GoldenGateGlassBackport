@@ -1,7 +1,7 @@
 // GGIcon.dylib: backports macOS 27.3 icon glass shaders (IconRendering/RenderBox) and
 // redirects system Assets.car lookups to a user-extracted macOS 27 icon pack (IconServices/CoreUI).
 // Plain Objective-C (ARC), links only Foundation + CoreGraphics; resolves all private classes dynamically.
-// Zero hardcoded addresses, zero Swift struct offsets, zero build allowlists (supports macOS 26.5-26.7.4 fail-closed).
+// Zero hardcoded addresses, zero Swift struct offsets, zero build allowlists (supports macOS 26.5-26.7.5 fail-closed).
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>

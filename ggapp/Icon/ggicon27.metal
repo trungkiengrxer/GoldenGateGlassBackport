@@ -1,4 +1,4 @@
-// ggicon27.metal: macOS 27.3 IconRendering stitchable shader backports for macOS 26.5-26.7.4.
+// ggicon27.metal: macOS 27.3 IconRendering stitchable shader backports for macOS 26.5-26.7.5.
 // Verified against IconRendering.framework/Versions/A/Resources/default.metallib (26.6 25G72 vs 27.3 26C5047e).
 // Function names and parameter signatures match 26.6 default.metallib identically so RenderBox binds them in place.
 #include <metal_stdlib>

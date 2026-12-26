@@ -9,7 +9,7 @@ clang -arch x86_64 -fobjc-arc -O2 -Wall -framework Foundation $here/missioncontr
 $t/missioncontrol-tests || exit 1
 clang -arch x86_64 -O2 -Wall $here/bento.m -o $t/bento-tests || exit 1
 $t/bento-tests || exit 1
-# Optional retained macOS 26.5 - 26.7.4 ControlCenter images: execute patches only in private test mappings.
+# Optional retained macOS 26.5 - 26.7.5 ControlCenter images: execute patches only in private test mappings.
 zsh $here/bento-offline.sh || exit 1
 GG_APPLE_BIN=$t/nonexistent-apple-bin zsh $here/bento-offline.sh || exit 1
 clang -arch x86_64 -fobjc-arc -O2 -Wall -c ${here:h}/Legibility/BentoWindow.m -o $t/bento-window.o || exit 1
@@ -271,6 +271,9 @@ clang -arch x86_64 -fobjc-arc -framework Foundation -I ${here:h}/Legibility $bdi
     && env GG_HOME=$t/home-nc DYLD_LIBRARY_PATH=$bdir $t/nc_suppress || { cat $t/err; fail=1; }
 python3 $here/duplicate-suppression-offline.py || fail=1
 GG_APPLE_BIN=$t/nonexistent-apple-bin python3 $here/duplicate-suppression-offline.py || fail=1
+# Dock, WindowManager, NotificationCenter and icon framework contracts on every retained build.
+GG_BUILD=$bdir python3 $here/system-ui-offline.py || fail=1
+GG_APPLE_BIN=$t/nonexistent-apple-bin python3 $here/system-ui-offline.py || fail=1
 # WindowControlHook updateBezelConfiguration: 64-bit return ABI and side effects: tests/wc_hook.m.
 clang -arch x86_64 -fobjc-arc -framework Foundation -framework AppKit $bdir/GGApp.dylib \
     -o $t/wc_hook $here/wc_hook.m 2>$t/err && DYLD_LIBRARY_PATH=$bdir $t/wc_hook || { cat $t/err; fail=1; }

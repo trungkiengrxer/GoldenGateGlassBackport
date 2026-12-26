@@ -1,4 +1,4 @@
-// ControlCenter 25F71-25G429 (macOS 26.5-26.7.4), Intel only. Verified patch regions and layouts.
+// ControlCenter 25F71-25G450 (macOS 26.5-26.7.5), Intel only. Verified patch regions and layouts.
 // Backport request coordination, not the 27 view ABI.
 #include <stdint.h>
 #include <stdbool.h>
@@ -140,7 +140,7 @@ static const GGBentoLayout layout265 = {
     .expandAnimEntry = {0xe8,0x8b,0xce,0x34,0x00},
 };
 
-// macOS 26.6-26.7.4 (25G72, 25G76, 25G83, 25G229, 25G241, 25G332, 25G342, 25G429).
+// macOS 26.6-26.7.5 (25G72, 25G76, 25G83, 25G229, 25G241, 25G332, 25G342, 25G429, 25G450).
 static const GGBentoLayout layout266 = {
     .appearanceSite = 0x26f584, .cleanupSite = 0x144c79, .presentSite = 0x1445a9, .closeSite = 0x1457ee,
     .delaySite = 0x39ae6c, .deadlineSite = 0x39ae9f, .replaceCallerSite = 0x39acef, .fadeStateSite = 0x241f5c,
@@ -153,7 +153,7 @@ static const GGBentoLayout layout266 = {
     .expandAnimEntry = {0xe8,0x1b,0xcd,0x34,0x00},
 };
 
-// Deduplicated x86_64 LC_UUID profiles covering all 11 verified ControlCenter builds.
+// Deduplicated x86_64 LC_UUID profiles covering all 12 verified ControlCenter builds.
 static const GGBentoProfile profiles[] = {
     // 25F71, 25F80, 25F84 (48BFAEA3-5117-38BF-A1E1-CAD309608034)
     {{0x48,0xbf,0xae,0xa3,0x51,0x17,0x38,0xbf,0xa1,0xe1,0xca,0xd3,0x09,0x60,0x80,0x34}, &layout265},
@@ -165,7 +165,7 @@ static const GGBentoProfile profiles[] = {
     {{0x77,0xc4,0x42,0xbb,0x69,0xdd,0x3c,0x2d,0xb7,0x6f,0xdb,0xf4,0x75,0xaf,0x43,0x20}, &layout266},
     // 25G332, 25G342 (755D00D7-E286-327B-B2C8-8F0BBBB7CE3D)
     {{0x75,0x5d,0x00,0xd7,0xe2,0x86,0x32,0x7b,0xb2,0xc8,0x8f,0x0b,0xbb,0xb7,0xce,0x3d}, &layout266},
-    // 25G429 (697711D3-DE9D-33F6-8D7A-830062D3D792)
+    // 25G429, 25G450 (697711D3-DE9D-33F6-8D7A-830062D3D792)
     {{0x69,0x77,0x11,0xd3,0xde,0x9d,0x33,0xf6,0x8d,0x7a,0x83,0x00,0x62,0xd3,0xd7,0x92}, &layout266},
 };
 static char detail[192];
