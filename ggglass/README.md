@@ -40,7 +40,7 @@ Runtime validation currently uses NullMoth 3.4.1 on one Intel 26.6 machine. The 
 - Mac Control Center (#14): 27 `ControlCenterRecipe` (kVariant 5). Clear base (#13): 27 clear.
 - Show/hide animations (face interpolated from identity to a recipe): 27 glass of the target recipe, following progress.
 - Pad/phone Control Center (#15, #16, not on Mac): **kept as 26.x** via a bit-exact copy.
-- The texture variant finds the glass short side by searching the SDF minimum along an inward ray (`sdf_texture` is an atlas, the texture center may not belong to the glass); harness test: for the same glass, the texture variant differs from the SDF variant by at most 2/255.
+- The texture variant finds the glass short side by climbing the SDF to its deepest point inside the shape (about 10 samples per pixel; `sdf_texture` is an atlas, the texture center may not belong to the glass); harness test: for the same glass, the texture variant differs from the SDF variant by at most 2/255.
 - The 26.x highlight layer (`CASDFKeyFillHighlightEffect`, white alpha 1 when the window is key, drawn over the glass edge): after its own reflection and accessor checks, the `fixed_frag_*` uber shader with constant 28 = 66 is replaced by `gg_no_kf_highlight` (draws nothing), and the same draw through the generic uber shader is skipped. The 27 highlight is drawn in the glass shader.
 - **EDR highlight scaling & lock-free encoder hooks:** `base27` and `gg27_highlight` evaluate in unscaled SDR space and apply `edr_scale` once to RGB (`glass26_replica.metal`, verified by `tests/edr_highlight.swift`), preventing HDR highlight blowout. Metal render-encoder hooks use the lock-free atomic table in `EncoderHooks.h` (`tests/encoder.m`).
 

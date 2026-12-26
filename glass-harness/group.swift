@@ -963,6 +963,28 @@ do {
         let okAtlas = red(nearDbg) && red(clipDbg)
         print("debugSize: 36 point capsule red with atlas neighbors 4 points away \(red(nearDbg)), cut by the texture border \(red(clipDbg)) -> \(okAtlas ? "OK" : "FAIL")")
         if !okAtlas { exit(1) }
+        // gradientOvalization 0.5 (part of the real 26.6 glass) tilts the normals toward the center: a climb along them
+        // zigzags and stops short of the midline. A 192x68 rounded rectangle must be green (short side >= 64) everywhere
+        // inside, with 1 texel per point and both ovalizations.
+        for ov: Float in [0, 0.5] {
+            let hs = SIMD2<Float>(96, 34)
+            var u = makeUniforms()
+            withUnsafeBytes(of: hs) { u.replaceSubrange(0..<8, with: $0) }
+            withUnsafeBytes(of: ov) { u.replaceSubrange(12..<16, with: $0) }
+            for i in 0..<4 { withUnsafeBytes(of: Float(12)) { u.replaceSubrange(32 + i * 4..<36 + i * 4, with: $0) } }
+            let p = texRender(u, path: texFn, res: 1).dataProvider!.data! as Data
+            var low = 0, inside = 0
+            for y in 0..<PH { for x in 0..<PW {
+                let qx = abs((Float(x) + 0.5) / Float(S) - center.x) - (hs.x - 12), qy = abs((Float(y) + 0.5) / Float(S) - center.y) - (hs.y - 12)
+                if (max(qx, 0) * max(qx, 0) + max(qy, 0) * max(qy, 0)).squareRoot() + min(max(qx, qy), 0) - 12 > -2 { continue }
+                let i = (y * PW + x) * 4
+                inside += 1
+                if Int(p[i]) > Int(p[i + 1]) { low += 1 }
+            } }
+            let okOv = inside > 0 && low == 0
+            print("debugSize: 192x68 rounded rectangle, ovalization \(ov), 1 texel/point: \(low)/\(inside) pixels under 64 points -> \(okOv ? "OK" : "FAIL")")
+            if !okOv { exit(1) }
+        }
     }
     // sdf_texture center outside the shape (text textures, textures holding several shapes like the Spotlight bar): the
     // short side estimated from the texture center is 0, and a rectangular frame appeared around texture-variant glass.
