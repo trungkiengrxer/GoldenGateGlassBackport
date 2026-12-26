@@ -4,12 +4,24 @@
 <dict>
 	<key>entries</key>
 	<dict>
+		<key>/Applications/Safari.app/Contents/Resources/Assets.car</key>
+		<dict>
+			<key>car</key>
+			<string>cars/com.apple.Safari.car</string>
+			<key>imageNameMap</key>
+			<dict>
+				<key>AppIcon</key>
+				<string>AppIconUpdated</string>
+			</dict>
+			<key>sha256</key>
+			<string>0b55635b4a88ef098904f3842498f4fc0dfe91ad9036d024dc6f48014648f66c</string>
+		</dict>
 		<key>/System/Applications/App Store.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.AppStore.car</string>
 			<key>sha256</key>
-			<string>60c28a5e7e1fca7a553c8adf42f6d266602bb3dd38f9251aafc078557fc768fa</string>
+			<string>30bc6fccc287fe2fa850c06d88e6c62f7baa687c7ee9f458cd5aa4a512e1ae27</string>
 		</dict>
 		<key>/System/Applications/Apps.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -30,21 +42,21 @@
 			<key>car</key>
 			<string>cars/com.apple.iBooksX.car</string>
 			<key>sha256</key>
-			<string>a92bc69ab7b4a10c2c1c6c52788dd12d194867b3acc255d77d378690d258c179</string>
+			<string>744478496b1bccf5cb39f227856be6f86685cb0edb410c6d2ef0c4088d02fa3d</string>
 		</dict>
 		<key>/System/Applications/Calculator.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.calculator.car</string>
 			<key>sha256</key>
-			<string>3affdbe2f0c4d9c6bf2e2019d058651550458af94902b500081531f8143569f9</string>
+			<string>4aabc1c12a0afed23378d130a46900dcf7e426c9f892912f09d842c90c5dca1a</string>
 		</dict>
 		<key>/System/Applications/Calendar.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.iCal.car</string>
 			<key>sha256</key>
-			<string>3b02db1af82643d56735ce9fd475a535615fe6b7ac370c5d29c7bd78cc718cbe</string>
+			<string>4c9476eb79d8e6513b9c5fb7078631b66dcc60009d201b5c2a06d2bf5589702b</string>
 		</dict>
 		<key>/System/Applications/Chess.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -58,14 +70,14 @@
 			<key>car</key>
 			<string>cars/com.apple.clock.car</string>
 			<key>sha256</key>
-			<string>640dc314560d1dec0322bcc920f25d33936fb80e07e54cceccfa53d17be23375</string>
+			<string>57e00a3501b76c4545c22850e89f3c7fedd54e36c5724a693c8b720aff4ce3b5</string>
 		</dict>
 		<key>/System/Applications/Contacts.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.AddressBook.car</string>
 			<key>sha256</key>
-			<string>3be9fb7758dc9b09f650ca5d8845bc6904297ac6ccac33c19af4b2440735d300</string>
+			<string>3d0c1137eac601bda39f28b3471cb9f5b60dde5865c595591cab6b630e2bc356</string>
 		</dict>
 		<key>/System/Applications/Dictionary.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -79,14 +91,14 @@
 			<key>car</key>
 			<string>cars/com.apple.FaceTime.car</string>
 			<key>sha256</key>
-			<string>06a4e49a9867fe9672ca8ff4ec837d4e65e611e0076cf96f10107243aaaf29e8</string>
+			<string>9f7a6b69c7f61bde84f04de8531ed9e78d5cafc51a85fed4165c7163aeaba0db</string>
 		</dict>
 		<key>/System/Applications/FindMy.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.findmy.car</string>
 			<key>sha256</key>
-			<string>85f286eea8f64487d2ef58ff7bb48fe6513f3cfc7026f82e0fdd4840ca4b94c7</string>
+			<string>290dda2c68d19c2c36d749f7ce262c40e06e143ddcff88efd3b1830ef6848c57</string>
 		</dict>
 		<key>/System/Applications/Font Book.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -100,21 +112,21 @@
 			<key>car</key>
 			<string>cars/com.apple.freeform.car</string>
 			<key>sha256</key>
-			<string>bd40a49cfd641e8fe4b86042ed91d8c76be152b5135b2da42691b6c558fdb75d</string>
+			<string>e6f604063267b7d60d943aeee593ff23428be6f6069027f2357d83d9e3fcc656</string>
 		</dict>
 		<key>/System/Applications/Games.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.games.car</string>
 			<key>sha256</key>
-			<string>85fb265e7ff3935c18fe2082322795b492bfa9eb276275a5ea9b9459c156a3f2</string>
+			<string>2d7c6aabffeee96474506ff51fc417675fc29e4f054617148ed1cefd861b928e</string>
 		</dict>
 		<key>/System/Applications/Home.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Home.car</string>
 			<key>sha256</key>
-			<string>0b90c656a95b63d3b928b7de5e917848dc99d92c8074a51a75f891e89939ec8b</string>
+			<string>5e687ea2c7e44bed1b537a79ef2d0f6d7b3dc931dfefac335a1eda514bfb842e</string>
 		</dict>
 		<key>/System/Applications/Image Capture.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -135,28 +147,28 @@
 			<key>car</key>
 			<string>cars/com.apple.journal.car</string>
 			<key>sha256</key>
-			<string>37722a2b19b2ae034a52bbb40f3757fb946221d6f717d665c675e5af20767fcc</string>
+			<string>51c6089f4b0886f7a155cd817e1a6f04031f852a7bed5ac5ede3019caff32069</string>
 		</dict>
 		<key>/System/Applications/Mail.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.mail.car</string>
 			<key>sha256</key>
-			<string>1f155a54e4b64d3ab643c142ba1e69c702c07f4a1445e115cd69bd15737d6060</string>
+			<string>33694347108579ea92dd20f4ef0ca8f2763f0e0a12ee447f69dde97603f79859</string>
 		</dict>
 		<key>/System/Applications/Maps.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Maps.car</string>
 			<key>sha256</key>
-			<string>17ddea6bb714591d6591f0e0f4066c9f1ce701904cc08677ea00db9c24d06520</string>
+			<string>681d2675b5b399d6e2070054abc7d0dc0416f1132a789dd0466c4e8980283374</string>
 		</dict>
 		<key>/System/Applications/Messages.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.MobileSMS.car</string>
 			<key>sha256</key>
-			<string>553552881cbb8a31543e0f0ee0bac77518befcfd422580fe31abb0a3b302defd</string>
+			<string>5c1b8ebdd0be642d29ca66b9ee512c158e67e040f440c72a19bb1dbe29bea68a</string>
 		</dict>
 		<key>/System/Applications/Mission Control.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -170,21 +182,21 @@
 			<key>car</key>
 			<string>cars/com.apple.Music.car</string>
 			<key>sha256</key>
-			<string>66cf5e8ffbe3eb3273cf40112c5184672de34a0836408eb0124925c0ebf2bf03</string>
+			<string>9dea73ed330e73060dcc798394d9775abd073f8de1387e4069d26f032176364f</string>
 		</dict>
 		<key>/System/Applications/News.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.news.car</string>
 			<key>sha256</key>
-			<string>17d5aa77e469a006bdc0a4167a6008f3645f399f4ec0918766a01d53024b6581</string>
+			<string>cea82b7c37f3d3b7dafd034b1a406d75b436e32bc085a8337493eb7bd665a9f8</string>
 		</dict>
 		<key>/System/Applications/Notes.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Notes.car</string>
 			<key>sha256</key>
-			<string>9a18701b81c252a71ec6048a77161cd29c8dd19975aa552a73009f480a30f881</string>
+			<string>d61b4c91d22ab9536f5a4a7974ac2c9f94afb9ecd45adc31148bc0bb14168f5b</string>
 		</dict>
 		<key>/System/Applications/Passwords.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -205,56 +217,56 @@
 			<key>car</key>
 			<string>cars/com.apple.PhotoBooth.car</string>
 			<key>sha256</key>
-			<string>024e9373a331502e8f5686d7720630abb7d8ef8243f7fa068477508e7c268cb8</string>
+			<string>46cce782e86d2f0e8edd8a3f19d5c7b3c19b842b04ff6df1f76e544c7d43c947</string>
 		</dict>
 		<key>/System/Applications/Photos.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Photos.car</string>
 			<key>sha256</key>
-			<string>7355880d26fe82ff2426084859148a6cba774bafa85b9146db83e3a904ceb41d</string>
+			<string>15f0ac9dc8f067eb835a2ee8b6e0f5d2f8589a380ec8b921f8cfa6fab238f0dc</string>
 		</dict>
 		<key>/System/Applications/Podcasts.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.podcasts.car</string>
 			<key>sha256</key>
-			<string>97d96196a726dac36158a0e184a0d5f435cc0983c8695c6795df1b837c7e8d7b</string>
+			<string>49701ae1aa60a55520b84a351aa43b75b0767c2fe08c977d24f3d37017d60d7c</string>
 		</dict>
 		<key>/System/Applications/Preview.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Preview.car</string>
 			<key>sha256</key>
-			<string>094b0c9a44ee5f9db61f74c35f62b57e26fc8759f71aae15a524d08b2ac7bcb9</string>
+			<string>0816d899d1c5faa3f5bb4e6adc0bebae54aed5ecf8a3deb1dfec5dbb74d5042f</string>
 		</dict>
 		<key>/System/Applications/QuickTime Player.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.QuickTimePlayerX.car</string>
 			<key>sha256</key>
-			<string>7257928f0e8e8e1043d62271b29b236e9cc8050905243d7cf817b47d00bde457</string>
+			<string>82fb9a66bdef356fc33bc1fe984ae2cea9dd2bc35b80a0f83db5113d479e25ed</string>
 		</dict>
 		<key>/System/Applications/Reminders.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.reminders.car</string>
 			<key>sha256</key>
-			<string>c9da8025c82ba6d2748bbd41478650b47b0943beb46f407b0f57299e78df6c0e</string>
+			<string>d6b6fb66ee852289f8894a85d2e4df38f0f14cd59ec18fa8e8026bd82b595eac</string>
 		</dict>
 		<key>/System/Applications/Shortcuts.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.shortcuts.car</string>
 			<key>sha256</key>
-			<string>7b543926323e3a9d81bbb7db76ee18c08e64c56eeb9147ac2dee675365bcc283</string>
+			<string>832467781a8be8f435afdc7c33166201e2d1f80fcdde92f0b33418a15d76b14d</string>
 		</dict>
 		<key>/System/Applications/Siri AI.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.campo.car</string>
 			<key>sha256</key>
-			<string>45d0484fbc93f59bc7635dfd0f763c56e36e095e393569a6d1570ffbe7756997</string>
+			<string>fa77abc8a2f1fa41bf91664b492e05c1bc883a738d07d29bbf13a288d36cf6dc</string>
 		</dict>
 		<key>/System/Applications/Siri.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -268,14 +280,14 @@
 			<key>car</key>
 			<string>cars/com.apple.Stickies.car</string>
 			<key>sha256</key>
-			<string>8e56691280792dd8f246eead89ae0cba7bd917927ce8021010029dc6da1feb5b</string>
+			<string>92bb5ae78054bc7f3eb37cfde5bb3d6fe77636a50f617bb0ea5671eced982712</string>
 		</dict>
 		<key>/System/Applications/Stocks.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.stocks.car</string>
 			<key>sha256</key>
-			<string>eb4044bfbee25bc89e7ba946b8f257870947c57630aeec36822f6978383baaf6</string>
+			<string>eb09adb77e5bf25885efad85cf9349f4b8353517ddd5fd89476186f9f60d705a</string>
 		</dict>
 		<key>/System/Applications/System Settings.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -294,7 +306,7 @@
 			<key>car</key>
 			<string>cars/com.apple.TV.car</string>
 			<key>sha256</key>
-			<string>b7b0f94cd993ca9a7af15506b55887a55596d51f4e54510be1f616671add61b6</string>
+			<string>a6b31a4aceadfa2860425eb8f188014ca3f91c156aecd382570dbeb1b830132c</string>
 		</dict>
 		<key>/System/Applications/TextEdit.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -315,14 +327,14 @@
 			<key>car</key>
 			<string>cars/com.apple.helpviewer.car</string>
 			<key>sha256</key>
-			<string>6a8bf1d67b51fc10185ff0dc85e533696259cc56614c22ad383e63e988fc413d</string>
+			<string>feb81ca3bee55f6f856574202bf0b9fcf3e369b597f105571de2ba49fe3c333c</string>
 		</dict>
 		<key>/System/Applications/Utilities/Activity Monitor.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.ActivityMonitor.car</string>
 			<key>sha256</key>
-			<string>0a9e0c923e4f4def8880cf7273e6de873f76029214cca224386ccf5f112b36fd</string>
+			<string>25aa464dd79485774822cd5dd33f064d06aa7ac6996832c1f3814384e72badf0</string>
 		</dict>
 		<key>/System/Applications/Utilities/AirPort Utility.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -336,7 +348,7 @@
 			<key>car</key>
 			<string>cars/com.apple.audio.AudioMIDISetup.car</string>
 			<key>sha256</key>
-			<string>bfebfbf2afbba7fef6855410d2c31d02620739c4518c99bd6cd0d48910a22024</string>
+			<string>8f6fa55041f7dbed42b9caefd34ee28ea3fab30aa9d7b86560e456e9246e4c71</string>
 		</dict>
 		<key>/System/Applications/Utilities/Bluetooth File Exchange.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -371,42 +383,42 @@
 			<key>car</key>
 			<string>cars/com.apple.DiskUtility.car</string>
 			<key>sha256</key>
-			<string>061341c8e045c745238357b3280619581375d5fa74b57792d1c6a669993a1b5d</string>
+			<string>269e6448991b594b87221e9c6b36d9268ca4f0f5dab74b8ea529484c45079caf</string>
 		</dict>
 		<key>/System/Applications/Utilities/Grapher.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.grapher.car</string>
 			<key>sha256</key>
-			<string>8cd1d0cfbb61a06da98a8ddaac52a9f3f58e7b0cbf74456a13c52c60e75cce99</string>
+			<string>2a437f36feeeb9336b69ff8056a6a457cb221fa3ffb80b746fc9cdd8585a6458</string>
 		</dict>
 		<key>/System/Applications/Utilities/Magnifier.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Magnifier.car</string>
 			<key>sha256</key>
-			<string>7643c50d0e96069ebf42d0806ca7e99ca3b473cb30d4b858dddcd353d65bac88</string>
+			<string>76948654ecd0ebb2911b59f2f2194c24700e32b41d8463f8ca66fb237e8ad632</string>
 		</dict>
 		<key>/System/Applications/Utilities/Migration Assistant.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.MigrateAssistant.car</string>
 			<key>sha256</key>
-			<string>bf49fcdc79a8dbe6583ef387d2b3ae06c29a8afb2af07287f153e4349c7d4cd7</string>
+			<string>caa432367ea1ab63a77242d5745395f3d595b11fc89c4c886fd5cf454c451db6</string>
 		</dict>
 		<key>/System/Applications/Utilities/Print Center.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.printcenter.car</string>
 			<key>sha256</key>
-			<string>04225b35bb7bd30a3a25d5cecca578eceb6538b68aa1b63e76f5a5506c32e05c</string>
+			<string>021cf0a67b92533e63aa82f3979d65f15720060d9bb19aeea45cbe8fe7a24ff8</string>
 		</dict>
 		<key>/System/Applications/Utilities/Screen Sharing.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.ScreenSharing.car</string>
 			<key>sha256</key>
-			<string>eb332b64828b898c30b59efbaa19de929707c80f1aff8d7466ef5a43c528d98a</string>
+			<string>7f6c3d27d7f6da3bbb7e6117b568435324e0c48a4954eca964433da4eacf83c5</string>
 		</dict>
 		<key>/System/Applications/Utilities/Screenshot.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -420,7 +432,7 @@
 			<key>car</key>
 			<string>cars/com.apple.ScriptEditor2.car</string>
 			<key>sha256</key>
-			<string>f80cb4aca63c620fc43966a98ae7128a8145fccd5aba1b96f0f9a18b0ae36b70</string>
+			<string>ee1cf3c52ddac4045cd5766ee7f17fa683694960aad8ac1bae02c13808c942f6</string>
 		</dict>
 		<key>/System/Applications/Utilities/System Information.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -441,21 +453,21 @@
 			<key>car</key>
 			<string>cars/com.apple.VoiceOverUtility.car</string>
 			<key>sha256</key>
-			<string>1d09282e4495d2d243a1a55c969f33de32749e07c00e7b6c365850ee3c602714</string>
+			<string>78cd4580de2ef931270a342097cf96d30545d10b6a3c1a35499c388b425b2531</string>
 		</dict>
 		<key>/System/Applications/VoiceMemos.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.VoiceMemos.car</string>
 			<key>sha256</key>
-			<string>6db0de51f82f71a6fbae84a1bf8e2c58773ff1466a2962c8a7037a8398c5e28b</string>
+			<string>e3908f1d694b53915fb7df310e3872c6f199f2c494be77f07f050416d9605ac0</string>
 		</dict>
 		<key>/System/Applications/Weather.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.weather.car</string>
 			<key>sha256</key>
-			<string>08d0ff85194bb406fabd2543a669afc34e9dbb64045028609aee5246705da870</string>
+			<string>b59106b20655dd62a09a4f611dc41a1da62bd6ac847be6e6487c6d9880ebf51e</string>
 		</dict>
 		<key>/System/Applications/iPhone Mirroring.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -463,6 +475,18 @@
 			<string>cars/com.apple.ScreenContinuity.car</string>
 			<key>sha256</key>
 			<string>190ce57f802a51ea3e90e7595a404057511d90b7565a0facd250163c131f245c</string>
+		</dict>
+		<key>/System/Cryptexes/App/System/Applications/Safari.app/Contents/Resources/Assets.car</key>
+		<dict>
+			<key>car</key>
+			<string>cars/com.apple.Safari.car</string>
+			<key>imageNameMap</key>
+			<dict>
+				<key>AppIcon</key>
+				<string>AppIconUpdated</string>
+			</dict>
+			<key>sha256</key>
+			<string>0b55635b4a88ef098904f3842498f4fc0dfe91ad9036d024dc6f48014648f66c</string>
 		</dict>
 		<key>/System/Library/CoreServices/Accessibility Reader.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -483,7 +507,7 @@
 			<key>car</key>
 			<string>cars/com.apple.DiagnosticsModeAssistant.car</string>
 			<key>sha256</key>
-			<string>3d90724bfd042d98ffe5803fd0d3f00bedc598da384ee3291d2efa1f0b44300a</string>
+			<string>f00483f8c36799ad7b64b86c34aa271099a51eb89c67d98b69bedb9728ba22fa</string>
 		</dict>
 		<key>/System/Library/CoreServices/AppleScript Utility.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -546,14 +570,14 @@
 			<key>car</key>
 			<string>cars/com.apple.FileProvider-Feedback.car</string>
 			<key>sha256</key>
-			<string>09b87fcf51556ca817d8390d64ebd25e8e9e540eded3e5f7f5fe839d4284886b</string>
+			<string>983069e86b20b85838550a80893e4478fdc4d0f27ede82f8b6afcbcac4e9abda</string>
 		</dict>
 		<key>/System/Library/CoreServices/Finder.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.finder.car</string>
 			<key>sha256</key>
-			<string>92565423cdba293d691be05ac9eb683bae88eb557f1ef6b12b29248b45ccbe35</string>
+			<string>11b21f161514da63a57ac04528e403b11cf8ed149e9fe9ecf77b2ea79627fded</string>
 		</dict>
 		<key>/System/Library/CoreServices/FolderActionsDispatcher.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -602,7 +626,7 @@
 			<key>car</key>
 			<string>cars/com.apple.KeyboardSetupAssistant.car</string>
 			<key>sha256</key>
-			<string>715952873abf4840c8238caadcadd1962512a8a0d57ce17a5a69994f722174b6</string>
+			<string>1a23a55250a100c432cf22818c841ed4ade1c3acf5adef463ebdb30405933252</string>
 		</dict>
 		<key>/System/Library/CoreServices/MacInCallService.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -630,7 +654,7 @@
 			<key>car</key>
 			<string>cars/com.apple.musicrecognition.mac.car</string>
 			<key>sha256</key>
-			<string>579d905d3db579321964ec8e0ecf6c6736372c716827f9b3dae91695186e07b4</string>
+			<string>836b6236f4b9f06fda7584b4acc036119213c571ea5a543b310365da886db3d2</string>
 		</dict>
 		<key>/System/Library/CoreServices/Pass Viewer.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -672,14 +696,14 @@
 			<key>car</key>
 			<string>cars/com.apple.SetupAssistant.car</string>
 			<key>sha256</key>
-			<string>a21c7add8c68b5ef1bfc7a0856a62a9c0ce36fb21930a760ebf0f0632515fe61</string>
+			<string>650deec09d8c3e47966a52c91823c8559b67f0c66659563e6a901d887a86ede4</string>
 		</dict>
 		<key>/System/Library/CoreServices/Siri.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.Siri.car</string>
 			<key>sha256</key>
-			<string>b6eb1242a3152a3ea0b4dfa2d479feca11f338a7a9e0fcaabfdb232868552167</string>
+			<string>fe0b009e3e5a31bb538d328c37382b3025e7d92d7f1a5903716cecb4c50303b5</string>
 		</dict>
 		<key>/System/Library/CoreServices/Spotlight.app/Contents/Resources/Assets.car</key>
 		<dict>
@@ -728,20 +752,32 @@
 			<key>car</key>
 			<string>cars/com.apple.CloudKit.ShareBear.car</string>
 			<key>sha256</key>
-			<string>9bb34ac4f09400d8d6885faacd4d1aa16498726c2665ce95fc63455dd2c6dbb4</string>
+			<string>7f839e59c3b68ca2483a5a08306f29c24323f7f752c9e78c8c77fd7f8f00a65a</string>
 		</dict>
 		<key>/System/Library/CoreServices/screencaptureui.app/Contents/Resources/Assets.car</key>
 		<dict>
 			<key>car</key>
 			<string>cars/com.apple.screencaptureui.car</string>
 			<key>sha256</key>
-			<string>c02d600f00b17abe5e237d3826830849f54d191676242a2b1220bb5b7845b242</string>
+			<string>b6e2eab14f2d9f91c507a81253f1c2ad480cfc634cdd6faa744d30cfc9d68ebe</string>
+		</dict>
+		<key>/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Resources/Assets.car</key>
+		<dict>
+			<key>car</key>
+			<string>cars/com.apple.Safari.car</string>
+			<key>imageNameMap</key>
+			<dict>
+				<key>AppIcon</key>
+				<string>AppIconUpdated</string>
+			</dict>
+			<key>sha256</key>
+			<string>0b55635b4a88ef098904f3842498f4fc0dfe91ad9036d024dc6f48014648f66c</string>
 		</dict>
 	</dict>
 	<key>entryCount</key>
-	<integer>104</integer>
+	<integer>107</integer>
 	<key>packHash</key>
-	<string>866efab0d9dd4c68d12483c6935c5e4592dc64fcffbdb58fce9aad39ebb8a671</string>
+	<string>8d40e6e5467104247d53447ef92a817e3e1cc4190e83595bd468b8b2474df3d7</string>
 	<key>sourceVersion</key>
 	<string>27.3 (26C5047e)</string>
 	<key>version</key>
