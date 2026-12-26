@@ -88,6 +88,27 @@ int main(void) {
         expect(near(p.faceBlack, 0.1f) && near(p.faceWhite, 0.5f) && near(p.faceSat, 0.6f) && near4(p.faceFill, 0, 0, 0, 0)
                && near(p.bleedBlack, 0.1f) && near(p.bleedWhite, 0.5f) && near(p.bleedSat, 1.5f) && near(p.refractionOpacity, 0)
                && near(p.shadowOpacity, 0) && near(p.blurRadius, 4) && near(p.bleedOpacity, 0.8f), @"sidebar dark x 200", dump(p));
+        // Inactive sidebar: ApplyLegacySubvariant (0x195e7b764) + SidebarRecipe.InactiveFaceEffect (0x195f2d594).
+        p = gg27_recipe_params(GG_R_SIDEBAR, true, true, 0.5f, 200);
+        expect(near(p.faceBlack, 0.1f) && near(p.faceWhite, 0.5f) && near(p.faceSat, 0.6f) && near4(p.faceFill, 0, 0, 0, 0)
+               && near(p.bleedBlack, 0.1f) && near(p.bleedWhite, 0.5f) && near(p.bleedSat, 1.5f)
+               && near(p.bleedAmount, 0) && p.bleedHeight >= 1e-6f && near(p.bleedOpacity, 0.8f)
+               && near(p.innerAmount, -60) && near(p.innerHeight, 20)
+               && near(p.outerAmount, 0) && p.outerHeight >= 1e-6f && near(p.refractionOpacity, 0)
+               && near(p.shadowOpacity, 0) && near(p.blurRadius, 10)
+               && near4(p.blurOpacity, 1, 1, 1, 1) && near4(p.blurDistance, 0, 0, 0, 0),
+               @"sidebar dark inactive x 200", dump(p));
+        p = gg27_recipe_params(GG_R_SIDEBAR, false, true, 0.5f, 48);
+        expect(near(p.faceBlack, 0.4f) && near(p.faceWhite, 1.03f) && near(p.faceSat, 1.2f) && near4(p.faceFill, 1, 1, 1, 0.2f)
+               && near(p.bleedAmount, 0) && p.bleedHeight >= 1e-6f && near(p.bleedOpacity, 0)
+               && near(p.outerAmount, 0) && p.outerHeight >= 1e-6f && near(p.blurRadius, 5)
+               && near4(p.blurOpacity, 1, 1, 1, 1) && near4(p.blurDistance, 0, 0, 0, 0),
+               @"sidebar light inactive x 48", dump(p));
+        p = gg27_recipe_params(GG_R_SIDEBAR, false, true, 0.5f, 200);
+        expect(near(p.faceBlack, 0.4f) && near(p.faceWhite, 1.03f) && near(p.faceSat, 1.2f) && near4(p.faceFill, 1, 1, 1, 0.2f)
+               && near(p.bleedAmount, 0) && p.bleedHeight >= 1e-6f && near(p.bleedOpacity, 0.5f)
+               && near(p.blurRadius, 10),
+               @"sidebar light inactive x 200", dump(p));
         p = gg27_recipe_params(GG_R_REGULAR, false, false, 0.5f, 0);
         expect(p.innerHeight >= 1e-6f && p.outerHeight >= 1e-6f, @"x 0: height clamped >= 1e-6", dump(p));
 

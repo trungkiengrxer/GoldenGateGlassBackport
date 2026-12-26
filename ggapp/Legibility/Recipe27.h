@@ -29,7 +29,9 @@ typedef struct {
 
 /// 27 glass recipe: dark = dark appearance, inactive = inactive window, a = slider (0..1, 0.5 neutral),
 /// x = glass short side (points, Environment.dimensions). Inactive only changes the Spec level for regular and menu; popover
-/// inactive only changes the Parameters level (27-only group, handled by the shader).
+/// inactive only changes the Parameters level (27-only group, handled by the shader); sidebar inactive applies
+/// ApplyLegacySubvariant (0x195e7b764: outer/bleed amount 0, uniform blur 48..120 -> 5..10) plus
+/// SidebarRecipe.InactiveFaceEffect (0x195f2d594: keeps sidebar face).
 GG27Params gg27_recipe_params(int recipe, bool dark, bool inactive, float a, float x);
 /// Subdued (ApplyLegacySubvariant -> 0x195e79e30, CA level part): blur x2, refraction opacity x0.7, edge bleed opacity x0.5,
 /// shadow opacity/radius x0.6, light white -0.07, dark black -0.05 (highlight x0.4 is handled by the shader).

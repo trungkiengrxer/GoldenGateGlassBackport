@@ -1196,11 +1196,14 @@ static void gg27_params(GlassBackgroundUniforms g, float xsAuto, bool bleed, int
     if (chiclet) variant = 1;
     bool clearV = variant == 1, sidebar = variant == 2, menu = variant == 3, dock = variant == 4, cc = variant == 5;
     bool regLike = variant == 0 || menu, clearFam = clearV || dock || cc;
-    // Inactive: only regular and menu change at the Spec layer; sidebars look active (highlight, ring, dark rim are
-    // already off); clear and Dock have no inactive schema.
+    // Inactive: only regular and menu change at the Spec layer; clear and Dock have no inactive schema.
+    // Sidebar inactive applies ApplyLegacySubvariant (0x195e7b764) at the Parameters layer (outer refraction and edge
+    // bleed amount/height 0, uniform blur 48..120 -> 5..10), then InactiveFaceEffect (0x195f2d594) restores the face.
     // inactP: the Parameters layer (InactiveHighlights, InactiveDarkSpecular) includes popovers; inact: the Spec layer, without popovers.
     bool inactP = FC(kInactive, inact0) && regLike;
     bool inact = inactP && !popover;
+    bool sideInact = sidebar && FC(kInactive, inact0);
+    bool uniformBlur = inact || sideInact;
     // 27 parameters depend on x = glass short side (Environment.dimensions, points) and pl = environment.pixelLength.
     // Simplification: treats SDF units as points like the harness; if WindowServer sends pixels, divide by scale first.
     float xs = FC(kGlassSize, gg27_size(g, xsAuto));
@@ -1215,21 +1218,24 @@ static void gg27_params(GlassBackgroundUniforms g, float xsAuto, bool bleed, int
     v.inner_refraction_amount = cc ? fmax(-2.0 * xs, -80.0) : fmax((dock ? -0.18 : clearV ? -0.65 : -0.5) * xs, -60.0);
     v.inner_refraction_inv_height = 1 / fmax(popover ? 5.0 : cc ? clamp(0.225 * xs, 0.0, 25.0)
                                                 : clamp((dock ? 0.08 : clearV ? 0.36 : 0.25) * xs, 0.0, 20.0), 1e-6);
-    v.outer_refraction_amount = cc ? 0.0714 * xs : fmax((dock ? 0.42 : 0.25) * xs, 16.0);
-    v.outer_refraction_inv_height = 1 / (cc ? fmax(0.0357 * xs, 1e-6) : fmax((dock ? 0.13 : 0.2) * xs, 16.0));
+    v.outer_refraction_amount = sideInact ? 0.0 : cc ? 0.0714 * xs : fmax((dock ? 0.42 : 0.25) * xs, 16.0);
+    v.outer_refraction_inv_height = 1 / (sideInact ? 16.0 : cc ? fmax(0.0357 * xs, 1e-6) : fmax((dock ? 0.13 : 0.2) * xs, 16.0));
     v.refraction_threshold0 = g.refraction_threshold0; v.refraction_threshold1 = g.refraction_threshold1;
     // Blur: regular/sidebar clampedLinear(64..160 -> 0..4) (Spec = CA); clear constant 0.75, slider < 0.5
     // multiplies by 2a (ClearDiffusionAmount). Distances (-0.5x, -1, 0, 0), opacities (1, .5, .5, 1).
-    // Inactive: FixedBlur(2, 4) for regular, MenuRecipe.Inactive 6..12 for menus (same 64..160 input).
+    // Inactive: FixedBlur(2, 4) for regular, MenuRecipe.Inactive 6..12 for menus (same 64..160 input),
+    // ApplyLegacySubvariant 48..120 -> 5..10 for sidebars.
     // Simplification: assumes frost = automatic; with frost reduced/none, inactive sets blur 1.0.
     // Dock: constant(1.5) then ClearDiffusionAmount like clear.
     float clearBlur = (cc ? 4.0 : dock ? 1.5 : 0.75) * (slid && diffusion < 0.5 ? 2 * diffusion : 1.0);
     float2 blurOut = inact ? (menu ? float2(6, 12) : float2(2, 4)) : float2(0, 4);
-    v.blur_radius = FC(kBlurRadius, kTex * (clearFam ? clearBlur : clamped_linear(xs, 64, 160, blurOut.x, blurOut.y)));
-    // Edge bleed: opacity by size, height = amount = 0.35x, blur 0.35x (at most 160, the shader uses half).
+    v.blur_radius = FC(kBlurRadius, kTex * (clearFam ? clearBlur
+                                            : sideInact ? clamped_linear(xs, 48, 120, 5, 10)
+                                            : clamped_linear(xs, 64, 160, blurOut.x, blurOut.y)));
+    // Edge bleed: opacity by size, height = amount = 0.35x (0 / finite 16 when sidebar inactive), blur 0.35x (at most 160, the shader uses half).
     float bleedH = 0.35 * xs;
     v.edge_bleed_blur_radius = kTex * 0.5 * fmin(bleedH, 160.0);
-    v.edge_bleed_amount = bleedH; v.edge_bleed_inv_height = 1 / fmax(bleedH, 1e-6);
+    v.edge_bleed_amount = sideInact ? 0.0 : bleedH; v.edge_bleed_inv_height = 1 / fmax(sideInact ? 16.0 : bleedH, 1e-6);
     v.shadow_amount = 0; v.shadow_inv_height = g.shadow_inv_height; v.shadow_offset = g.shadow_offset;
     v.shadow_blur_radius = g.shadow_blur_radius; v.shadow_inv_radius = 1 / clamped_linear(xs, 64, 160, 4, 24);
     // Face color matrix rebuilt from 27's original values (26's face_cm is discarded).
@@ -1262,10 +1268,10 @@ static void gg27_params(GlassBackgroundUniforms g, float xsAuto, bool bleed, int
     v.shadow_contribution = g.shadow_contribution; v.shadow_face_opacity = g.shadow_face_opacity;
     // Inactive: opacities (1,1,1,1), distances 0 (uniform blur).
     // Control Center: opacities (1, 0.1, 0.5, 1), distances fixed(-100), fixed(-1), 0, 0.
-    v.blur_alpha0 = 1; v.blur_alpha1 = inact ? 1.0 : cc ? 0.1 : 0.5; v.blur_alpha2 = inact ? 1.0 : 0.5; v.blur_alpha3 = 1;
+    v.blur_alpha0 = 1; v.blur_alpha1 = uniformBlur ? 1.0 : cc ? 0.1 : 0.5; v.blur_alpha2 = uniformBlur ? 1.0 : 0.5; v.blur_alpha3 = 1;
     // Explicit float constants: "inact ? 0 : -1" (both sides int) with a runtime inact was compiled by Metal to +1
     // (caught by test_gg27_params in classify.swift: the automatic path had the opposite sign from forced).
-    v.blur_dist0 = inact ? 0.0 : cc ? -100.0 : -0.5 * xs; v.blur_dist1 = inact ? 0.0 : -1.0; v.blur_dist2 = 0; v.blur_dist3 = 0;
+    v.blur_dist0 = uniformBlur ? 0.0 : cc ? -100.0 : -0.5 * xs; v.blur_dist1 = uniformBlur ? 0.0 : -1.0; v.blur_dist2 = 0; v.blur_dist3 = 0;
     v.edge_bleed_dist0 = g.edge_bleed_dist0; v.edge_bleed_dist1 = g.edge_bleed_dist1;
     v.edge_bleed_opacity = (clearFam || inact || !bleed) ? 0 : clamped_linear(xs, 64, 160, 0, dark ? 0.8 : 0.5);
     v.face_opacity = 1;

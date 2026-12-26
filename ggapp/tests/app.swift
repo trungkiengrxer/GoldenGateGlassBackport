@@ -1024,7 +1024,51 @@ func runRecipes() {
                     expect(wi.ok && wi.recipe == 7 && wi.dark == faceDark && dark(wv) != faceDark,
                            "NotificationCenter: widget recipe 7, light/dark from the face, not the view (\(wi.code), recipe \(wi.recipe), dark \(wi.dark), view dark \(dark(wv)))")
                     unsetenv("GG_HOST_NC")
-                    print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed"); exit(bad == 0 ? 0 : 1)
+                    // Non-key dark edge sidebar (_variant 17, 200x400): ApplyLegacySubvariant zeroes outer/bleed amounts and
+                    // sets uniform blur 5..10; InactiveFaceEffect keeps dark sidebar face; marginWidth stays 0 (and resets
+                    // back to 0 when resigning key); scale comes from Spec-level blur 4, not inactive blur 10.
+                    let ws = NSWindow(contentRect: NSRect(x: 940, y: 200, width: 240, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+                    ws.appearance = NSAppearance(named: .darkAqua)
+                    let sg = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 200, height: 400))
+                    sg.setValue(17, forKey: "_variant")
+                    ws.contentView!.addSubview(sg)
+                    ws.orderFront(nil)
+                    after(0.8) {
+                        let sl = glass(sg)
+                        guard let l = sl.first else {
+                            expect(false, "non-key dark sidebar: glassBackground layer present")
+                            print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed"); exit(bad == 0 ? 0 : 1)
+                        }
+                        func nv(_ k: String) -> Double { (l.value(forKeyPath: "filters.glassBackground.\(k)") as? NSNumber)?.doubleValue ?? .nan }
+                        let si = info(l)
+                        let margin0 = (l.value(forKey: "marginWidth") as? NSNumber)?.doubleValue ?? .nan
+                        let scale = (l.value(forKey: "scale") as? NSNumber)?.doubleValue ?? .nan
+                        let tint = min(max((NSDictionary(contentsOfFile: ProcessInfo.processInfo.environment["GG_PREFS"] ?? "")?["NSGlassTintAmount"] as? NSNumber)?.doubleValue ?? 0.5, 0), 1)
+                        let wt = tint < 0.5 ? min(max(2 * tint, 0), 1) : min(max(2 * (tint - 0.5), 0), 1)
+                        let bf = abs(tint - 0.5) < 3.4526698e-4 ? 0.5 : (tint < 0.5 ? 0.25 * (1 - wt) + 0.5 * wt : 0.5 * (1 - wt) + wt)
+                        let pl = 1.0 / max(Double(l.contentsScale), 1.0)
+                        let bks = pl <= 1.0 / 3.0 ? [0.125, 0.25, 1.0 / 3.0, 0.5] : [0.125, 0.25, 0.5]
+                        let wantScale = bks.first(where: { s in (bf * exp(-9.869605 / 4.0 * 64.0 * s * s) + (1 - bf) * exp(-9.869605 / 4.0 * 16.0 * s * s)) <= 0.05 }) ?? 0.5
+                        let okS = si.ok && si.recipe == 2 && si.inactive && si.dark
+                            && nv("inputBleedAmount") == 0 && nv("inputOuterRefractionAmount") == 0 && nv("inputRefractionOpacity") == 0
+                            && abs(nv("inputBleedOpacity") - 0.8) < 1e-3
+                            && abs(nv("inputBlurRadius") - 10) < 1e-3 && nv("inputBlurOpacity1") == 1 && nv("inputBlurDistance0") == 0
+                            && abs(nv("inputFaceColorMatrixBlack") - 0.1) < 1e-3 && abs(nv("inputFaceColorMatrixWhite") - 0.5) < 1e-3
+                            && abs(nv("inputFaceColorMatrixSaturation") - 0.6) < 1e-3
+                            && margin0 == 0 && abs(scale - wantScale) < 1e-3
+                        expect(okS, "non-key dark sidebar: recipe 2 inactive, outer/bleedAmt/margin 0, bleedOp 0.8, uniform blur 10, scale \(wantScale) (tint \(tint)) "
+                               + "(code \(si.code) r \(si.recipe) inact \(si.inactive) dark \(si.dark) bleedAmt \(nv("inputBleedAmount")) "
+                               + "outer \(nv("inputOuterRefractionAmount")) refr \(nv("inputRefractionOpacity")) bleedOp \(nv("inputBleedOpacity")) "
+                               + "blur \(nv("inputBlurRadius")) op1 \(nv("inputBlurOpacity1")) d0 \(nv("inputBlurDistance0")) "
+                               + "face \(nv("inputFaceColorMatrixBlack"))/\(nv("inputFaceColorMatrixWhite"))/\(nv("inputFaceColorMatrixSaturation")) "
+                               + "margin \(margin0) scale \(scale))")
+                        l.setValue(50.75, forKey: "marginWidth")
+                        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: ws)
+                        let marginAfter = (l.value(forKey: "marginWidth") as? NSNumber)?.doubleValue ?? .nan
+                        expect(marginAfter == 0, "inactive sidebar resignKey resets marginWidth to 0 (got \(marginAfter))")
+                        ws.close()
+                        print(bad == 0 ? "TOTAL: all passed" : "TOTAL: some failed"); exit(bad == 0 ? 0 : 1)
+                    }
                 }
             }
         }

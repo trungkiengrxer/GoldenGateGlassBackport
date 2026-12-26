@@ -306,6 +306,8 @@ let appCases = [
     AppCase(name: "popover inactive light", r: 6, inact: true, dark: false, a: 0.5, face: regLight),
     AppCase(name: "menu inactive dark", r: 3, inact: true, dark: true, a: 0.5, face: regLight),
     AppCase(name: "sidebar dark", r: 2, inact: false, dark: true, a: 0.5, face: regLight),
+    AppCase(name: "sidebar inactive dark", r: 2, inact: true, dark: true, a: 0.5, face: regLight),
+    AppCase(name: "sidebar inactive light", r: 2, inact: true, dark: false, a: 0.5, face: regLight),
     AppCase(name: "clear a 1", r: 1, inact: false, dark: false, a: 1, face: regLight),
     AppCase(name: "Dock dark", r: 4, inact: false, dark: true, a: 0.5, face: regLight),
     AppCase(name: "Control Center", r: 5, inact: false, dark: false, a: 0.5, face: regLight),
@@ -410,6 +412,28 @@ do {
     if !ok3 { failed += 1 }; appCount += 1
     print("\(ok3 ? "OK " : "FAIL") dark notification card x 60 computed as x 166 (max luma 0.35), regular / button x 24 use the real x (0.6)"
           + (ok3 ? "" : " (card \(card), regular \(reg60), button \(btn))"))
+    // Inactive sidebar (recipe 2, x = 200): ApplyLegacySubvariant (0x195e7b764) zeroes outer refraction and edge bleed
+    // amount/height and sets uniform blur 48..120 -> 5..10 (at tpp 0.25: 1.6 * 0.25 * 10 = 4.0), while
+    // SidebarRecipe.InactiveFaceEffect (0x195f2d594) keeps the sidebar face and bleed opacity stays active.
+    for (dk, wantBleedOp) in [(true, Float(0.8)), (false, Float(0.5))] {
+        let fc = MTLFunctionConstantValues(); var vr: Int32 = 2, d = dk, ia = true
+        fc.setConstantValue(&vr, type: .int, index: 38); fc.setConstantValue(&d, type: .bool, index: 3); fc.setConstantValue(&ia, type: .bool, index: 4)
+        let out = runX(withCode(marked(regLight), legacy), 200, fc)
+        let f = out.count == 364 ? floats(Array(out[0..<320])) : [], hl = out.count == 364 ? floats(Array(out[348..<364])) : []
+        let ok = f.count == 80 && hl.count == 4
+            && f[24 / 4] == 0                    // outer_refraction_amount
+            && f[48 / 4] == 0                    // edge_bleed_amount
+            && close(f[200 / 4], wantBleedOp)    // edge_bleed_opacity
+            && close(f[40 / 4], 4.0)             // blur_radius = 1.6 * 0.25 * 10
+            && close(f[164 / 4], 1.0)            // blur_alpha1
+            && f[176 / 4] == 0                   // blur_dist0
+            && f[256 / 4] == 0                   // ring_shadow_opacity
+            && f[288 / 4] == 0                   // key_fill_highlight_color_bias
+            && hl[3] < 0                         // highlight off
+        if !ok { failed += 1 }; appCount += 1
+        print("\(ok ? "OK " : "FAIL") sidebar inactive \(dk ? "dark" : "light") x 200 (forced): outer 0, bleedAmt 0, bleedOp \(wantBleedOp), uniform blur 4.0"
+              + (ok || f.isEmpty ? "" : " (outer \(f[6]) bleedAmt \(f[12]) bleedOp \(f[50]) blur \(f[10]) a1 \(f[41]) d0 \(f[44]) ring \(f[64]) bias \(f[72]) hl \(hl))"))
+    }
 }
 // Subdued (0x195e79e30) multiplies the key/fill highlight intensity by 0.4 (0x195e7a330, 0x195e7a954; measured on 26.6:
 // keyColor/fillColor alpha 1 -> 0.4). Only recipes 7, 8 carry the subdued bit; for other recipes that bit means inactive

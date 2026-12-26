@@ -82,21 +82,28 @@ GG27Params gg27_recipe_params(int recipe, bool dark, bool inactive, float a, flo
          cc = recipe == GG_R_CC, popover = recipe == GG_R_POPOVER;
     bool regLike = recipe == GG_R_REGULAR || menu || popover, clearFam = clear || dock || cc;
     // Spec level inactive: RegularRecipe.Inactive, MenuRecipe.Inactive. Popover only changes the Parameters level (shader).
+    // Sidebar inactive: ApplyLegacySubvariant (0x195e7b764) zeroes outer refraction and edge bleed amount/height and sets
+    // uniform blur 48..120 -> 5..10; SidebarRecipe.InactiveFaceEffect (0x195f2d594) restores the sidebar face.
     bool inact = inactive && (recipe == GG_R_REGULAR || menu);
+    bool sideInact = inactive && sidebar;
+    bool uniformBlur = inact || sideInact;
     bool slid = fabsf(a - 0.5f) >= kNeutral;
 
     p.innerAmount = cc ? fmaxf(-2 * x, -80) : fmaxf((dock ? -0.18f : clear ? -0.65f : -0.5f) * x, -60);
     p.innerHeight = popover ? 5 : cc ? clampf(0.225f * x, 0, 25) : clampf((dock ? 0.08f : clear ? 0.36f : 0.25f) * x, 0, 20);
     p.outerAmount = cc ? 0.0714f * x : fmaxf((dock ? 0.42f : 0.25f) * x, 16);
     p.outerHeight = cc ? 0.0357f * x : fmaxf((dock ? 0.13f : 0.2f) * x, 16);
-    if (inact) { p.outerAmount = 0; p.outerHeight = 16; }   // DisableOuterRefaction (height kept finite, amount 0)
+    if (inact || sideInact) { p.outerAmount = 0; p.outerHeight = 16; }   // DisableOuterRefaction / ApplyLegacySubvariant (finite height)
     p.innerHeight = fmaxf(p.innerHeight, 1e-6f); p.outerHeight = fmaxf(p.outerHeight, 1e-6f);
     p.refractionOpacity = cc ? 0.1525f : dock ? 0.2f : (regLike && !inact) ? 0.6f : 0;
 
     float clearBlur = (cc ? 4.0f : dock ? 1.5f : 0.75f) * (slid && a < 0.5f ? 2 * a : 1);
-    p.blurRadius = clearFam ? clearBlur : inact ? lin(x, 64, 160, menu ? 6 : 2, menu ? 12 : 4) : lin(x, 64, 160, 0, 4);
-    float op[4] = {1, inact ? 1 : cc ? 0.1f : 0.5f, inact ? 1 : 0.5f, 1};
-    float di[4] = {inact ? 0 : cc ? -100 : -0.5f * x, inact ? 0 : -1, 0, 0};
+    p.blurRadius = clearFam ? clearBlur
+                 : sideInact ? lin(x, 48, 120, 5, 10)
+                 : inact ? lin(x, 64, 160, menu ? 6 : 2, menu ? 12 : 4)
+                 : lin(x, 64, 160, 0, 4);
+    float op[4] = {1, uniformBlur ? 1 : cc ? 0.1f : 0.5f, uniformBlur ? 1 : 0.5f, 1};
+    float di[4] = {uniformBlur ? 0 : cc ? -100 : -0.5f * x, uniformBlur ? 0 : -1, 0, 0};
     for (int i = 0; i < 4; i++) { p.blurOpacity[i] = op[i]; p.blurDistance[i] = di[i]; }
 
     float b, w, s, f[4] = {0, 0, 0, 0};
@@ -121,7 +128,8 @@ GG27Params gg27_recipe_params(int recipe, bool dark, bool inactive, float a, flo
     if (sidebar) { p.bleedBlack = dark ? 0.1f : 0.75f; p.bleedWhite = dark ? 0.5f : 0.9f; p.bleedSat = 1.5f; }
     else if (dark) { p.bleedBlack = 0.125f; p.bleedWhite = 0.5f; p.bleedSat = 1; }
     else { p.bleedBlack = 0.9f; p.bleedWhite = 1; p.bleedSat = 1.2f; }
-    p.bleedAmount = p.bleedHeight = 0.35f * x;
+    p.bleedAmount = sideInact ? 0 : 0.35f * x;
+    p.bleedHeight = sideInact ? 16 : 0.35f * x;   // finite height avoids 1/0 in QuartzCore 26.6
     p.bleedOpacity = (clearFam || inact) ? 0 : lin(x, 64, 160, 0, dark ? 0.8f : 0.5f);
     p.shadowOpacity = (regLike && !inact) ? lin(x, 64, 160, 0.04f, dark ? 0.6f : 0.4f) : 0;
     p.shadowRadius = lin(x, 64, 160, 4, 24);

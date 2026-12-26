@@ -182,7 +182,7 @@ static BOOL ggResolve(CALayer *l, GGFace face, GGState *out) {
                         && !((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("_hasActiveAppearance"));
     if (viewRecipe >= 0) {
         out->recipe = viewRecipe; out->dark = viewDark;
-        out->inactive = viewRecipe == GG_R_POPOVER && windowInactive;   // the 27 sidebar has no Spec level inactive
+        out->inactive = (viewRecipe == GG_R_POPOVER || viewRecipe == GG_R_SIDEBAR) && windowInactive;
         return YES;
     }
     if (out->entry && window) {   // RegularEntryFieldRecipe builds on RegularBase: active/inactive per window like regular
@@ -243,8 +243,9 @@ static NSDictionary *ggValues(GG27Params p, int32_t code) {
     return d;
 }
 
-/// Pseudo key in the plan: CABackdropLayer.scale (not a filter key).
+/// Pseudo keys in the plan: CABackdropLayer.scale and marginWidth (not filter keys).
 static NSString *const kScaleKey = @"GGBackdropScale";
+static NSString *const kMarginKey = @"GGBackdropMargin";
 
 static float ggShortSide(CALayer *l) { CGSize s = l.bounds.size; return (float)fmin(s.width, s.height); }
 
@@ -331,9 +332,10 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
     }
     if (s.recipe == GG_R_CHICLET && face.boost && !s.dark && !s.inactive) p.faceWhite = 1;   // flag 0x42000 (Modifier 0x195efe6f0)
     float pl = 1 / (float)fmax(l.contentsScale, 1);
-    // RegularBase perceptualBuckets, from the resolved Spec: before subdued (Parameters level) and before the entry field
-    // DisableBlur below, whose own backdropScale closure is not traced [?].
-    float scale = gg27_perceptual_scale(s.recipe, &p, a, pl);
+    // RegularBase perceptualBuckets, from the resolved Spec: before subdued (Parameters level), before sidebar
+    // ApplyLegacySubvariant (Parameters level), and before the entry field DisableBlur below.
+    GG27Params sp = (s.recipe == GG_R_SIDEBAR && s.inactive) ? gg27_recipe_params(s.recipe, s.dark, false, a, x) : p;
+    float scale = gg27_perceptual_scale(s.recipe, &sp, a, pl);
     if (nc && face.subdued) gg27_subdued(&p, s.dark);
     // Like the shader's guessing path: enable the shadow only when 26.6 has one for this glass. Panels/menus (the window
     // draws the shadow) have 0 on 26.6; QuartzCore does not grow the drawing bounds for the recipe shadow, so the shadow is
@@ -359,26 +361,29 @@ static NSDictionary *ggPlan(id f, CALayer *l, GGFace face, float a) {
         float fillOp = a > 0.5f ? 2 * (a - 0.5f) : 0;
         scale = gg27_backdrop_scale(p.blurRadius, p.faceFill[3], fillOp, pl);
     }
-    if (scale > 0) {
+    if (scale > 0 || (s.recipe == GG_R_SIDEBAR && s.inactive)) {
         NSMutableDictionary *m = [v mutableCopy];
-        m[kScaleKey] = @(scale);
+        if (scale > 0) m[kScaleKey] = @(scale);
+        if (s.recipe == GG_R_SIDEBAR && s.inactive) m[kMarginKey] = @0;
         v = m;
     }
     return v;
 }
 
-/// Applies the plan to filter f of layer l (pseudo key kScaleKey becomes CABackdropLayer.scale).
+/// Applies the plan to filter f of layer l (pseudo keys kScaleKey/kMarginKey become CABackdropLayer properties).
 static void ggApplyPlan(NSDictionary *v, id f, CALayer *l, NSString *keyPathPrefix) {
     [v enumerateKeysAndObjectsUsingBlock:^(NSString *k, id obj, BOOL *stop) {
         if ([k isEqual:kScaleKey]) [l setValue:obj forKey:@"scale"];
+        else if ([k isEqual:kMarginKey]) { if ([l respondsToSelector:NSSelectorFromString(@"marginWidth")]) [l setValue:obj forKey:@"marginWidth"]; }
         else if (keyPathPrefix) [l setValue:obj forKeyPath:[keyPathPrefix stringByAppendingString:k]];
         else [f setValue:obj forKey:k];
     }];
     // 26.6 SwiftUI sizes CABackdropLayer.marginWidth to its own outer refraction (0.2 x; 9.6 on a notification card). The
     // backdrop is captured and drawn only within bounds + margin, so a larger 27 outer refraction (41.5 on a card) clips the
-    // card shadow into a square-edged halo. Grow the margin to the written outer refraction, never shrink it.
+    // card shadow into a square-edged halo. Grow the margin to the written outer refraction, never shrink it (except when
+    // kMarginKey explicitly resets marginWidth to 0 for inactive sidebars).
     double outer = [v[@"inputOuterRefractionAmount"] doubleValue];
-    if ([l respondsToSelector:NSSelectorFromString(@"marginWidth")] && [[l valueForKey:@"marginWidth"] doubleValue] < outer)
+    if (!v[kMarginKey] && [l respondsToSelector:NSSelectorFromString(@"marginWidth")] && [[l valueForKey:@"marginWidth"] doubleValue] < outer)
         [l setValue:@(outer) forKey:@"marginWidth"];
 }
 
