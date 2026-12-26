@@ -150,6 +150,9 @@ fresh; defaults write $root/gp AppleShowScrollBars Always
 run GG_GLOBAL_PREFS=$root/gp.plist HOST_DOCK=dark >/dev/null 2>&1
 grep -q "bind GGLive" $root/ggglass.log 2>/dev/null && print "OK  appearance flag: bound with the glass pipeline" || { print "FAIL appearance flag: not bound"; fail=1; }
 grep -q "appearance changed: dark (from Dock)" $root/ggglass.log 2>/dev/null && print "OK  appearance flag: follows the Dock face" || { print "FAIL appearance flag: does not follow the Dock face"; fail=1; }
+# Recipe hint (buffer 29): computed from the face in the uniforms, at the right offset for the variant (Dock dark = recipe 10).
+grep -q "recipe hint 10 (sdf)" $root/ggglass.log 2>/dev/null && print "OK  recipe hint: follows the face in the uniforms" || { print "FAIL recipe hint: Dock face not recognized"; fail=1; }
+clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -framework Metal -o $build/classify $here/classify.m && $build/classify $src || fail=1
 # Initial appearance is light via a dedicated file (the machine's real appearance is not read: in Auto mode it is Dark at night).
 fresh; defaults write $root/gp AppleShowScrollBars Always
 run GG_GLOBAL_PREFS=$root/gp.plist HOST_DOCK=light >/dev/null 2>&1

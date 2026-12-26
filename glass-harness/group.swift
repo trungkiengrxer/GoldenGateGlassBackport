@@ -321,7 +321,7 @@ func drawIcons(_ img: CGImage) -> CGImage {
 
 func render(_ pipeline: MTLRenderPipelineState, full: CGImage, quarter: MTLTexture, uniforms: [UInt8] = uniforms,
             highlight: [Float]? = nil, sdf: MTLTexture? = nil, verts: MTLBuffer = quad, appearance: UInt32? = nil,
-            liveTint: Float = 0.5) -> CGImage {
+            liveTint: Float = 0.5, hint: [UInt8]? = nil) -> CGImage {
     let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: PW, height: PH, mipmapped: false)
     d.usage = [.renderTarget]; d.storageMode = .managed
     let target = device.makeTexture(descriptor: d)!
@@ -344,6 +344,7 @@ func render(_ pipeline: MTLRenderPipelineState, full: CGImage, quarter: MTLTextu
         var live: (UInt32, Float) = (appearance, liveTint)
         e.setFragmentBytes(&live, length: 8, index: 28)
     }
+    if let hint { e.setFragmentBytes(hint, length: hint.count, index: 29) }   // GGHint, also from the dylib
     e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     e.endEncoding()
     if let highlight {   // 27's highlight layer reads the glass result as its backdrop
@@ -813,7 +814,7 @@ do {
     /// unit: distance units per texel (QuartzCore: ~1; otherwise geometric texels/point no longer equal units/point, as
     /// with the Settings toolbar button that still lost its ring on 3 edges after the texel -> point fix).
     func texRender(_ u: [UInt8], extraRight: Float = 0, band: Float = 0, path: MTLRenderPipelineState? = nil,
-                   res: Float = Float(S), unit: Float = 1, margin: Float = 24, copies: Int = 1) -> CGImage {
+                   res: Float = Float(S), unit: Float = 1, margin: Float = 24, copies: Int = 1, hint: [UInt8]? = nil) -> CGImage {
         /// copies > 1: the shape repeats down the texture (neighbors in the atlas, 2 x margin apart); only the first is on screen.
         let cell = (halfSize + margin) * 2
         let bmin = center - halfSize - margin, bsize = cell * SIMD2<Float>(1, Float(copies)) + SIMD2<Float>(extraRight, 0)
@@ -842,12 +843,54 @@ do {
         _ = withUnsafeMutableBytes(of: &so) { tu.copyBytes(to: $0, from: 64..<72) }
         so = SIMD2(so.x / bsize.x, -so.y / bsize.y)
         withUnsafeBytes(of: so) { tu.replaceSubrange(64..<72, with: $0) }
-        return render(path ?? texPath, full: full, quarter: quarter, uniforms: tu, sdf: sdfTex, verts: texQuad)
+        return render(path ?? texPath, full: full, quarter: quarter, uniforms: tu, sdf: sdfTex, verts: texQuad, hint: hint)
     }
     let sdfImg = render(sdfPath, full: full, quarter: quarter), texImg = texRender(uniforms)
     let d = maxDiff(sdfImg, texImg)
     print("texture variant vs SDF variant (same glass, regular light): max \(d)/255 -> \(d <= 4 ? "OK" : "FAIL")")
     if d > 4 { diffReport(texImg, sdfImg); exit(1) }
+    // Recipe hint (constant 51, GGHint at buffer 29, bound by the dylib so the shader does not scan the recipes per pixel):
+    // same image as without it, also when the hint is stale (made from another face) or the edge bleed amount, which gives
+    // resting glass in the texture variant its short side, is still animating. A wrong recipe with a matching face must
+    // show, which proves the hint is read.
+    do {
+        var on = true; fc.setConstantValue(&on, type: .bool, index: 51)
+        let sdfHint = pso(try! ourLib.makeFunction(name: "gg27_glass_background_sdf_lpf", constantValues: fc))
+        let texHint = pso(try! ourLib.makeFunction(name: "gg27_glass_background_lpf", constantValues: fc), vertex: "harness_tex_vert")
+        func hint(_ sig: Int32, _ t: Float, of u: [UInt8]) -> [UInt8] {
+            withUnsafeBytes(of: sig, Array.init) + withUnsafeBytes(of: t, Array.init) + u[48 + 40..<48 + 44] + [0, 0, 0, 0] + u[48 + 80..<48 + 104]
+        }
+        func glass(_ face: [[Float]], t: Float = 1, bleed: Float = 0.35 * 36, outer: Float = 0) -> [UInt8] {
+            var u = makeUniforms(face: face.enumerated().map { i, row in row.enumerated().map { j, m in (i == j ? 1 : 0) * (1 - t) + m * t } })
+            withUnsafeBytes(of: bleed) { u.replaceSubrange(48 + 48..<48 + 52, with: $0) }
+            withUnsafeBytes(of: outer * t) { u.replaceSubrange(48 + 24..<48 + 28, with: $0) }; return u
+        }
+        let regular = faceRows(black: 0.5, white: 1.03, sat: 1, fill: [1, 1, 1, 0.4]), cc = faceRows(black: 0.125, white: 0.8, sat: 1.3, fill: [0, 0, 0, 0])
+        let odd = faceRows(black: 0.63, white: 0.9, sat: 0.7, fill: [1, 1, 1, 0.15]), other = glass(cc)
+        let cases: [(String, [UInt8], [UInt8])] = [
+            ("regular", glass(regular), hint(4, 1, of: glass(regular))),
+            ("regular animating, bleed amount runs with t", glass(regular, t: 0.4, bleed: 0.14 * 36), hint(32 + 4, 0.4, of: glass(regular, t: 0.4))),
+            ("Control Center, no edge bleed", glass(cc, bleed: 0), hint(14, 1, of: glass(cc))),
+            ("Control Center animating, t 0.4", glass(cc, t: 0.4), hint(32 + 14, 0.4, of: glass(cc, t: 0.4))),
+            ("Control Center, size from outer refraction", glass(cc, bleed: 0, outer: 0.0714 * 36), hint(14, 1, of: glass(cc))),
+            ("Control Center animating, size from outer refraction", glass(cc, t: 0.4, bleed: 0, outer: 0.0714 * 36), hint(32 + 14, 0.4, of: glass(cc, t: 0.4))),
+            ("adaptive", glass(odd), hint(-1, 1, of: glass(odd))),
+            ("stale hint", glass(regular), hint(14, 1, of: other)),
+        ]
+        for (name, u, h) in cases {
+            let ds = maxDiff(render(sdfPath, full: full, quarter: quarter, uniforms: u), render(sdfHint, full: full, quarter: quarter, uniforms: u, hint: h))
+            let dt = maxDiff(texRender(u), texRender(u, path: texHint, hint: h))
+            print("recipe hint, \(name): SDF variant diff \(ds)/255, texture variant \(dt)/255 -> \(ds <= 1 && dt <= 1 ? "OK" : "FAIL")")
+            if ds > 1 || dt > 1 { exit(1) }
+        }
+        let u = glass(regular), dw = maxDiff(render(sdfPath, full: full, quarter: quarter, uniforms: u),
+                                             render(sdfHint, full: full, quarter: quarter, uniforms: u, hint: hint(8, 1, of: u)))
+        print("recipe hint, wrong recipe for the same face shows: diff \(dw)/255 -> \(dw > 8 ? "OK" : "FAIL")")
+        if dw <= 8 { exit(1) }
+        let far = glass(cc, bleed: 0, outer: 0.0714 * 12), dx = maxDiff(texRender(far), texRender(far, path: texHint, hint: hint(14, 1, of: far)))
+        print("recipe hint, Control Center size comes from the outer refraction (wrong size shows): diff \(dx)/255 -> \(dx > 8 ? "OK" : "FAIL")")
+        if dx <= 8 { exit(1) }
+    }
     // Distance units other than texels (2 and 0.5 units per texel): the band near the edge (dark ring, highlight) takes its
     // unit from the SDF's own slope, so it must still match the SDF variant. The interior (estimated short side) shifts by
     // that ratio and is not checked (limitation noted in the shader).

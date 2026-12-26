@@ -29,6 +29,7 @@
 #include "SkyLightTable.h"
 #include "ShaderABI.h"
 #include "EncoderHooks.h"
+#include "Classify.h"
 
 // gRoot: settings and kill-switch (read-only for WindowServer). gState: log and boots.plist. The WindowServer sandbox
 // (/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb) only allows writes to /Library/Logs/WindowServer, /private/tmp
@@ -369,6 +370,7 @@ static id<MTLFunction> ggSpecialize(id<MTLLibrary> lib, NSString *name) {
     if (debugEdge) [fc setConstantValue:&debugEdge type:MTLDataTypeBool atIndex:48];
     BOOL sysDark = atomic_load(&gSysDarkFlag) != 0, useFlag = YES;
     [fc setConstantValue:&useFlag type:MTLDataTypeBool atIndex:47];   // appearance and tint read from buffer 28 (live)
+    [fc setConstantValue:&useFlag type:MTLDataTypeBool atIndex:51];   // recipe hint read from buffer 29 (ggBindHint)
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
     id<MTLFunction> fn = [lib newFunctionWithName:ours constantValues:fc error:&e];
     if (!fn) { ggLog(@"cannot create %@: %@", ours, e.localizedDescription); return nil; }
@@ -631,13 +633,14 @@ static __thread void *tBuffer1;     // MTLBuffer bound at index 1
 // Pipelines using our replacements (to bind the appearance flag). Few (a few dozen per session); read without locking on the draw path.
 // Simplification: at most 128 pipelines; beyond that new pipelines get no flag (the shader reads the encoder's stale buffer 28).
 static void *gOurPSOs[128];
+static BOOL gOurPSOIsSdf[128];   // sdf variant: 48 bytes of SdfFragmentUniforms before the glass uniforms
 static _Atomic int gOurPSOCount;
 static os_unfair_lock gOurPSOLock = OS_UNFAIR_LOCK_INIT;
 
-static BOOL ggIsOurPSO(id pso) {
+static int ggOurPSOIndex(id pso) {
     int n = atomic_load(&gOurPSOCount);
-    for (int i = 0; i < n; i++) if (gOurPSOs[i] == (__bridge void *)pso) return YES;
-    return NO;
+    for (int i = 0; i < n; i++) if (gOurPSOs[i] == (__bridge void *)pso) return i;
+    return -1;
 }
 
 typedef id (*NewPSO)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) GG_RETAINED;
@@ -652,7 +655,10 @@ static id ggNewPSO(id self, SEL sel, MTLRenderPipelineDescriptor *d, NSError **e
     if (pso && [name hasPrefix:@"gg27_"]) {
         os_unfair_lock_lock(&gOurPSOLock);
         int n = atomic_load(&gOurPSOCount);
-        if (n < 128 && !ggIsOurPSO(pso)) { gOurPSOs[n] = (__bridge_retained void *)pso; atomic_store(&gOurPSOCount, n + 1); }
+        if (n < 128 && ggOurPSOIndex(pso) < 0) {
+            gOurPSOs[n] = (__bridge_retained void *)pso; gOurPSOIsSdf[n] = [name containsString:@"_sdf_"];
+            atomic_store(&gOurPSOCount, n + 1);
+        }
         os_unfair_lock_unlock(&gOurPSOLock);
         name = [name substringFromIndex:5];
     }
@@ -764,19 +770,39 @@ static void ggSetFragTex(id self, SEL sel, id tex, NSUInteger index) {
     if (index == 4 && tOurPSOBound && gCaptureOn) { tCapTex = (__bridge void *)tex; ggTryCapture(); }
 }
 
+// Recipe hint (buffer 29): scans the recipe table once per uniform binding instead of once per pixel. Bound with the
+// pipeline too, so buffer 29 is never empty: a hint from earlier uniforms does not match and the shader scans by itself.
+static __thread GGHint tHint = {.sig = -2};
+static __thread BOOL tOurSdf;
+
+static void ggBindHint(id enc, id<MTLBuffer> buf, NSUInteger offset) {
+    const uint8_t *base = buf.contents;
+    NSUInteger glass = offset + (tOurSdf ? 48 : 0);
+    if (!base || glass + 104 > buf.length) return;
+    if (tHint.sig == -2 || memcmp(tHint.face, base + glass + 80, sizeof tHint.face) || memcmp(&tHint.blur, base + glass + 40, 4))
+        tHint = ggClassify(base + glass);   // about 2 us; glass at rest keeps the previous result
+    [(id<MTLRenderCommandEncoder>)enc setFragmentBytes:&tHint length:sizeof tHint atIndex:29];
+    static _Atomic uint64_t seen;   // one log line per distinct result (sig -1..50)
+    uint64_t bit = 1ull << (tHint.sig + 1);
+    if (!(atomic_load(&seen) & bit) && !(atomic_fetch_or(&seen, bit) & bit)) ggLog(@"recipe hint %d (%s) at buffer 29", tHint.sig, tOurSdf ? "sdf" : "texture");
+}
+
 static void ggSetPSO(id self, SEL sel, id pso) {
     if (gDumpUniforms) {
         [gLock lock]; NSString *name = gGlassPipelines[[NSValue valueWithPointer:(__bridge void *)pso]]; [gLock unlock];
         tGlassName = (__bridge void *)name;
     }
     ((void (*)(id, SEL, id))ggEncoderOriginal(self, sel))(self, sel, pso);
-    tOurPSOBound = ggIsOurPSO(pso);
+    int ours = ggOurPSOIndex(pso);
+    tOurPSOBound = ours >= 0;
+    tOurSdf = tOurPSOBound && gOurPSOIsSdf[ours];
     tGenericBound = ggInList(gGenericPSOs, &gGenericPSOCount, (__bridge void *)pso);
     if (gTraceDraws) tCurTag = (__bridge void *)ggTagOf(pso);
     tCapTex = tCapBuf = NULL;
     if (tOurPSOBound) {   // our glass pipeline: bind GGLive {appearance flag, slider amount} for the shader
         struct { uint32_t appearance; float diffusion; } v = {atomic_load(&gSysDarkFlag), ggLiveTint()};
         [(id<MTLRenderCommandEncoder>)self setFragmentBytes:&v length:sizeof v atIndex:28];
+        [(id<MTLRenderCommandEncoder>)self setFragmentBytes:&tHint length:sizeof tHint atIndex:29];
         static dispatch_once_t once;
         dispatch_once(&once, ^{ ggLog(@"bind GGLive (%@, tint %.2f, %lu bytes) at buffer 28 when binding a glass pipeline",
                                       v.appearance ? @"dark" : @"light", v.diffusion, (unsigned long)sizeof v); });
@@ -826,6 +852,7 @@ static void ggSetFragBuffer(id self, SEL sel, id buf, NSUInteger offset, NSUInte
         if (gDumpUniforms) ggDump(offset);
         if (tOurPSOBound) {
             ggWatchDock(buf, offset);
+            ggBindHint(self, buf, offset);
             if (gCaptureOn) { tCapBuf = (__bridge void *)buf; tCapOff = offset; ggTryCapture(); }
         }
     }
@@ -838,6 +865,7 @@ static void ggSetFragBufferOffset(id self, SEL sel, NSUInteger offset, NSUIntege
         if (gDumpUniforms) ggDump(offset);
         if (tOurPSOBound && tBuffer1) {
             ggWatchDock((__bridge id<MTLBuffer>)tBuffer1, offset);
+            ggBindHint(self, (__bridge id<MTLBuffer>)tBuffer1, offset);
             if (gCaptureOn) { tCapBuf = tBuffer1; tCapOff = offset; ggTryCapture(); }
         }
     }

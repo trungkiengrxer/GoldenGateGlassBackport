@@ -1044,6 +1044,18 @@ struct GGLive { uint appearance; float diffusion; };
 #define GG_SYS (kAppearanceBufOn ? int(gg_live.appearance) : -1)
 #define GG_LIVE_TINT (kAppearanceBufOn ? gg_live.diffusion : -1.0f)
 
+// Per-draw recipe hint: scanning kSigs26 for every pixel costs more than drawing the glass, so GGGlass scans once per
+// uniform binding (ggglass/Sources/GGGlass/Classify.h, same table and thresholds) and binds the result at buffer 29.
+// Constant 51 enables it (the harness has no buffer 29 by default). sig: 0..18 exact recipe, 32 + s face interpolated
+// toward recipe s with progress t, -1 no recipe (adaptive), -2 unknown. The hint carries the values it was computed from:
+// if they differ from this draw's uniforms it is ignored and the shader scans by itself, so a stale hint is harmless.
+constant bool  kHintBuf      [[function_constant(51)]];
+constant bool  kHintBufOn = is_function_constant_defined(kHintBuf) && kHintBuf;
+struct GGHint { int sig; float t, blur_radius, pad; half4 face_cm0, face_cm1, face_cm2; };   // 40 bytes
+#define GG_HINT_ARG , constant GGHint& gg_hint [[buffer(29), function_constant(kHintBufOn)]]
+static GGHint gg_no_hint() { GGHint h; h.sig = -2; return h; }
+#define GG_HINT (kHintBufOn ? GGHint(gg_hint) : gg_no_hint())
+
 /// Appearance of adaptive glass (the face carries no light/dark): as in 27, the glass's own appearance that ggapp writes in
 /// the negative code (the view's effectiveAppearance); otherwise the global flag (sys, buffer 28); otherwise (old harness)
 /// constant 46; finally a guess from the face.
@@ -1055,18 +1067,24 @@ static bool gg_adaptive_dark(GlassBackgroundUniforms g, int sys) {
          : dot(float3(g.face_cm0.xyz), float3(0.5)) + float(g.face_cm0.w) < 0.5;
 }
 
-/// sys: appearance flag (-1 none, 0 light, 1 dark).
-static int glass_mode26(GlassBackgroundUniforms g, thread bool& dark, thread bool& inactive, thread float& t, int sys = -1) {
-    t = 1;
+/// sys: appearance flag (-1 none, 0 light, 1 dark). exact: set when the kind is certain (app recipe code or a face equal to
+/// a recipe), not an animation or adaptive glass.
+static int glass_mode26(GlassBackgroundUniforms g, thread bool& dark, thread bool& inactive, thread float& t, int sys,
+                        GGHint hint, thread bool& exact) {
+    t = 1; exact = true;
     // Glass carrying an app recipe code: kind and state are decided by the app (as in 27), not guessed from the face. The
     // face is a 27 face written by the app, so it is not used for animation progress (t = 1). Reserved recipes (9..15) draw
     // as regular. Recipes 7 (widget, ChicletRecipe) and 8 (notification, NotificationCenterRecipe): the code's inactive bit
     // means subdued, not inactive (ggapp/Legibility/Recipe27.h).
     { int r; bool ia; float f, a;
       if (gg_app_code(g.preserve_hue, r, ia, f, a)) { dark = g.preserve_hue < 0; inactive = ia && r < 7; return r <= 8 ? r : 0; } }
-    int s = classify_sig26(g);
+    bool hinted = hint.sig > -2 && hint.blur_radius == g.blur_radius && all(hint.face_cm0 == g.face_cm0)
+               && all(hint.face_cm1 == g.face_cm1) && all(hint.face_cm2 == g.face_cm2);
+    int s = hinted ? (hint.sig < 32 ? hint.sig : -1) : classify_sig26(g);
+    exact = s >= 0;
     if (s < 0) {
-        int si = interp_sig26(g, t);
+        int si;
+        if (hinted) { si = hint.sig - 32; t = hint.t; } else si = interp_sig26(g, t);
         if (si >= 0) {
             bool adaptive = kSigs26[si].variant == -1;
             dark = adaptive ? gg_adaptive_dark(g, sys) : kSigs26[si].dark; inactive = !adaptive && kSigs26[si].inactive;
@@ -1080,6 +1098,19 @@ static int glass_mode26(GlassBackgroundUniforms g, thread bool& dark, thread boo
     if (mode >= 0) { dark = kSigs26[s].dark; inactive = kSigs26[s].inactive; }
     else if (mode == -1) { dark = gg_adaptive_dark(g, sys); inactive = false; }
     return mode;
+}
+static int glass_mode26(GlassBackgroundUniforms g, thread bool& dark, thread bool& inactive, thread float& t, int sys = -1) {
+    bool exact;
+    return glass_mode26(g, dark, inactive, t, sys, gg_no_hint(), exact);
+}
+
+// Test-only kernel (ggglass/tests/classify.m): the full scan in the encoding of GGHint.sig, and t.
+kernel void test_sig_hint(constant GlassBackgroundUniforms* g [[buffer(0)]], device float2* out [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    int s = classify_sig26(g[i]);
+    float t = 1;
+    if (s < 0) { int si = interp_sig26(g[i], t); if (si >= 0) s = 32 + si; else t = 1; }
+    out[i] = float2(s, t);
 }
 
 kernel void test_glass_mode26(constant GlassBackgroundUniforms& g [[buffer(0)]], device int* out [[buffer(1)]],
@@ -1574,12 +1605,12 @@ static float4 gg27_debug_edge(float4 r, float d, float w, bool texPath, float2 p
     return float4(c, 1);
 }
 
-static float4 gg27_entry(VOut in, texture2d<float> tex, GlassBackgroundUniformsSdf u, float edr, bool bleed, int sys = -1,
-                         float live = -1) {
+static float4 gg27_entry(VOut in, texture2d<float> tex, GlassBackgroundUniformsSdf u, float edr, bool bleed, int sys,
+                         float live, GGHint hint) {
     u.glass.preserve_hue = gg_fold_tint(u.glass.preserve_hue, live);
-    bool dark = false, inact = false, forced = gg27_forced();
+    bool dark = false, inact = false, forced = gg27_forced(), exact;
     float t = 1;
-    int mode = glass_mode26(u.glass, dark, inact, t, sys);
+    int mode = glass_mode26(u.glass, dark, inact, t, sys, hint, exact);
     float4 r = (mode == -2 && !forced) ? replica_sdf(in, tex, u, edr, bleed)
              : gg27_core(in, tex, u, edr, bleed, max(mode, 0), dark, inact, forced ? 1.0 : t);
     r = gg27_debug(r, gg_debug_sig(u.glass), false, in.position.xy, 2 * fmin(u.sdf.arg.x, u.sdf.arg.y));
@@ -1591,11 +1622,11 @@ static float4 gg27_entry(VOut in, texture2d<float> tex, GlassBackgroundUniformsS
 // Simplification: exact for capsules/rounded rectangles; for concave shapes (Dock while magnifying) or near rounded corners the
 // estimate may vary slightly between pixels.
 static float4 gg27_tex_entry(TexVOut in, texture2d<float> tex, texture2d<float> sdft, GlassBackgroundUniforms g,
-                             float edr, bool bleed, int sys = -1, float live = -1) {
+                             float edr, bool bleed, int sys, float live, GGHint hint) {
     g.preserve_hue = gg_fold_tint(g.preserve_hue, live);
-    bool dark = false, inact = false, forced = gg27_forced();
+    bool dark = false, inact = false, forced = gg27_forced(), exact;
     float t = 1;
-    int mode = glass_mode26(g, dark, inact, t, sys);
+    int mode = glass_mode26(g, dark, inact, t, sys, hint, exact);
     if (forced) t = 1;
     float4 r;
     float2 a = dfdx(in.texcoord0), b = dfdy(in.texcoord0), c = dfdx(in.texcoord1), e = dfdy(in.texcoord1);
@@ -1617,7 +1648,18 @@ static float4 gg27_tex_entry(TexVOut in, texture2d<float> tex, texture2d<float> 
     // Only replace k when the slope differs clearly (> 15%): finite differences on curved edges (rounded ends) are slightly
     // off, so using them always adds noise (the atlas case was off by 5/255 in 3 channels).
     float kEdge = nearEdge && isfinite(gpt) && gpt > 0.05 && fabs(gpt / k - 1) > 0.15 ? clamp(gpt, 0.125, 64.0) : k;
-    float xs = glass_size_tex(sdft, in.texcoord1, s0, g.displacement_mat, a, b, c, e, k) / k;
+    // The edge bleed amount of a resting regular/menu/sidebar face is 0.35 x short side, both in 26.6 and in what ggapp
+    // writes (WindowServer log, SDF variant where the size is known: 128 of 128 faces). Not used for animations and adaptive
+    // glass (it runs with the animation; for text it is the layer's size): those climb the SDF, and so do kinds without edge
+    // bleed (0) other than Control Center. The choice must be the same for the whole draw: a per-pixel check against the depth drew a seam inside the glass.
+    // Only with constant 51, so the harness keeps measuring the climb.
+    // Control Center has no edge bleed, but its outer refraction amount is 0.0714 x short side, times t while it animates
+    // (log, SDF variant: 134 of 134 faces, opening and closing included, all of one 94x24 control; the 27 recipe has the
+    // same formula).
+    float xh = exact ? g.edge_bleed_amount / 0.35 : 0;
+    if (xh <= 0 && mode == 5 && t > 0.02) xh = g.outer_refraction_amount / (0.0714 * t);
+    bool sized = kHintBufOn && mode >= 0 && xh > 0;
+    float xs = sized ? (s0.w > 1e-4 ? xh : 0) : glass_size_tex(sdft, in.texcoord1, s0, g.displacement_mat, a, b, c, e, k) / k;
     if (mode == -2 && !forced) r = replica_tex(in, tex, sdft, g, edr, bleed);
     else {
         GlassBackgroundUniforms27 v; GlassBackgroundUniformsExt x; float4 hl;
@@ -1644,30 +1686,30 @@ fragment float4 gg27_glass_background_lpf(TexVOut in [[stage_in]],
                                           texture2d<float> source_texture [[texture(3)]],
                                           texture2d<float> sdf_texture [[texture(4)]],
                                           constant GlassBackgroundUniforms& u [[buffer(1)]],
-                                          constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return gg27_tex_entry(in, source_texture, sdf_texture, u, edr_scale, true, GG_SYS, GG_LIVE_TINT);
+                                          constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return gg27_tex_entry(in, source_texture, sdf_texture, u, edr_scale, true, GG_SYS, GG_LIVE_TINT, GG_HINT);
 }
 
 fragment float4 gg27_glass_background_no_bleed_lpf(TexVOut in [[stage_in]],
                                                    texture2d<float> source_texture [[texture(3)]],
                                                    texture2d<float> sdf_texture [[texture(4)]],
                                                    constant GlassBackgroundUniforms& u [[buffer(1)]],
-                                                   constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return gg27_tex_entry(in, source_texture, sdf_texture, u, edr_scale, false, GG_SYS, GG_LIVE_TINT);
+                                                   constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return gg27_tex_entry(in, source_texture, sdf_texture, u, edr_scale, false, GG_SYS, GG_LIVE_TINT, GG_HINT);
 }
 
 fragment float4 gg27_glass_background_sdf_lpf(VOut in [[stage_in]],
                                               texture2d<float> source_texture [[texture(3)]],
                                               constant GlassBackgroundUniformsSdf& u [[buffer(1)]],
-                                              constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return gg27_entry(in, source_texture, u, edr_scale, true, GG_SYS, GG_LIVE_TINT);
+                                              constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return gg27_entry(in, source_texture, u, edr_scale, true, GG_SYS, GG_LIVE_TINT, GG_HINT);
 }
 
 fragment float4 gg27_glass_background_sdf_no_bleed_lpf(VOut in [[stage_in]],
                                                        texture2d<float> source_texture [[texture(3)]],
                                                        constant GlassBackgroundUniformsSdf& u [[buffer(1)]],
-                                                       constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return gg27_entry(in, source_texture, u, edr_scale, false, GG_SYS, GG_LIVE_TINT);
+                                                       constant float& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return gg27_entry(in, source_texture, u, edr_scale, false, GG_SYS, GG_LIVE_TINT, GG_HINT);
 }
 
 // 26.6's _lph variants (chosen by QuartzCore on this Intel GPU): same as _lpf up to offset 156, fields from 160 are
@@ -1728,15 +1770,15 @@ static GlassBackgroundUniformsSdf to_float(GlassBackgroundUniformsSdfH h) {
 fragment half4 gg27_glass_background_sdf_lph(VOut in [[stage_in]],
                                              texture2d<float> source_texture [[texture(3)]],
                                              constant GlassBackgroundUniformsSdfH& u [[buffer(1)]],
-                                             constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return half4(gg27_entry(in, source_texture, to_float(u), float(edr_scale), true, GG_SYS, GG_LIVE_TINT));
+                                             constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return half4(gg27_entry(in, source_texture, to_float(u), float(edr_scale), true, GG_SYS, GG_LIVE_TINT, GG_HINT));
 }
 
 fragment half4 gg27_glass_background_sdf_no_bleed_lph(VOut in [[stage_in]],
                                                       texture2d<float> source_texture [[texture(3)]],
                                                       constant GlassBackgroundUniformsSdfH& u [[buffer(1)]],
-                                                      constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return half4(gg27_entry(in, source_texture, to_float(u), float(edr_scale), false, GG_SYS, GG_LIVE_TINT));
+                                                      constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return half4(gg27_entry(in, source_texture, to_float(u), float(edr_scale), false, GG_SYS, GG_LIVE_TINT, GG_HINT));
 }
 
 // Texture _lph variant: GlassBackgroundUniformsH uniforms (224 bytes, half from offset 160), half edr, returns half4.
@@ -1749,16 +1791,16 @@ fragment half4 gg27_glass_background_lph(TexVOut in [[stage_in]],
                                          texture2d<float> source_texture [[texture(3)]],
                                          texture2d<float> sdf_texture [[texture(4)]],
                                          constant GlassBackgroundUniformsH& u [[buffer(1)]],
-                                         constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return half4(gg27_tex_entry(in, source_texture, sdf_texture, to_float(u), float(edr_scale), true, GG_SYS, GG_LIVE_TINT));
+                                         constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return half4(gg27_tex_entry(in, source_texture, sdf_texture, to_float(u), float(edr_scale), true, GG_SYS, GG_LIVE_TINT, GG_HINT));
 }
 
 fragment half4 gg27_glass_background_no_bleed_lph(TexVOut in [[stage_in]],
                                                   texture2d<float> source_texture [[texture(3)]],
                                                   texture2d<float> sdf_texture [[texture(4)]],
                                                   constant GlassBackgroundUniformsH& u [[buffer(1)]],
-                                                  constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG) {
-    return half4(gg27_tex_entry(in, source_texture, sdf_texture, to_float(u), float(edr_scale), false, GG_SYS, GG_LIVE_TINT));
+                                                  constant half& edr_scale [[buffer(6)]] GG_APPEARANCE_ARG GG_HINT_ARG) {
+    return half4(gg27_tex_entry(in, source_texture, sdf_texture, to_float(u), float(edr_scale), false, GG_SYS, GG_LIVE_TINT, GG_HINT));
 }
 
 // Replaces the 26.6 highlight layer: QuartzCore's fixed_frag_* uber shader with constant 28 (fc_texture_function) = 66

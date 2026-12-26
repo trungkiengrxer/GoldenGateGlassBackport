@@ -59,6 +59,8 @@ ggglass/ggglass status
 - `build/ggtint` writes `tintAmount` and posts the Darwin notification `com.goldengate.glass.tint`. GGGlass rereads it and binds the value at buffer 28 (`GGLive`, together with the light/dark flag), used by glass that carries no code of its own.
 - `build/ggtint` writes `NSGlassTintAmount` (global domain) and sends coordinated notification type 12 with a fence, like 27's `setSystemLegibility`. `GGLegibility.dylib` in apps (ggapp) receives it, writes the code into the `inputClampPreserveHue` key of the glass filter and recommits; the shader decodes it from `preserve_hue`. WindowServer only forwards type 12 when `coordinatedGlass` is on.
 
+GGGlass also recognizes the glass recipe on the CPU each time glass uniforms are bound (`Sources/GGGlass/Classify.h`) and binds the result at buffer 29, so the shader does not scan the recipe table for every pixel. The hint carries the values it was made from; if they do not match the draw, the shader scans by itself. With a hint, the texture variant also takes the short side from the uniforms instead of climbing the SDF: from the edge bleed amount (0.35 x short side, resting regular/menu/sidebar and app-coded glass) or, for Control Center, from the outer refraction amount (0.0714 x short side, scaled with the animation).
+
 Settings live in `/Users/Shared/GoldenGate/settings.plist`:
 
 | Key | Meaning | Default |
