@@ -74,7 +74,7 @@ enum ModelTests {
         check(spotlightSettingsNotificationName == "com.goldengate.spotlight.settings", "matches spotlight Darwin notification name")
         check(islandEffects.map(\.prefKey) == ["GGApp.island", "GGIsland.showWhenIdle", "GGIsland.timerNumericTransition", "GGIsland.syncedLyrics", "GGIsland.lyricsBackdrop", "GGIsland.lyricsBackdropNotchMask"], "island settings use exact global defaults keys")
         check(!allEffects.contains { $0.key == "voiceMemosWaveform" }, "Voice Memos integration is not exposed as an app setting")
-        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition", "syncedLyrics", "lyricsBackdrop", "lyricsBackdropNotchMask"], "showWhenIdle, timerNumericTransition, syncedLyrics, lyricsBackdrop, and lyricsBackdropNotchMask are off by default among island settings")
+        check(islandEffects.filter { !$0.defaultOn }.map(\.key) == ["showWhenIdle", "timerNumericTransition", "syncedLyrics", "lyricsBackdrop"], "showWhenIdle, timerNumericTransition, syncedLyrics, and lyricsBackdrop are off by default among island settings")
         check(effects.allSatisfy { $0.prefKey == "GGApp." + $0.key }, "existing effects keep GGApp prefix")
         check(!isIslandSubtoggleDisabled(key: "island", appOff: false, islandOn: false), "island master stays enabled when island is off")
         check(isIslandSubtoggleDisabled(key: "showWhenIdle", appOff: false, islandOn: false), "island sub-toggle disabled when island is off")
@@ -180,8 +180,8 @@ enum ModelTests {
         } == true, "lyricsBackdrop has non-empty Vietnamese title and detail")
 
         let lyricsBackdropNotchMask = islandEffects.first { $0.key == "lyricsBackdropNotchMask" }
-        check(lyricsBackdropNotchMask?.prefKey == "GGIsland.lyricsBackdropNotchMask" && lyricsBackdropNotchMask?.defaultOn == false,
-              "lyricsBackdropNotchMask uses GGIsland.lyricsBackdropNotchMask and defaults off")
+        check(lyricsBackdropNotchMask?.prefKey == "GGIsland.lyricsBackdropNotchMask" && lyricsBackdropNotchMask?.defaultOn == true,
+              "lyricsBackdropNotchMask uses GGIsland.lyricsBackdropNotchMask and defaults on")
         check(notifiesIslandSettings(key: "lyricsBackdropNotchMask"), "lyricsBackdropNotchMask notifies island settings live")
         check(systemInterfaceRestarts(key: "lyricsBackdropNotchMask").isEmpty, "lyricsBackdropNotchMask requires no system interface restart")
         check(isIslandSubtoggleDisabled(key: "lyricsBackdropNotchMask", appOff: false, islandOn: false, syncedLyricsOn: true, lyricsBackdropOn: true),

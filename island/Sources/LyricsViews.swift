@@ -11,7 +11,6 @@ import SwiftUI
 // MARK: - Interactive Target & Layout Metrics
 
 enum LyricsHeaderButton: Equatable {
-    case playPause
     case back
     case pin
 }
@@ -46,20 +45,18 @@ enum LyricsCompactMetrics {
 
 enum LyricsExpandedMetrics {
     static let width: CGFloat = 356
-    static let height: CGFloat = 216
+    static let height: CGFloat = 228
     static let size = CGSize(width: width, height: height)
 
     static let horizontalPadding: CGFloat = 16
-    static let topPadding: CGFloat = 14
-    static let headerHeight: CGFloat = 38
-    static let artworkSide: CGFloat = 38
-    static let artworkRadius: CGFloat = 9
-    static let headerButtonSide: CGFloat = 30
-    static let headerButtonSpacing: CGFloat = 8
+    static let headerButtonSide: CGFloat = 28
+    static let headerButtonsWidth = 2 * headerButtonSide + 4
 
-    static let viewportTop: CGFloat = 60
-    static let viewportBottomInset: CGFloat = 14
-    static var viewportHeight: CGFloat { height - viewportTop - viewportBottomInset }
+    // The player's own header (artwork, title, artist, waveform) stays on top; lyrics replace the timeline and controls.
+    static let viewportHeight: CGFloat = 142
+    static let bottomInset: CGFloat = 14
+    static let viewportTop = height - bottomInset - viewportHeight
+    static let plainTopInset: CGFloat = 24
     static let activeAnchorFraction: CGFloat = 0.38
     static let lineSpacing: CGFloat = 13
     static let interludeDotSide: CGFloat = 8
@@ -99,45 +96,34 @@ enum LyricsExpandedMetrics {
         return (autoOffset, interludeY, pastLineShift)
     }
 
-    static let bottomRightPadding: CGFloat = 14
-    static let pinButtonSide: CGFloat = 24
-    static let miniWaveformSide: CGFloat = 14
-    static let bottomClusterSpacing: CGFloat = 8
+    static func plainMaxScroll(totalHeight: CGFloat) -> CGFloat {
+        max(0, totalHeight - viewportHeight + plainTopInset + 16)
+    }
 
-    // Opt-in quote-bubble toggle button inside stock NowPlayingExpanded (286 x 153).
-    // Centered at x = 28 pt (40 pt left of prev at x = 68 pt), 28 x 28 hit box -> x in [14, 42],
-    // cleanly clearing NowPlayingMetrics.control(at:) which extends left to 68 - 24 = 44 pt.
+    static var shuffleFrame: CGRect {
+        lyricsToggleButtonFrame.offsetBy(dx: 28 - lyricsToggleButtonCenter.x, dy: 0)
+    }
     static let lyricsToggleButtonSize = CGSize(width: 28, height: 28)
     static var lyricsToggleButtonCenter: CGPoint {
         let top = NowPlayingMetrics.margin + NowPlayingMetrics.artwork
             + NowPlayingMetrics.timelineTop + NowPlayingMetrics.timelineRow + NowPlayingMetrics.controlsTop
-        return CGPoint(x: 28, y: top + NowPlayingMetrics.controlsRow / 2)
+        return CGPoint(x: NowPlayingMetrics.expandedWidth - 28, y: top + NowPlayingMetrics.controlsRow / 2)
     }
     static var lyricsToggleButtonFrame: CGRect {
         let c = lyricsToggleButtonCenter, s = lyricsToggleButtonSize
         return CGRect(x: c.x - s.width / 2, y: c.y - s.height / 2, width: s.width, height: s.height)
     }
 
-    // Header & chrome hit rects inside NowPlayingLyricsExpanded (356 x 216, top-left origin).
-    static let artworkFrame = CGRect(x: horizontalPadding, y: topPadding, width: artworkSide, height: artworkSide)
-    static let backButtonFrame = CGRect(
-        x: width - horizontalPadding - headerButtonSide,
-        y: topPadding + (headerHeight - headerButtonSide) / 2,
-        width: headerButtonSide,
-        height: headerButtonSide
-    )
-    static let playPauseButtonFrame = CGRect(
-        x: backButtonFrame.minX - headerButtonSpacing - headerButtonSide,
-        y: backButtonFrame.minY,
-        width: headerButtonSide,
-        height: headerButtonSide
-    )
+    // Chrome hit rects inside NowPlayingLyricsExpanded (356 x 228, top-left origin).
+    static let artworkFrame = NowPlayingMetrics.artworkFrame
+    /// Lyrics / lock sit between the title and the waveform, on the waveform's center line.
     static let pinButtonFrame = CGRect(
-        x: width - bottomRightPadding - pinButtonSide,
-        y: height - bottomRightPadding - pinButtonSide,
-        width: pinButtonSide,
-        height: pinButtonSide
+        x: width - NowPlayingMetrics.margin - NowPlayingMetrics.waveformFrame.width - 4 - headerButtonSide,
+        y: artworkFrame.midY - headerButtonSide / 2,
+        width: headerButtonSide,
+        height: headerButtonSide
     )
+    static let backButtonFrame = pinButtonFrame.offsetBy(dx: -headerButtonSide, dy: 0)
     static var viewportFrame: CGRect {
         CGRect(x: 0, y: viewportTop, width: width, height: viewportHeight)
     }
@@ -151,9 +137,8 @@ enum LyricsExpandedMetrics {
     }
 
     static func headerButton(at p: CGPoint) -> LyricsHeaderButton? {
-        if playPauseButtonFrame.insetBy(dx: -2, dy: -2).contains(p) { return .playPause }
-        if backButtonFrame.insetBy(dx: -2, dy: -2).contains(p) { return .back }
-        if pinButtonFrame.insetBy(dx: -3, dy: -3).contains(p) { return .pin }
+        if backButtonFrame.contains(p) { return .back }
+        if pinButtonFrame.contains(p) { return .pin }
         return nil
     }
 
@@ -2178,7 +2163,7 @@ private struct LiveInstrumentalInterludeView: View {
     }
 }
 
-// MARK: - Expanded Lyrics View (356 x 216, Event-Driven Shell + CoreAnimation Active Lines)
+// MARK: - Expanded Lyrics View (356 x 228,Event-Driven Shell + CoreAnimation Active Lines)
 
 struct NowPlayingLyricsExpanded: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2187,16 +2172,17 @@ struct NowPlayingLyricsExpanded: View {
     typealias M = LyricsExpandedMetrics
     typealias A = LyricsAnimationMetrics
 
-    @State private var titleCycle = 0.0
-    @State private var artistCycle = 0.0
-
     var body: some View {
         ZStack(alignment: .topLeading) {
-            VStack(spacing: 0) {
-                header
-                viewport
+            viewport.offset(y: M.viewportTop)
+            NowPlayingHeader(model: model, trailingReserve: M.headerButtonsWidth)
+                .padding(NowPlayingMetrics.margin)
+            Group {
+                headerButton(.back, symbol: "quote.bubble.fill")
+                headerButton(.pin, symbol: model.lyricsPinned ? M.lockLockedSymbol : M.lockUnlockedSymbol)
             }
-            bottomRightCluster
+            .opacity(model.lyricsHovered ? 1 : 0)
+            .animation(.easeOut(duration: 0.15), value: model.lyricsHovered)
         }
         .frame(width: M.width, height: M.height)
         .background {
@@ -2221,73 +2207,17 @@ struct NowPlayingLyricsExpanded: View {
         .onChange(of: model.lyricsTrackRevision) { _, _ in boundaryDriver.reschedule(model: model) }
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            NowPlayingArtwork(model: model, side: M.artworkSide, radius: M.artworkRadius, placeholderFont: 12)
-                .id(model.bundleID).id(model.playerPID)
-            VStack(alignment: .leading, spacing: 1) {
-                let title = model.info?.title ?? ""
-                let artist = model.info?.artist ?? ""
-                NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { titleCycle = $0 }) {
-                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary)
-                }
-                .id(title)
-                .frame(height: 16, alignment: .leading)
-                NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { artistCycle = $0 }) {
-                    Text(artist).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                }
-                .id(artist)
-                .frame(height: 14, alignment: .leading)
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: M.headerButtonSpacing) {
-                headerCircleButton(
-                    .playPause,
-                    symbol: model.isPlaying ? "pause.fill" : "play.fill",
-                    fontSize: 13,
-                    opticalOffset: CGPoint(x: model.isPlaying ? 0 : 1, y: 0),
-                    activeTint: false
-                )
-                headerCircleButton(
-                    .back,
-                    symbol: "quote.bubble.fill",
-                    fontSize: 13,
-                    opticalOffset: CGPoint(x: 0, y: 0.5),
-                    activeTint: true
-                )
-            }
-        }
-        .padding(.horizontal, M.horizontalPadding)
-        .padding(.top, M.topPadding)
-        .frame(height: M.topPadding + M.headerHeight, alignment: .top)
-    }
-
-    private func headerCircleButton(
-        _ kind: LyricsHeaderButton,
-        symbol: String,
-        fontSize: CGFloat,
-        opticalOffset: CGPoint = .zero,
-        activeTint: Bool = false
-    ) -> some View {
+    private func headerButton(_ kind: LyricsHeaderButton, symbol: String) -> some View {
         let pressed = model.lyricsHeaderPressed == kind
-        let bgOpacity: Double = activeTint ? (pressed ? 0.34 : 0.24) : (pressed ? 0.26 : 0.16)
-        let fgOpacity: Double = activeTint ? 0.95 : 0.92
-        return ZStack {
-            Circle()
-                .fill(Color.white.opacity(bgOpacity))
-            Image(systemName: symbol)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundStyle(.white.opacity(fgOpacity))
-                .offset(x: opticalOffset.x, y: opticalOffset.y)
-        }
-        .frame(width: M.headerButtonSide, height: M.headerButtonSide)
-        .scaleEffect(pressed ? 0.85 : 1.0)
-        .animation(
-            reduceMotion ? nil : (pressed ? NowPlayingMetrics.pressAnimation : NowPlayingMetrics.releaseAnimation),
-            value: pressed
-        )
+        let frame = kind == .back ? M.backButtonFrame : M.pinButtonFrame
+        return Image(systemName: symbol)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white.opacity(kind == .pin && !model.lyricsPinned ? 0.7 : 0.95))
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.magic(fallback: .replace)))
+            .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.78), value: model.lyricsPinned)
+            .scaleEffect(pressed ? 0.85 : 1.0)
+            .animation(reduceMotion ? nil : (pressed ? NowPlayingMetrics.pressAnimation : NowPlayingMetrics.releaseAnimation), value: pressed)
+            .position(x: frame.midX, y: frame.midY)
     }
 
     private var viewport: some View {
@@ -2297,8 +2227,8 @@ struct NowPlayingLyricsExpanded: View {
         let isManualScrolling = now < model.lyricsManualScrollUntil
         return viewportContent(elapsed: elapsed, now: now, isManualScrolling: isManualScrolling)
             .frame(width: M.width, height: M.viewportHeight)
-            .padding(.top, M.viewportTop - (M.topPadding + M.headerHeight))
-            .padding(.bottom, M.viewportBottomInset)
+            .clipped()
+            .mask(edgeFadeMask(isManualScrolling: isManualScrolling || model.lyricsDocument?.kind == .plain))
     }
 
     @ViewBuilder
@@ -2328,7 +2258,7 @@ struct NowPlayingLyricsExpanded: View {
 
     private func plainLyricsViewport(doc: LyricsDocument) -> some View {
         let layout = model.lyricsLayout
-        let maxScroll = max(0, layout.totalHeight - M.viewportHeight + 24)
+        let maxScroll = M.plainMaxScroll(totalHeight: layout.totalHeight)
         let clampedOffset = min(max(model.lyricsScrollOffset, -maxScroll), 0)
         return ZStack(alignment: .topLeading) {
             ForEach(visibleEntries(in: layout, contentOffset: clampedOffset), id: \.index) { entry in
@@ -2338,12 +2268,10 @@ struct NowPlayingLyricsExpanded: View {
                     .foregroundStyle(Color.white.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(width: entry.maxTextWidth, alignment: .leading)
-                    .offset(x: M.horizontalPadding, y: entry.top + clampedOffset + 8)
+                    .offset(x: M.horizontalPadding, y: entry.top + clampedOffset + M.plainTopInset)
             }
         }
         .frame(width: M.width, height: M.viewportHeight, alignment: .topLeading)
-        .clipped()
-        .mask(edgeFadeMask(isManualScrolling: true))
     }
 
     private func syncedLyricsViewport(
@@ -2445,8 +2373,6 @@ struct NowPlayingLyricsExpanded: View {
             }
         }
         .frame(width: M.width, height: M.viewportHeight, alignment: .topLeading)
-        .clipped()
-        .mask(edgeFadeMask(isManualScrolling: isManualScrolling))
         .onChange(of: reportFrames, initial: true) { _, next in model.updateLyricsLineFrames(next) }
         .onChange(of: doc) { _, _ in model.updateLyricsLineFrames(reportFrames) }
         .onChange(of: model.lyricsTrackRevision) { _, _ in model.updateLyricsLineFrames(reportFrames) }
@@ -2612,31 +2538,6 @@ struct NowPlayingLyricsExpanded: View {
         )
     }
 
-    private var bottomRightCluster: some View {
-        let pressed = model.lyricsHeaderPressed == .pin
-        return HStack(spacing: M.bottomClusterSpacing) {
-            NowPlayingWaveform(model: model, side: M.miniWaveformSide)
-                .opacity(0.85)
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(model.lyricsPinned ? 0.26 : (pressed ? 0.22 : 0.14)))
-                Image(systemName: model.lyricsPinned ? M.lockLockedSymbol : M.lockUnlockedSymbol)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(model.lyricsPinned ? Color.white.opacity(0.95) : Color.white.opacity(0.65))
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.magic(fallback: .replace)))
-                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.78), value: model.lyricsPinned)
-            }
-            .frame(width: M.pinButtonSide, height: M.pinButtonSide)
-            .scaleEffect(pressed ? 0.85 : 1.0)
-            .animation(
-                reduceMotion ? nil : (pressed ? NowPlayingMetrics.pressAnimation : NowPlayingMetrics.releaseAnimation),
-                value: pressed
-            )
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-        .padding(.trailing, M.bottomRightPadding)
-        .padding(.bottom, M.bottomRightPadding)
-    }
 }
 
 // MARK: - Compact-Mode Live Lyrics Wing & Cached Trailing Container

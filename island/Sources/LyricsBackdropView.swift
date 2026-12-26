@@ -51,6 +51,8 @@ enum LyricsBackdropMetrics {
         return (2.0 * .pi * time) / timeScale
     }
 
+    static let notchFeather: [CGFloat] = (0...8).map { CGFloat($0) / 8 }
+
     /// Full-width top pure-#000000 veil covering the physical camera notch (`y = 0 ... max(sensorHeight, 34) + 4`)
     /// and feathering smoothly over `+46 pt` into the colorful backdrop below.
     static func notchMaskStops(
@@ -350,9 +352,10 @@ final class AppleLyricsBackdropView: NSView {
         // Inside flipped root layer (root.isGeometryFlipped = true), default CAGradientLayer maps y = 0.0 to top.
         notchVeil.startPoint = CGPoint(x: 0.5, y: 0.0)
         notchVeil.endPoint = CGPoint(x: 0.5, y: 1.0)
-        let pureBlack = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        let clearBlack = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
-        notchVeil.colors = [pureBlack, pureBlack, clearBlack]
+        // Smoothstep feather: a linear ramp shows a faint band right under the hole, where the solid black ends.
+        notchVeil.colors = [CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)] + LyricsBackdropMetrics.notchFeather.map {
+            CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1 - $0 * $0 * (3 - 2 * $0))
+        }
         notchVeil.actions = ["bounds": NSNull(), "position": NSNull(), "locations": NSNull()]
 
         root.addSublayer(groupsHost)
@@ -418,7 +421,10 @@ final class AppleLyricsBackdropView: NSView {
         guard maskHardwareNotch else { return }
         notchVeil.frame = bounds
         let stops = LyricsBackdropMetrics.notchMaskStops(sensorHeight: sensorHeight, cardHeight: bounds.height)
-        notchVeil.locations = stops.normalizedStops.map { NSNumber(value: Double($0)) }
+        let h = max(bounds.height, 1)
+        notchVeil.locations = [0] + LyricsBackdropMetrics.notchFeather.map {
+            NSNumber(value: Double((stops.solidEnd + (stops.featherEnd - stops.solidEnd) * $0) / h))
+        }
     }
 
     private func installInitialGroup(images: ProcessedBackdropImages) {

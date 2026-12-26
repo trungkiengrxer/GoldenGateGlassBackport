@@ -807,6 +807,12 @@ enum NowPlayingTests {
             unsafeBitCast(options, to: SetOptions.self)(object, values as CFDictionary)
             return object
         }
+        let modes = [item(25, true, ["kMRMediaRemoteCommandInfoRepeatMode": 3]),
+                     item(26, true, ["kMRMediaRemoteCommandInfoShuffleMode": 1])]
+        let current = mr.playbackModes(modes as CFArray)
+        ok(current.repeatMode == 3 && current.shuffleMode == 1, "readPlaybackModesFromCommands")
+        ok(NowPlayingCommand.advanceRepeat.rawValue == 25 && [1, 3, 2].map { NowPlayingCommand.advanceRepeat.nextMode($0) } == [3, 2, 1], "repeatOffAllOneOff")
+        ok(NowPlayingCommand.advanceShuffle.rawValue == 26 && [1, 3, 2].map { NowPlayingCommand.advanceShuffle.nextMode($0) } == [3, 1, 1], "shuffleSongsOrDisable")
         let commands = [item(17, true, [preferred: [30, 60]]), item(18, true, [interval: 15])]
         ok(mr.skipIntervals(commands as CFArray) == [.skipForward: 30, .skipBackward: 15], "mediaRemotePreferredAndFallbackIntervals")
         let mixed = [item(17, true, [preferred: ["bad", 30] as [Any]]), item(18, true, [interval: 15]),

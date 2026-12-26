@@ -1392,7 +1392,9 @@ final class IslandHost {
     }
 
     private var work: DispatchWorkItem?
-    private var hovering = false
+    private var hovering = false {
+        didSet { if hovering != oldValue { nowPlaying.lyricsHovered = hovering } }
+    }
     private var pressHold = PressHoldState<PressHoldTarget>()
     private var pressHoldWork: DispatchWorkItem?
     private var pendingResponseScale: Double?
@@ -3623,6 +3625,12 @@ final class IslandHost {
     /// transport controls highlight on press and send on release, other background release collapses.
     /// Points are in the hosted content view (flipped, origin top-left).
     private func nowPlayingPointer(_ p: CGPoint, _ phase: IslandPanel.DragPhase) {
+        typealias L = LyricsExpandedMetrics
+        let lyrics = nowPlaying.showingLyrics && lyricsEnabled
+        func command() -> NowPlayingCommand? {
+            if lyricsEnabled && L.shuffleFrame.contains(p) { return .advanceShuffle }
+            return NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying)
+        }
         switch (shown, phase) {
         case (.nowPlaying(.compact), .ended):
             let wasExpandedControl = nowPlayingPointerStartedOnControl
@@ -3638,7 +3646,7 @@ final class IslandHost {
             presence.toggleExpanded()
             render()
         case (.nowPlaying(.expanded), .began):
-            if nowPlaying.showingLyrics && lyricsEnabled {
+            if lyrics {
                 if let btn = LyricsExpandedMetrics.headerButton(at: p) {
                     nowPlaying.setLyricsHeaderPressed(btn)
                     nowPlayingPointerStartedOnControl = true
@@ -3651,7 +3659,7 @@ final class IslandHost {
             } else if NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration) {
                 nowPlaying.beginScrub(x: p.x)
                 nowPlayingPointerStartedOnControl = true
-            } else if let cmd = NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) {
+            } else if let cmd = command() {
                 nowPlaying.press(cmd)
                 nowPlayingPointerStartedOnControl = true
             } else if lyricsEnabled && LyricsExpandedMetrics.isLyricsToggleHit(p) {
@@ -3661,8 +3669,8 @@ final class IslandHost {
                 nowPlayingPointerStartedOnControl = false
             }
         case (.nowPlaying(.expanded), .changed):
-            if nowPlaying.showingLyrics && lyricsEnabled {
-                if let pressed = nowPlaying.lyricsHeaderPressed, LyricsExpandedMetrics.headerButton(at: p) != pressed {
+            if lyrics {
+                if let pressed = nowPlaying.lyricsHeaderPressed,LyricsExpandedMetrics.headerButton(at: p) != pressed {
                     nowPlaying.setLyricsHeaderPressed(nil)
                 }
                 if let pressedLine = nowPlaying.lyricsPressedLineIndex,
@@ -3672,7 +3680,7 @@ final class IslandHost {
             } else if nowPlaying.scrub != nil {
                 nowPlaying.moveScrub(x: p.x)
             } else if let pressed = nowPlaying.pressed,
-                      NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != pressed {
+                      command() != pressed {
                 nowPlaying.cancelPress()
             } else if nowPlaying.lyricsButtonPressed && !LyricsExpandedMetrics.isLyricsToggleHit(p) {
                 nowPlaying.setLyricsButtonPressed(false)
@@ -3680,16 +3688,11 @@ final class IslandHost {
         case (.nowPlaying(.expanded), .ended):
             let startedOnControl = nowPlayingPointerStartedOnControl
             nowPlayingPointerStartedOnControl = false
-            if nowPlaying.showingLyrics && lyricsEnabled {
+            if lyrics {
                 if let pressed = nowPlaying.lyricsHeaderPressed {
                     nowPlaying.setLyricsHeaderPressed(nil)
                     if LyricsExpandedMetrics.headerButton(at: p) == pressed {
                         switch pressed {
-                        case .playPause:
-                            if LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode),
-                               source?.send(.togglePlayPause) != true {
-                                log.error("MRMediaRemoteSendCommand failed")
-                            }
                         case .back:
                             nowPlaying.suppressCompactLyricsForCurrentTrack()
                             render()
@@ -3741,7 +3744,7 @@ final class IslandHost {
                 return
             }
             if let pressed = nowPlaying.pressed,
-               NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != pressed { nowPlaying.cancelPress() }
+               command() != pressed { nowPlaying.cancelPress() }
             if nowPlaying.scrub != nil {
                 nowPlaying.moveScrub(x: p.x)
                 guard LockScreenPolicy.allowsAction(.mediaTransport, mode: lockMode),
@@ -4143,7 +4146,7 @@ final class IslandHost {
             }
             return NowPlayingMetrics.timelineHit(p, duration: nowPlaying.info?.duration)
                 || NowPlayingMetrics.control(at: p, isPlaying: nowPlaying.isPlaying) != nil
-                || (lyricsEnabled && LyricsExpandedMetrics.isLyricsToggleHit(p))
+                || (lyricsEnabled && (LyricsExpandedMetrics.isLyricsToggleHit(p) || LyricsExpandedMetrics.shuffleFrame.contains(p)))
         case .clientExpanded(let id):
             return clientActivity(for: .client(id))?.interactiveRects[.expanded].map {
                 !shouldCollapseExpandedClient(at: p, interactiveRects: $0)

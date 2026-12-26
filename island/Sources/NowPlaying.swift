@@ -12,6 +12,8 @@ struct NowPlayingInfo: Equatable {
     var rate: Double
     var timestamp: Date
     var artwork: Data?
+    var shuffleMode: Int?
+    var repeatMode: Int?
     fileprivate var contentID: String?
     fileprivate var uniqueID: UInt64?
 
@@ -29,6 +31,8 @@ struct NowPlayingInfo: Equatable {
         self.init(title: title, artist: artist, duration: value("Duration"), elapsed: value("ElapsedTime") ?? 0,
                   rate: value("PlaybackRate") ?? 0, timestamp: value("Timestamp") ?? now, artwork: value("ArtworkData"),
                   album: value("Album"))
+        shuffleMode = value("ShuffleMode")
+        repeatMode = value("RepeatMode")
         if let id: String = value("ContentItemIdentifier"), !id.isEmpty { contentID = id }
         if let id: NSNumber = value("UniqueIdentifier"), CFGetTypeID(id) != CFBooleanGetTypeID(),
            let number = UInt64(id.stringValue), number != 0 { uniqueID = number }
@@ -103,7 +107,14 @@ struct NowPlayingPresence {
 
 enum NowPlayingCommand: UInt32 {
     case play = 0, pause = 1, togglePlayPause = 2, nextTrack = 4, previousTrack = 5
+    case advanceShuffle = 26, advanceRepeat = 25
     case skipForward = 17, skipBackward = 18
+
+    // MediaRemote: off = 1, one/album = 2, all/songs = 3.
+    func nextMode(_ current: Int?) -> Int {
+        if self == .advanceRepeat && current == 3 { return 2 }
+        return (current ?? 0) > 1 ? 1 : 3
+    }
 
     var skipAction: Self? {
         switch self {
@@ -177,7 +188,23 @@ final class MediaRemote {
         preferredKey = name("kMRMediaRemoteCommandInfoPreferredIntervalsKey")?.rawValue
         intervalKey = name("kMRMediaRemoteCommandInfoSkipInterval")?.rawValue
         skipOption = name("kMRMediaRemoteOptionSkipInterval")?.rawValue
-        notifications = [n1, n2, n3, name("kMRMediaRemoteSupportedCommandsDidChangeNotification")].compactMap { $0 }
+        notifications = [n1, n2, n3, name("kMRMediaRemoteSupportedCommandsDidChangeNotification"),
+                         Notification.Name("com.apple.MRMediaRemote.repeatModeDidChange"),
+                         Notification.Name("com.apple.MRMediaRemote.shuffleModeDidChange")].compactMap { $0 }
+    }
+
+    func playbackModes(_ commands: CFArray?) -> (shuffleMode: Int?, repeatMode: Int?) {
+        var shuffle: Int?, repeatMode: Int?
+        guard let commandID, let copyOptions, let type = NSClassFromString("MRCommandInfo"),
+              let items = commands as? [NSObject] else { return (nil, nil) }
+        for item in items where item.isKind(of: type) {
+            let id = commandID(item)
+            guard id == 25 || id == 26 || id == 6 || id == 7,
+                  let options = copyOptions(item)?.takeRetainedValue() as? [String: Any] else { continue }
+            if let mode = options["kMRMediaRemoteCommandInfoShuffleMode"] as? Int, (1...3).contains(mode) { shuffle = mode }
+            if let mode = options["kMRMediaRemoteCommandInfoRepeatMode"] as? Int, (1...3).contains(mode) { repeatMode = mode }
+        }
+        return (shuffle, repeatMode)
     }
 
     // 27.3 NowPlayingUI 0x2a165e510/5d8 reads each direction's preferred interval separately.
@@ -237,6 +264,8 @@ final class NowPlayingSource {
             resolved.info?.uniqueID = cur.uniqueID ?? old.uniqueID
             if cur.artwork == nil { resolved.info?.artwork = old.artwork }
             if cur.album == nil { resolved.info?.album = old.album }
+            resolved.info?.shuffleMode = cur.shuffleMode ?? old.shuffleMode
+            resolved.info?.repeatMode = cur.repeatMode ?? old.repeatMode
             resolved.skipIntervals = previous.skipIntervals
         }
         return resolved
@@ -263,9 +292,13 @@ final class NowPlayingSource {
                     guard self.generation == gen, info != nil, pid > 0 else { return }
                     self.mr.getCommands?(.main) { [weak self] commands in
                         guard let self, self.generation == gen else { return }
-                        let intervals = self.mr.skipIntervals(commands)
-                        guard intervals != self.state.skipIntervals else { return }
-                        self.state.skipIntervals = intervals
+                        let modes = self.mr.playbackModes(commands)
+                        var updated = self.state
+                        updated.skipIntervals = self.mr.skipIntervals(commands)
+                        if let shuffle = modes.shuffleMode { updated.info?.shuffleMode = shuffle }
+                        if let repeatMode = modes.repeatMode { updated.info?.repeatMode = repeatMode }
+                        guard updated != self.state else { return }
+                        self.state = updated
                         self.onChange?(self.state)
                     }
                 }
@@ -278,6 +311,18 @@ final class NowPlayingSource {
         if c == .skipForward || c == .skipBackward {
             guard let key = mr.skipOption, let seconds = state.skipIntervals[c], seconds.isFinite, seconds > 0 else { return false }
             return mr.send(c.rawValue, [key: seconds] as CFDictionary).boolValue
+        }
+        if c == .advanceShuffle || c == .advanceRepeat {
+            guard var info = state.info else { return false }
+            let shuffle = c == .advanceShuffle
+            let key = shuffle ? "kMRMediaRemoteOptionShuffleMode" : "kMRMediaRemoteOptionRepeatMode"
+            let mode = c.nextMode(shuffle ? info.shuffleMode : info.repeatMode)
+            guard mr.send(c.rawValue, [key: mode] as CFDictionary).boolValue else { return false }
+            if shuffle { info.shuffleMode = mode } else { info.repeatMode = mode }
+            state.info = info
+            onChange?(state)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
+            return true
         }
         return mr.send(c.rawValue, nil).boolValue
     }

@@ -19,7 +19,7 @@ func showsLyricsBackdrop(_ d: UserDefaults = .standard) -> Bool {
 }
 
 func showsLyricsBackdropNotchMask(_ d: UserDefaults = .standard) -> Bool {
-    d.bool(forKey: lyricsBackdropNotchMaskPrefKey)
+    d.object(forKey: lyricsBackdropNotchMaskPrefKey) == nil || d.bool(forKey: lyricsBackdropNotchMaskPrefKey)
 }
 
 // MARK: - Data Model

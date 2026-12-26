@@ -670,6 +670,7 @@ final class NowPlayingModel: ObservableObject {
     @Published private(set) var compactLyricsSuppressedForTrack = false
     @Published private(set) var lyricsButtonPressed = false
     @Published private(set) var lyricsHeaderPressed: LyricsHeaderButton?
+    @Published var lyricsHovered = false
     @Published private(set) var lyricsPressedLineIndex: Int?
     @Published private(set) var lyricsScrollOffset: CGFloat = 0
     @Published private(set) var lyricsManualScrollUntil: Date = .distantPast
@@ -784,7 +785,7 @@ final class NowPlayingModel: ObservableObject {
         guard deltaY.isFinite, deltaY != 0 else { return }
         let maxExtent = max(lyricsLayout.totalHeight, LyricsExpandedMetrics.viewportHeight)
         if lyricsDocument?.kind == .plain {
-            let maxScroll = max(0, lyricsLayout.totalHeight - LyricsExpandedMetrics.viewportHeight + 24)
+            let maxScroll = LyricsExpandedMetrics.plainMaxScroll(totalHeight: lyricsLayout.totalHeight)
             lyricsScrollOffset = min(max(lyricsScrollOffset + deltaY, -maxScroll), 0)
             return
         }
@@ -1136,73 +1137,106 @@ struct NowPlayingExpanded: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: NowPlayingModel
     typealias M = NowPlayingMetrics
-    @State private var titleCycle = 0.0
-    @State private var artistCycle = 0.0
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 0) {
-                // ArtworkProminence (0x2a166c2ac scale, 0x2a166c3e0 opacity, values 0x2a160d334): not playing -> scale 0.8
-                // around the center and opacity 0.5; the app icon overlay comes after it and keeps its place.
-                NowPlayingArtwork(model: model, side: M.artwork, radius: M.artworkRadius)
-                    .id(model.bundleID).id(model.playerPID)
-                    .scaleEffect(model.isPlaying ? 1 : M.pausedArtworkScale)
-                    .animation(M.prominenceScaleAnimation, value: model.isPlaying)
-                    .opacity(model.isPlaying ? 1 : M.pausedArtworkOpacity)
-                    .animation(.easeOut, value: model.isPlaying)   // [I] which animation drives which effect
-                    .overlay(alignment: .bottomTrailing) {
-                        if M.showsAppIcon(bundleID: model.bundleID), let icon = model.appIcon {
-                            Image(nsImage: icon).resizable().frame(width: M.appIcon, height: M.appIcon)
-                                .offset(x: M.appIconOffset, y: M.appIconOffset)
-                        }
-                    }
-                // Solo layout aligns the row to the top; the text sits below the sensor, at the artwork's bottom [I].
-                // MetadataView: a MetadataMarquee per line, CoordinatedMarquees (both loop with the longer cycle). Text
-                // changes are not animated (no contentTransition in NowPlayingUI).
-                VStack(alignment: .leading, spacing: 0) {
-                    let title = model.info?.title ?? "", artist = model.info?.artist ?? ""
-                    NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { titleCycle = $0 }) {
-                        Text(title).font(.headline).foregroundStyle(.primary)
-                    }
-                    .id(title)
-                    .frame(height: M.metadataLine, alignment: .top)
-                    NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { artistCycle = $0 }) {
-                        Text(artist).font(.body).foregroundStyle(.secondary)
-                    }
-                    .id(artist)
-                    .frame(height: M.metadataLine, alignment: .top)
-                }
-                .lineLimit(1)
-                .padding(.horizontal, M.metadataPadding)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                NowPlayingWaveform(model: model, side: M.waveform)
-                    .frame(width: M.waveformFrame.width, height: M.waveformFrame.height)
-            }
-            .frame(height: M.artwork)
-            timeline.frame(height: M.timelineRow).padding(.top, M.timelineTop)
-            controlsRowView.frame(height: M.controlsRow).padding(.top, M.controlsTop)
+            NowPlayingHeader(model: model)
+            PlaybackRows(model: model).padding(.top, M.timelineTop)
         }
         .padding(M.margin)
         .frame(width: M.expandedWidth, height: M.expandedHeight)
         .environment(\.colorScheme, .dark)
     }
 
-    @ViewBuilder
-    private var controlsRowView: some View {
-        if model.lyricsEnabled {
-            controls
-                .frame(maxWidth: .infinity)
-                .overlay(alignment: .leading) {
-                    lyricsToggleButton
-                        .offset(x: -2)
+    static let lyricsToggleSymbol = "quote.bubble"
+}
+
+/// Artwork, title / artist and waveform: the top row of both the player and the lyrics card.
+struct NowPlayingHeader: View {
+    @ObservedObject var model: NowPlayingModel
+    /// Width kept free before the waveform (the lyrics card's buttons).
+    var trailingReserve: CGFloat = 0
+    typealias M = NowPlayingMetrics
+    @State private var titleCycle = 0.0
+    @State private var artistCycle = 0.0
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            // ArtworkProminence (0x2a166c2ac scale, 0x2a166c3e0 opacity, values 0x2a160d334): not playing -> scale 0.8
+            // around the center and opacity 0.5; the app icon overlay comes after it and keeps its place.
+            NowPlayingArtwork(model: model, side: M.artwork, radius: M.artworkRadius)
+                .id(model.bundleID).id(model.playerPID)
+                .scaleEffect(model.isPlaying ? 1 : M.pausedArtworkScale)
+                .animation(M.prominenceScaleAnimation, value: model.isPlaying)
+                .opacity(model.isPlaying ? 1 : M.pausedArtworkOpacity)
+                .animation(.easeOut, value: model.isPlaying)   // [I] which animation drives which effect
+                .overlay(alignment: .bottomTrailing) {
+                    if M.showsAppIcon(bundleID: model.bundleID), let icon = model.appIcon {
+                        Image(nsImage: icon).resizable().frame(width: M.appIcon, height: M.appIcon)
+                            .offset(x: M.appIconOffset, y: M.appIconOffset)
+                    }
                 }
-        } else {
-            controls
+            // Solo layout aligns the row to the top; the text sits below the sensor, at the artwork's bottom [I].
+            // MetadataView: a MetadataMarquee per line, CoordinatedMarquees (both loop with the longer cycle). Text
+            // changes are not animated (no contentTransition in NowPlayingUI).
+            VStack(alignment: .leading, spacing: 0) {
+                let title = model.info?.title ?? "", artist = model.info?.artist ?? ""
+                NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { titleCycle = $0 }) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                }
+                .id(title)
+                .frame(height: M.metadataLine, alignment: .top)
+                NowPlayingMarquee(period: max(titleCycle, artistCycle), onCycle: { artistCycle = $0 }) {
+                    Text(artist).font(.body).foregroundStyle(.secondary)
+                }
+                .id(artist)
+                .frame(height: M.metadataLine, alignment: .top)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, M.metadataPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .padding(.trailing, trailingReserve)
+            NowPlayingWaveform(model: model, side: M.waveform)
+                .frame(width: M.waveformFrame.width, height: M.waveformFrame.height)
+        }
+        .frame(height: M.artwork)
+    }
+}
+
+struct PlaybackRows: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var model: NowPlayingModel
+    typealias M = NowPlayingMetrics
+
+    var body: some View {
+        VStack(spacing: M.controlsTop) {
+            timeline.frame(height: M.timelineRow)
+            controls.frame(maxWidth: .infinity)
+                .overlay(alignment: .leading) {
+                    if model.lyricsEnabled { modeButton(.advanceShuffle).offset(x: -2) }
+                }
+                .overlay(alignment: .trailing) {
+                    if model.lyricsEnabled { lyricsToggleButton.offset(x: 2) }
+                }
+                .frame(height: M.controlsRow)
         }
     }
 
-    /// Verified Apple Music (`Music` 0x10013186c): outline `"quote.bubble"` on the Player card (non-filled).
-    static let lyricsToggleSymbol = "quote.bubble"
+    private func modeButton(_ command: NowPlayingCommand) -> some View {
+        let shuffle = command == .advanceShuffle
+        let mode = (shuffle ? model.info?.shuffleMode : model.info?.repeatMode) ?? 0
+        let symbol = shuffle ? "shuffle" : (mode == 2 ? "repeat.1" : "repeat")
+        let pressed = model.pressed == command
+        return Image(systemName: symbol)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white.opacity(mode > 1 ? 1 : 0.8))
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            .frame(width: 28, height: 28)
+            .background { Circle().fill(.white.opacity(mode > 1 ? 0.2 : 0)) }
+            .scaleEffect(pressed ? M.pressedScale : 1)
+            .animation(reduceMotion ? nil : M.releaseAnimation, value: mode)
+            .animation(reduceMotion ? nil : (pressed ? M.pressAnimation : M.releaseAnimation), value: pressed)
+    }
 
     private var lyricsToggleButton: some View {
         let pressed = model.lyricsButtonPressed
@@ -1215,7 +1249,7 @@ struct NowPlayingExpanded: View {
         return ZStack {
             Circle()
                 .fill(Color.white.opacity(pressed ? 0.16 : 0.0))
-            Image(systemName: Self.lyricsToggleSymbol)
+            Image(systemName: NowPlayingExpanded.lyricsToggleSymbol)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Color.white.opacity(glyphOpacity))
                 .offset(y: 0.5)
@@ -1262,16 +1296,20 @@ struct NowPlayingExpanded: View {
     }
 
     private var controls: some View {
-        let sideBox = M.sideControlBox, centerBox = M.centerControlBox
-        return HStack(spacing: M.controlSpacing) {
-            sideControl(.previousTrack, box: sideBox)
-            control(.togglePlayPause, box: centerBox) {
-                glyph(.playPause, model.isPlaying ? "pause" : "play", symbol: M.playPauseSymbol(model.isPlaying),
-                      size: M.centerControlFont, box: centerBox, flipped: false)
-            }
-            sideControl(.nextTrack, box: sideBox)
+        HStack(spacing: M.controlSpacing) {
+            sideControl(.previousTrack, box: M.sideControlBox)
+            playPauseControl
+            sideControl(.nextTrack, box: M.sideControlBox)
         }
         .foregroundStyle(.primary)
+    }
+
+    private var playPauseControl: some View {
+        let box = M.centerControlBox
+        return control(.togglePlayPause, box: box) {
+            glyph(.playPause, model.isPlaying ? "pause" : "play", symbol: M.playPauseSymbol(model.isPlaying),
+                  size: M.centerControlFont, box: box, flipped: false)
+        }
     }
 
     private func sideControl(_ button: NowPlayingCommand, box: CGSize) -> some View {

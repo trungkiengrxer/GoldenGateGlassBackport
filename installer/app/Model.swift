@@ -172,7 +172,7 @@ let islandEffects = [
     Effect(key: "timerNumericTransition", prefKey: "GGIsland.timerNumericTransition", title: "Timer Rolling Digits", detail: "Animate countdown digits when the Clock timer ticks.", defaultOn: false),
     Effect(key: "syncedLyrics", prefKey: "GGIsland.syncedLyrics", title: "Synced Lyrics", detail: "Show Apple Music-style synced lyrics in compact and expanded Now Playing (Apple Music, Spotify, and other players).", defaultOn: false),
     Effect(key: "lyricsBackdrop", prefKey: "GGIsland.lyricsBackdrop", title: "Lyrics Colorful Backdrop", detail: "Show an Apple Music-style animated artwork gradient behind expanded lyrics.", defaultOn: false),
-    Effect(key: "lyricsBackdropNotchMask", prefKey: "GGIsland.lyricsBackdropNotchMask", title: "Mask Top Area of Lyrics Backdrop", detail: "Keep the top sensor/notch area pure black over the colorful lyrics backdrop.", defaultOn: false),
+    Effect(key: "lyricsBackdropNotchMask", prefKey: "GGIsland.lyricsBackdropNotchMask", title: "Mask Top Area of Lyrics Backdrop", detail: "Keep the top sensor/notch area pure black over the colorful lyrics backdrop.", defaultOn: true),
 ]
 
 let spotlightEffects = [

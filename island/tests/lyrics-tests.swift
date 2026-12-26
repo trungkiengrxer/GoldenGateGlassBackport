@@ -868,9 +868,9 @@ struct LyricsTests {
         // Player lyrics toggle icon is always outline non-filled "quote.bubble" (Apple Music 0x10013186c).
         check(NowPlayingExpanded.lyricsToggleSymbol == "quote.bubble", "playerLyricsToggleAlwaysOutlineQuoteBubble")
 
-        // Opt-in lyrics toggle button centered at x = 28, 28 x 28, zero overlap with stock controls/timeline/artwork.
         let toggle = L.lyricsToggleButtonFrame
-        check(near(Double(toggle.midX), 28.0) && toggle.width == 28 && toggle.height == 28, "lyricsToggleFrame28x28AtX28")
+        check(near(Double(toggle.midX), Double(NP.expandedWidth - 28)) && toggle.width == 28 && toggle.height == 28, "lyricsToggleAtTrailingEdge")
+        check(L.shuffleFrame.contains(CGPoint(x: 28, y: toggle.midY)) && NP.control(at: CGPoint(x: L.shuffleFrame.maxX, y: toggle.midY)) == nil, "shuffleAtLeadingEdge")
         check(L.isLyricsToggleHit(CGPoint(x: toggle.midX, y: toggle.midY)), "lyricsToggleCenterHits")
         check(NP.control(at: CGPoint(x: toggle.minX, y: toggle.midY)) == nil
               && NP.control(at: CGPoint(x: toggle.midX, y: toggle.midY)) == nil
@@ -880,14 +880,24 @@ struct LyricsTests {
         check(!NP.artworkFrame.intersects(toggle), "lyricsToggleNoOverlapWithArtwork")
 
         // Expanded Lyrics card fits inside maximumExpandedWidth (408) and has non-overlapping header/pin/viewport targets.
-        check(L.width == 356 && L.height == 216 && L.width <= IslandGeometry.maximumExpandedWidth, "expandedLyricsFitsWithin408")
-        check(L.headerButton(at: CGPoint(x: L.playPauseButtonFrame.midX, y: L.playPauseButtonFrame.midY)) == .playPause,
-              "lyricsHeaderPlayPauseHit")
+        check(L.width == 356 && L.height == 228 && L.width <= IslandGeometry.maximumExpandedWidth, "expandedLyricsFitsWithin408")
+        // The lyric engine geometry (142 pt viewport, 0.38 anchor, 13 pt gaps) must not change with the chrome.
+        check(L.viewportHeight == 142 && L.activeAnchorFraction == 0.38 && L.lineSpacing == 13
+              && LyricsAnimationMetrics.lyricFontSize == 18, "lyricsEngineGeometryUnchanged")
+        // The player's header keeps its place; lyrics start below it and the buttons clear the 59 x 34 hole and the waveform.
+        check(L.artworkFrame == NP.artworkFrame && L.viewportTop >= NP.artworkFrame.maxY && L.viewportFrame.maxY <= L.height, "lyricsViewportBelowHeader")
+        let hole = CGRect(x: L.width / 2 - 29.5, y: 0, width: 59, height: 34)
+        let waveform = CGRect(x: L.width - NP.margin - NP.waveformFrame.width, y: NP.margin, width: NP.waveformFrame.width, height: NP.waveformFrame.height)
+        for button in [L.backButtonFrame, L.pinButtonFrame] {
+            check(!button.intersects(hole) && !button.intersects(waveform) && !button.intersects(L.viewportFrame), "lyricsButtonClearsHoleWaveformAndLyrics")
+        }
+        let modes = NowPlayingInfo(mediaRemote: ["kMRMediaRemoteNowPlayingInfoTitle": "Test", "kMRMediaRemoteNowPlayingInfoShuffleMode": 3, "kMRMediaRemoteNowPlayingInfoRepeatMode": 2])
+        check(modes?.shuffleMode == 3 && modes?.repeatMode == 2, "lyricsPlaybackModes")
         check(L.headerButton(at: CGPoint(x: L.backButtonFrame.midX, y: L.backButtonFrame.midY)) == .back,
               "lyricsHeaderBackHit")
         check(L.headerButton(at: CGPoint(x: L.pinButtonFrame.midX, y: L.pinButtonFrame.midY)) == .pin,
               "lyricsPinButtonHit")
-        check(!L.playPauseButtonFrame.intersects(L.backButtonFrame), "lyricsHeaderButtonsNoOverlap")
+        check(L.pinButtonFrame.midY == L.backButtonFrame.midY && !L.pinButtonFrame.intersects(L.backButtonFrame), "lyricsHeaderButtonsNoOverlap")
         check(L.isArtworkHit(CGPoint(x: L.artworkFrame.midX, y: L.artworkFrame.midY)), "lyricsArtworkHit")
 
         // Pin button takes priority over a lyric line frame underneath it.
@@ -1144,7 +1154,14 @@ struct LyricsTests {
 
         let lyricsFit = NSHostingController(rootView: NowPlayingLyricsExpanded(model: model))
             .sizeThatFits(in: CGSize(width: 500, height: 500))
-        check(lyricsFit == LyricsExpandedMetrics.size, "expandedLyricsViewSize356x216")
+        check(lyricsFit == LyricsExpandedMetrics.size, "expandedLyricsViewSize356x228")
+        check(!model.lyricsHovered, "lyricsButtonsHiddenAtRest")
+        model.lyricsHovered = true
+        let hoverFit = NSHostingController(rootView: NowPlayingLyricsExpanded(model: model))
+            .sizeThatFits(in: CGSize(width: 500, height: 500))
+        check(hoverFit == LyricsExpandedMetrics.size, "lyricsHoverPreservesSize")
+        check(hostingRendersPixels(NowPlayingLyricsExpanded(model: model), size: hoverFit), "lyricsHoverRenders")
+        model.lyricsHovered = false
         check(hostingRendersPixels(NowPlayingLyricsExpanded(model: model), size: LyricsExpandedMetrics.size),
               "expandedLyricsRendersWordSyncedPinned")
         model.toggleLyricsPinned()
@@ -1205,7 +1222,7 @@ struct LyricsTests {
     static func testRound4GlyphWaveAndBackdropMetrics() {
         typealias A = LyricsAnimationMetrics
 
-        // 1. GGIsland.lyricsBackdrop and GGIsland.lyricsBackdropNotchMask preferences default false and toggle cleanly.
+        // 1. GGIsland.lyricsBackdrop defaults off, GGIsland.lyricsBackdropNotchMask defaults on; both toggle cleanly.
         let defaults = IsolatedDefaults()
         check(lyricsBackdropPrefKey == "GGIsland.lyricsBackdrop", "lyricsBackdropPrefKeyExact")
         check(!showsLyricsBackdrop(defaults), "lyricsBackdropDefaultOff")
@@ -1214,7 +1231,7 @@ struct LyricsTests {
         defaults.set(false, forKey: lyricsBackdropPrefKey)
         check(!showsLyricsBackdrop(defaults), "lyricsBackdropReadsFalse")
         check(lyricsBackdropNotchMaskPrefKey == "GGIsland.lyricsBackdropNotchMask", "lyricsBackdropNotchMaskPrefKeyExact")
-        check(!showsLyricsBackdropNotchMask(defaults), "lyricsBackdropNotchMaskDefaultOff")
+        check(showsLyricsBackdropNotchMask(defaults), "lyricsBackdropNotchMaskDefaultOn")
         defaults.set(true, forKey: lyricsBackdropNotchMaskPrefKey)
         check(showsLyricsBackdropNotchMask(defaults), "lyricsBackdropNotchMaskReadsTrue")
         defaults.set(false, forKey: lyricsBackdropNotchMaskPrefKey)
@@ -1409,9 +1426,9 @@ struct LyricsTests {
             }
             check(maxNotchRGB <= 2.0 / 255.0, "expandedBackdropTopNotchBandPureBlack (maxRGB=\(maxNotchRGB))")
 
-            // Probe lower half (y = 145...205 pt, x = 24...270 pt) for vibrant chromatic backdrop pixels.
+            // Probe between the veil and the artwork (y = 100...168 pt, x = 24...270 pt) for vibrant backdrop pixels.
             var colorfulPixels = 0
-            for ptY in stride(from: 145, through: 205, by: 6) {
+            for ptY in stride(from: 100, through: 168, by: 6) {
                 let py = min(cardRep.pixelsHigh - 1, max(0, Int(round(CGFloat(ptY) * scaleY))))
                 for ptX in stride(from: 24, through: 270, by: 8) {
                     let px = min(cardRep.pixelsWide - 1, max(0, Int(round(CGFloat(ptX) * scaleX))))
@@ -1428,6 +1445,43 @@ struct LyricsTests {
         } else {
             check(false, "expandedBackdropRendersBitmap")
         }
+
+        // 2a. Everything around the 59 x 34 hole stays black, the active line is lit.
+        let longLines = (0..<7).map { i in
+            LyricLine(id: i, start: Double(i) * 3, end: Double(i) * 3 + 3, text: "Line \(i) runs under the camera hole")
+        }
+        model.setLyricsStatus(.loaded(LyricsDocument(kind: .line, provider: "lrclib", lines: longLines)))
+        for hovered in [false, true] {
+            model.lyricsHovered = hovered
+            let hv = NSHostingView(rootView: NowPlayingLyricsExpanded(model: model).background(Color.black))
+            hv.frame = CGRect(origin: .zero, size: cardSize)
+            hv.layoutSubtreeIfNeeded()
+            guard let holeRep = hv.bitmapImageRepForCachingDisplay(in: hv.bounds) else {
+                check(false, "holeRendersBitmap"); continue
+            }
+            hv.cacheDisplay(in: hv.bounds, to: holeRep)
+            let scale = CGFloat(holeRep.pixelsWide) / cardSize.width
+            func maxRGB(_ r: CGRect) -> CGFloat {
+                var top: CGFloat = 0
+                for y in Int(r.minY * scale)..<Int(r.maxY * scale) {
+                    for x in Int(r.minX * scale)..<Int(r.maxX * scale) {
+                        if let c = holeRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                            top = max(top, c.redComponent, c.greenComponent, c.blueComponent)
+                        }
+                    }
+                }
+                return top
+            }
+            let hole = maxRGB(CGRect(x: 140, y: 0, width: 76, height: 34))
+            check(hole < 0.06, "lyricsHoleSurroundingsStayBlack.hover=\(hovered) (\(hole))")
+            check(maxRGB(CGRect(x: 16, y: 114, width: 150, height: 24)) > 0.8, "lyricsActiveLineLit.hover=\(hovered)")
+            if let dir = ProcessInfo.processInfo.environment["LYRICS_RENDER_DIR"] {
+                try? holeRep.representation(using: .png, properties: [:])?
+                    .write(to: URL(fileURLWithPath: dir).appendingPathComponent("lyrics-hover-\(hovered).png"))
+            }
+        }
+        model.lyricsHovered = false
+        model.setLyricsStatus(.loaded(doc))
 
         // 2b. Top notch mask OFF: NO top black mask, colorful backdrop fills edge-to-edge.
         model.setLyricsBackdropNotchMask(false)
@@ -1466,7 +1520,7 @@ struct LyricsTests {
             let scaleX = CGFloat(offRep.pixelsWide) / cardSize.width
             let scaleY = CGFloat(offRep.pixelsHigh) / cardSize.height
             var maxChromaticOff: CGFloat = 0
-            for ptY in stride(from: 175, through: 205, by: 6) {
+            for ptY in stride(from: 100, through: 168, by: 6) { // above the (colorful) artwork
                 let py = min(offRep.pixelsHigh - 1, max(0, Int(round(CGFloat(ptY) * scaleY))))
                 for ptX in stride(from: 24, through: 240, by: 12) {
                     let px = min(offRep.pixelsWide - 1, max(0, Int(round(CGFloat(ptX) * scaleX))))
