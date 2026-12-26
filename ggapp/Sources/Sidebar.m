@@ -240,7 +240,32 @@ static BOOL platterMethodOK(Class c, const char *selName, const char *enc) {
     return t && strcmp(t, enc) == 0;
 }
 
+// Safari reserves the full sidebar width but aligns the button stack to the trailing edge.
+static Class safariGroup;
+static IMP oGlassRect;
+static NSRect hGlassRect(id self, SEL cmd) {
+    NSRect rect = ((NSRect (*)(id, SEL))oGlassRect)(self, cmd);
+    NSToolbarItem *item = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("item"));
+    NSView *group = item.view;
+    if (![group isKindOfClass:safariGroup] || !((BOOL (*)(id, SEL))objc_msgSend)(group, sel_registerName("isLocatedInSidebar"))) return rect;
+    NSView *stack = group.subviews.firstObject;
+    if (![stack isKindOfClass:NSStackView.class]) return rect;
+    CGFloat width = stack.fittingSize.width;
+    if (width > 0 && width < rect.size.width) {
+        if (group.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionLeftToRight)
+            rect.origin.x += rect.size.width - width;
+        rect.size.width = width;
+    }
+    return rect;
+}
+
 static BOOL installToolbarPlatterSync(void) {
+    safariGroup = NSClassFromString(@"CombinedSidebarTabGroupToolbarButton");
+    Class viewer = NSClassFromString(@"NSToolbarItemViewer");
+    if (safariGroup && platterMethodOK(safariGroup, "isLocatedInSidebar", "c16@0:8")
+        && platterMethodOK(viewer, "glassBackedViewRectInSelf", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8"))
+        ggSwizzle(viewer, sel_registerName("glassBackedViewRectInSelf"), (IMP)hGlassRect, &oGlassRect);
+
     // Check directly so compatibility.sh fault GG_FAIL_CLASS=NSToolbarPlatterView still leaves sidebar=on.
     Class platter = NSClassFromString(@"NSToolbarPlatterView");
     if (!platter
