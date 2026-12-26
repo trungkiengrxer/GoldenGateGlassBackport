@@ -3,6 +3,7 @@
 // WindowControlHook.m puts this view on _NSThemeWidget and calls gg_wc_update when AppKit updates the bezel.
 import AppKit
 import SwiftUI
+import simd
 
 typealias GGColorRGBA = (Double, Double, Double, Double)
 private let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -210,7 +211,9 @@ final class GGWCModel: ObservableObject {
     @Published var size: CGFloat = 14
     /// Drag gesture in progress (nil when not held): t = mouse translation, b = the part of the translation still inside
     /// the light frame (27 FlexValue.ResolvedLocalGesture, 0x190c20ae4), in SwiftUI axes (y down).
-    @Published var drag: GGWCDrag?
+    var drag: GGWCDrag?
+    @Published var flex = GGWCFlex()
+    var pressed: Bool { state != 1 && (state == 2 || drag != nil) }
 }
 
 struct GGWCDrag: Equatable { var t = CGSize.zero, b = CGSize.zero }
@@ -226,6 +229,54 @@ struct GGWCFlex: Equatable {
         let kx = k(drag.t.width, drag.b.width), ky = k(drag.t.height, drag.b.height), s = (w + 2) / w
         sx = s + kx - ky; sy = s + ky - kx
         dx = (drag.t.width < 0 ? -kx : kx) * w; dy = (drag.t.height < 0 ? -ky : ky) * w
+    }
+}
+
+/// Scale X/Y and drift X/Y share a clock. Consume the old target before switching targets,
+/// including a press that began and ended between display callbacks.
+struct GGWCMotion {
+    private var position: SIMD4<Double>
+    private var velocity = SIMD4<Double>.zero
+    private var acceleration = SIMD4<Double>.zero
+    private var target: SIMD4<Double>
+    private var last: CFTimeInterval = 0
+
+    var value: GGWCFlex {
+        var f = GGWCFlex()
+        (f.sx, f.sy, f.dx, f.dy) = (position.x, position.y, position.z, position.w)
+        return f
+    }
+    init(_ initial: GGWCFlex = GGWCFlex()) {
+        position = SIMD4(initial.sx, initial.sy, initial.dx, initial.dy)
+        target = position
+    }
+    var settled: Bool { position == target && velocity == .zero && acceleration == .zero }
+
+    mutating func set(_ f: GGWCFlex, at now: CFTimeInterval) {
+        let next = SIMD4<Double>(f.sx, f.sy, f.dx, f.dy)
+        guard next != target else { return }
+        advance(to: now)
+        target = next
+    }
+
+    mutating func advance(to now: CFTimeInterval) {
+        defer { last = now }
+        guard !settled else { return }
+        let w = 2 * Double.pi / 0.355
+        var dt = min(now - last, 1)
+        while dt > 0 {
+            let h = min(dt, 1.0 / 300)
+            velocity += acceleration * (h / 2)
+            position += velocity * h
+            acceleration = (target - position) * (w * w) - velocity * (0.8 * w)
+            velocity += acceleration * (h / 2)
+            dt -= h
+        }
+        if simd_abs(position - target).max() < 0.0005 && simd_abs(velocity).max() < 0.01 && simd_abs(acceleration).max() < 0.06 {
+            position = target
+            velocity = .zero
+            acceleration = .zero
+        }
     }
 }
 
@@ -269,14 +320,13 @@ struct GGWindowControl: View {
     @Environment(\.colorScheme) var scheme
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    // 27.3 FlexInteraction tracks while held (even when dragged off the light); ignore disabled state (state == 1).
-    var pressed: Bool { model.state != 1 && (model.state == 2 || model.drag != nil) }
+    var pressed: Bool { model.pressed }
     // Measured 26.6 states: 0 normal, 1 disabled, 2 pressed, 4 mouse inside the light group (rollover). Glyphs show on press/rollover.
     var revealGlyph: Bool { model.state == 2 || model.state == 4 }
     // 27.3 isDimmed (0x196140cac): disabled, or normal state with an inactive window; press/rollover shows color.
     var dimmed: Bool { model.state == 1 || (model.state == 0 && !model.active) }
     // 27.3 updateFlexEffect (0x190b3535c): identity when Reduce Motion is enabled or controlSize >= large.
-    var flex: GGWCFlex { pressed && !reduceMotion && model.size < 26 ? GGWCFlex(size: model.size, drag: model.drag ?? GGWCDrag()) : GGWCFlex() }
+    var flex: GGWCFlex { reduceMotion || model.state == 1 || model.size >= 26 ? GGWCFlex() : model.flex }
 
     var body: some View {
         let colors = GGWCColors(variant: model.variant, isDark: scheme == .dark, isDimmed: dimmed,
@@ -300,11 +350,8 @@ struct GGWindowControl: View {
             }
         }
         .frame(width: model.size, height: model.size)
-        // 27.3 windowControl FlexInteraction (0x190b35620): uses scaleSpringResponse/Damping (0.355/0.4) for press, drag,
-        // and release (tracking spring 0.1/1.0 is only for variant == .menu).
         .scaleEffect(x: flex.sx, y: flex.sy)
         .offset(x: flex.dx, y: flex.dy)
-        .animation(.spring(response: 0.355, dampingFraction: 0.4), value: flex)
         .opacity(model.obscured ? 0 : 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -317,7 +364,41 @@ protocol GGWCHostView: NSView {
 
 final class GGWCHost: NSHostingView<GGWindowControl>, GGWCHostView {
     let model: GGWCModel
+    private var motion = GGWCMotion()
+    private var link: CADisplayLink?
     var start: NSPoint?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { start = nil; model.drag = nil }
+        syncFlex()
+    }
+
+    private func syncFlex() {
+        if window == nil || model.state == 1 || model.size >= 26 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            motion = GGWCMotion()
+        } else {
+            let target = model.pressed ? GGWCFlex(size: model.size, drag: model.drag ?? GGWCDrag()) : GGWCFlex()
+            motion.set(target, at: CACurrentMediaTime())
+        }
+        if !motion.settled && link == nil {
+            let dl = displayLink(target: self, selector: #selector(tickFlex))
+            dl.add(to: .main, forMode: .common)
+            link = dl
+        }
+        publishFlex()
+    }
+
+    @objc private func tickFlex() {
+        motion.advance(to: CACurrentMediaTime())
+        publishFlex()
+    }
+
+    private func publishFlex() {
+        if motion.settled { link?.invalidate(); link = nil }
+        if model.flex != motion.value { model.flex = motion.value }
+    }
+
     init(model: GGWCModel) { self.model = model; super.init(rootView: GGWindowControl(model: model)) }
     required init(rootView: GGWindowControl) { model = rootView.model; super.init(rootView: rootView) }
     @MainActor required dynamic init?(coder: NSCoder) { fatalError() }
@@ -326,10 +407,13 @@ final class GGWCHost: NSHostingView<GGWindowControl>, GGWCHostView {
     func applyUpdate(variant: GGWCVariant, glyph: String, obscured: Bool, state: Int, active: Bool, size: CGFloat) {
         if model.variant != variant { model.variant = variant }
         if model.glyph != glyph { model.glyph = glyph }
-        if model.state != state { model.state = state }
         if model.active != active { model.active = active }
         if model.obscured != obscured { model.obscured = obscured }
-        if size > 0 && model.size != size { model.size = size }
+        if model.state != state || (size > 0 && model.size != size) {
+            if model.state != state { model.state = state }
+            if size > 0 && model.size != size { model.size = size }
+            syncFlex()
+        }
     }
 
     func applyDrag(at p: NSPoint, phase: Int) {
@@ -342,8 +426,9 @@ final class GGWCHost: NSHostingView<GGWindowControl>, GGWCHostView {
             let f: CGFloat = isFlipped ? 1 : -1   // to SwiftUI axes (y down)
             let d = GGWCDrag(t: CGSize(width: p.x - s.x, height: (p.y - s.y) * f), b: CGSize(width: bx, height: by * f))
             if model.drag != d { model.drag = d }
-        default: start = nil; if model.drag != nil { model.drag = nil }
+        default: start = nil; model.drag = nil
         }
+        syncFlex()
     }
 }
 
@@ -450,8 +535,7 @@ final class GGWCCatalystHost: NSView, GGWCHostView {
     private var appliedSize: CGFloat = 0
     private var hasUpdated = false
 
-    private var sx = GGSpring(value: 1, velocity: 0), sy = GGSpring(value: 1, velocity: 0)
-    private var dx = GGSpring(value: 0, velocity: 0), dy = GGSpring(value: 0, velocity: 0)
+    private var motion = GGWCMotion()
     private var glyphOp = GGSpring(value: 0, velocity: 0)
     private var displayLink: CADisplayLink?
     private var lastTick: CFTimeInterval = 0
@@ -659,10 +743,12 @@ final class GGWCCatalystHost: NSView, GGWCHostView {
 
     private func syncAnimation(animate: Bool) {
         if !animate { snapSprings(); return }
-        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
-        let settled = sx.settled(target: Double(f.sx)) && sy.settled(target: Double(f.sy))
-            && dx.settled(target: Double(f.dx)) && dy.settled(target: Double(f.dy)) && glyphOp.settled(target: gTarget)
-        if settled { snapSprings(); return }
+        if state == 1 || size >= 26 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            motion = GGWCMotion()
+        } else {
+            motion.set(targetFlex, at: CACurrentMediaTime())
+        }
+        if motion.settled && glyphOp.settled(target: revealGlyph ? 1 : 0) { snapSprings(); return }
         if displayLink == nil, window != nil {
             lastTick = CACurrentMediaTime()
             let dl = displayLink(target: self, selector: #selector(tick(_:)))
@@ -672,12 +758,8 @@ final class GGWCCatalystHost: NSView, GGWCHostView {
     }
 
     private func snapSprings() {
-        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
-        sx = GGSpring(value: Double(f.sx), velocity: 0)
-        sy = GGSpring(value: Double(f.sy), velocity: 0)
-        dx = GGSpring(value: Double(f.dx), velocity: 0)
-        dy = GGSpring(value: Double(f.dy), velocity: 0)
-        glyphOp = GGSpring(value: gTarget, velocity: 0)
+        motion = GGWCMotion(targetFlex)
+        glyphOp = GGSpring(value: revealGlyph ? 1 : 0, velocity: 0)
         applySpringsToLayers()
     }
 
@@ -685,15 +767,10 @@ final class GGWCCatalystHost: NSView, GGWCHostView {
         let now = CACurrentMediaTime()
         let dt = min(max(now - lastTick, 1.0 / 240.0), 0.05)
         lastTick = now
-        let f = targetFlex, gTarget = revealGlyph ? 1.0 : 0.0
-        sx.step(to: Double(f.sx), response: 0.355, damping: 0.4, dt: dt)
-        sy.step(to: Double(f.sy), response: 0.355, damping: 0.4, dt: dt)
-        dx.step(to: Double(f.dx), response: 0.355, damping: 0.4, dt: dt)
-        dy.step(to: Double(f.dy), response: 0.355, damping: 0.4, dt: dt)
+        let gTarget = revealGlyph ? 1.0 : 0.0
+        motion.advance(to: now)
         glyphOp.step(to: gTarget, response: 0.1, damping: 1.0, dt: dt)
-        let settled = sx.settled(target: Double(f.sx)) && sy.settled(target: Double(f.sy))
-            && dx.settled(target: Double(f.dx)) && dy.settled(target: Double(f.dy)) && glyphOp.settled(target: gTarget)
-        if settled {
+        if motion.settled && glyphOp.settled(target: gTarget) {
             snapSprings()
             dl.invalidate(); displayLink = nil; lastTick = 0
         } else {
@@ -703,9 +780,8 @@ final class GGWCCatalystHost: NSView, GGWCHostView {
 
     private func applySpringsToLayers() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        let identity = abs(sx.value - 1) < 1e-4 && abs(sy.value - 1) < 1e-4 && abs(dx.value) < 1e-4 && abs(dy.value) < 1e-4
-        content.transform = identity ? CATransform3DIdentity
-            : CATransform3DScale(CATransform3DMakeTranslation(dx.value, dy.value, 0), sx.value, sy.value, 1)
+        let f = motion.value
+        content.transform = CATransform3DScale(CATransform3DMakeTranslation(f.dx, f.dy, 0), f.sx, f.sy, 1)
         glyphLayer.opacity = Float(min(max(glyphOp.value, 0), 1))
         CATransaction.commit()
     }

@@ -189,8 +189,8 @@ func runLights() {
         expect(pb?.subviews.contains { !$0.isHidden } ?? false, "utility panel still shows its close light")
         // Holding the close button: AppKit runs a nested tracking loop inside sendEvent (measured: blocks about 3 s) in
         // eventTracking mode, where DispatchQueue.main blocks do not run, and it may exit after ~0.5 s because the real mouse
-        // button is not pressed; use a Timer in .common mode to capture early while held (press spring 0.1/1.0 settles after
-        // ~0.08 s), then release outside the button so the window does not close.
+        // button is not pressed; use a Timer in .common mode to capture the 0.355/0.4 spring near its first peak,
+        // then release outside the button so the window does not close.
         let close = w.standardWindowButton(.closeButton)!
         let p = close.convert(NSPoint(x: 7, y: 7), to: nil)
         after(0.05) { mouse(w, .leftMouseDown, p) }

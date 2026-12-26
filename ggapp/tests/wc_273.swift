@@ -64,6 +64,30 @@ let expectedK = (300.0 - 7.0) / 3825.649 + 7.0 / (4.0 * 3825.649)
 check(abs(dragRight.sx - (16.0 / 14.0 + expectedK)) < 1e-6 && abs(dragRight.sy - (16.0 / 14.0 - expectedK)) < 1e-6
       && abs(dragRight.dx - expectedK * 14.0) < 1e-6 && dragRight.dy == 0, "27.3 horizontal drag stretch/shrink/drift")
 
+// Press and release before the first display callback. Advancing only the new target loses this click.
+var motion = GGWCMotion()
+motion.set(liftOnly, at: 10)
+motion.set(GGWCFlex(), at: 10.016)
+let released = motion.value.sx
+check(released > 1 && released < 1.01, "16 ms press contributes motion without forcing a full lift")
+motion.advance(to: 10.080)
+check(motion.value.sx > released && motion.value.sx < 1.04 && motion.value.sy == motion.value.sx,
+      "short press keeps expanding after release, even before the first frame")
+let beforeRepress = motion.value
+motion.set(dragRight, at: 10.080)
+check(motion.value == beforeRepress, "repressing does not snap to the new target")
+motion.advance(to: 10.180)
+check(motion.value.dx > 0 && motion.value.sx > motion.value.sy && motion.value.dy == 0,
+      "drag drives independent stretch and drift axes")
+motion.set(GGWCFlex(), at: 10.180)
+motion.advance(to: 10.450)
+check(motion.value.sx < 1, "release rebounds below the resting scale")
+motion.advance(to: 11.400)
+check(motion.settled && motion.value == GGWCFlex(), "all axes return to exact identity and stop")
+motion.set(liftOnly, at: 12)
+motion.set(GGWCFlex(), at: 12)
+check(motion.settled && motion.value == GGWCFlex(), "zero elapsed time does not create a synthetic pulse")
+
 // 5. Disabled state guard & zoomKind / edited glyph selection.
 let m = GGWCModel()
 m.state = 1
