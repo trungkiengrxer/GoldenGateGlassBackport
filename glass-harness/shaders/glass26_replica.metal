@@ -11,6 +11,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Inline everything: uniforms are passed by value (see finish_sdf), and a real call copies the whole 270-320 byte struct for
+// every pixel. Without this the same pixels cost about 25% more GPU time (Quadro T1000).
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
+
 struct GlassBackgroundUniforms {        // 272 bytes, order and offsets per air.struct_type_info
     float4 displacement_mat;            //   0
     float  inner_refraction_amount;     //  16
@@ -517,7 +521,8 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
                                  : tex.sample(kSmp, uv, level(blur_lod(radius)));
         float3 c = clean(s.rgb) / fmax(s.a, 1e-6);
         float4 cur = float4(c, 1);
-        if (x.blur_fill_enabled) {
+        // All weights 0 (clear family, Control Center): the mix below returns c, no samples.
+        if (x.blur_fill_enabled && (u.blur_fill_lighten_opacity != 0 || u.blur_fill_darken_opacity != 0 || u.blur_fill_normal_opacity != 0)) {
             float lod = blur_lod(u.blur_fill_blur_radius);
             float2 off = lod * qtexel;
             float4 fs = (tex.sample(kSmp, src_uv - off, level(lod)) + tex.sample(kSmp, src_uv + off, level(lod))) * 0.5;
@@ -526,7 +531,9 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
             float3 mixed = lw * fmax(c, fill) + dw * fmin(c, fill) + (1 - (dw + lw)) * c;
             cur = float4(mix(mixed, fill, u.blur_fill_normal_opacity), 1);
         }
-        if (u.refraction_opacity > 0) {
+        float span = u.refraction_threshold1 - u.refraction_threshold0;
+        float t = saturate(fma(dist, 1 / span, -u.refraction_threshold0 / span)) * u.refraction_opacity;
+        if (t > 0) {   // weight 0 deep inside the glass: no sample
             float omag = lens(u.outer_refraction_amount, u.outer_refraction_inv_height, dist);
             float olod = blur_lod(ramp_radius(omag + dist, lo4, al4, u.blur_radius));
             float4 o = tex.sample(kSmp, omag * disp + src_uv, level(olod));
@@ -541,8 +548,6 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
                 float4 self = tex.sample(kSmp, src_uv, level(olod));
                 o += (1 - o.a) * self;
             }
-            float span = u.refraction_threshold1 - u.refraction_threshold0;
-            float t = saturate(fma(dist, 1 / span, -u.refraction_threshold0 / span)) * u.refraction_opacity;
             cur = mix(cur, float4(clean(o.rgb), o.a), t);   // 27 blends premultiplied samples directly, no re-unpremultiply
             if (margin_fill) cur = float4(cur.rgb / fmax(cur.a, 1e-6), 1);
         }
@@ -551,16 +556,18 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
             float3 cc = x.face_color_matrix_max_luma_complement > 0 ? luma_compress(cur.rgb, x.face_color_matrix_max_luma_complement) : cur.rgb;
             f.rgb = mix(cur.rgb, grade(cc, u.face_cm0, u.face_cm1, u.face_cm2), u.face_opacity);
         }
-        float bmag = lens(u.edge_bleed_amount, u.edge_bleed_inv_height, dist);
-        float4 b = tex.sample(kSmp, bmag * disp + src_uv, level(blur_lod(u.edge_bleed_blur_radius)));
-        float3 bg = grade(clean(b.rgb / fmax(b.a, 1e-6)), u.bleed_cm0, u.bleed_cm1, u.bleed_cm2);
         float bspan = u.edge_bleed_dist1 - u.edge_bleed_dist0;
         float bt = saturate(fma(dist, 1 / bspan, -u.edge_bleed_dist0 / bspan));
         float L = saturate(dot(f.rgb, float3(K(0x3E59999Au), K(0x3F372474u), K(0x3D93A92Au))));
         float k = u.bleed_darken.x * L + u.bleed_darken.y;
         k = k * k * bt;
         k = k * k * u.edge_bleed_opacity;
-        face = float4(mix(f.rgb, bg, k), f.a);
+        if (k != 0) {   // weight 0 (no edge bleed, or outside its band): no sample
+            float bmag = lens(u.edge_bleed_amount, u.edge_bleed_inv_height, dist);
+            float4 b = tex.sample(kSmp, bmag * disp + src_uv, level(blur_lod(u.edge_bleed_blur_radius)));
+            f.rgb = mix(f.rgb, grade(clean(b.rgb / fmax(b.a, 1e-6)), u.bleed_cm0, u.bleed_cm1, u.bleed_cm2), k);
+        }
+        face = f;
     }
 
     // Composite: face over shadow, then the black ring source-over.
@@ -626,14 +633,18 @@ static float4 glass_background_base27(float2 src_uv, float2 shadow, float2 ring_
 }
 
 // glass_background_base_inl: main SDF, shadow SDF, ring SDF (only when needed), then calls base27.
-static float4 base27_inl(float2 sdf_uv, float2 src_uv, SdfFragmentUniforms sdf,
+static float4 main_sdf(float2 sdf_uv, SdfFragmentUniforms sdf) {
+    int mode = int(sdf.arg.z);
+    return mode > -1 ? compute_sdf_with_mode(sdf_uv, mode, sdf) : float4(1e9, 0, 0, 0);
+}
+/// s = main_sdf, passed in because gg27_core also needs it for the highlight and the compiler does not merge the two.
+static float4 base27_inl(float4 s, float2 sdf_uv, float2 src_uv, SdfFragmentUniforms sdf,
                          GlassBackgroundUniforms27 u, GlassBackgroundUniformsExt x, texture2d<float> tex, float edr,
                          bool simple_sample = false, bool margin_fill = false) {
     int mode = int(sdf.arg.z);
     float cover = 0, dist = 0, fw = 1e-4;
     float2 grad = 0;
     if (mode > -1) {
-        float4 s = compute_sdf_with_mode(sdf_uv, mode, sdf);
         dist = s.x; grad = s.yz;
         fw = fmax(fwidth(s.x), K(0x38D1B717u));
         cover = saturate(0.5 - s.x / fw) * s.w;
@@ -798,7 +809,7 @@ fragment float4 r27_glass_background_sdf_all_lpf(VOut in [[stage_in]],
                                                  constant GlassBackgroundUniformsSdf27& u [[buffer(1)]],
                                                  constant GlassBackgroundUniformsExt& u_ext [[buffer(9)]],
                                                  constant float& edr_scale [[buffer(6)]]) {
-    return base27_inl(in.sdf_uv, in.src_uv, u.sdf, u.glass, u_ext, source_texture, edr_scale);
+    return base27_inl(main_sdf(in.sdf_uv, u.sdf), in.sdf_uv, in.src_uv, u.sdf, u.glass, u_ext, source_texture, edr_scale);
 }
 
 // =====================================================================================
@@ -946,6 +957,8 @@ constant Sig26 kSigs26[kNumSigs26] = {
 /// Index of the 26.6 recipe matching face_cm (tolerance 2e-3), -1 if no recipe matches.
 static int classify_sig26(GlassBackgroundUniforms g) {
     for (int s = 0; s < kNumSigs26; ++s) {
+        // Runs per pixel: reject on one value (the red offset, black k + fill.r fill.a) before building the whole matrix.
+        if (fabs(kSigs26[s].black * (1 - kSigs26[s].fill.w) + kSigs26[s].fill.x * kSigs26[s].fill.w - float(g.face_cm0.w)) > 3e-3) continue;
         half4 r0, r1, r2;
         ycc_face(kSigs26[s].black, kSigs26[s].white, kSigs26[s].sat, kSigs26[s].fill, r0, r1, r2);
         float4 d = fmax(fmax(fabs(float4(r0 - g.face_cm0)), fabs(float4(r1 - g.face_cm1))), fabs(float4(r2 - g.face_cm2)));
@@ -967,7 +980,17 @@ static int interp_sig26(GlassBackgroundUniforms g, thread float& t) {
     if (dot(c0, c0) + dot(c1, c1) + dot(c2, c2) < 1e-5 && g.blur_radius < 0.05) return 4;
     int best = -1;
     float bestRes = 4e-3;   // error of a face stored in half (12 values, each up to ~5e-4)
+    // Runs per pixel: reject recipes with the closed form of the same least squares fit before building their matrix. Recipe
+    // rows minus identity are A Y + B e_i, offset W (every kSigs26 fill is gray), so c.d and d.d only need three sums of c.
+    // 1e-4 (residual 1e-2) is well above bestRes: float and half rounding never reject a recipe the exact test accepts.
+    const float3 Y = float3(0.2126, 0.7152, 0.0722);
+    float cc = dot(c0, c0) + dot(c1, c1) + dot(c2, c2), cy = dot(c0.xyz + c1.xyz + c2.xyz, Y),
+          ci = c0.x + c1.y + c2.z, cw = c0.w + c1.w + c2.w;
     for (int s = 0; s < kNumSigs26; ++s) {
+        float k = 1 - kSigs26[s].fill.w, A = (kSigs26[s].white - kSigs26[s].black - kSigs26[s].sat) * k,
+              B = kSigs26[s].sat * k - 1, W = kSigs26[s].black * k + kSigs26[s].fill.x * kSigs26[s].fill.w;
+        float cd = A * cy + B * ci + W * cw, dd = 3 * (A * A * dot(Y, Y) + B * B + W * W) + 2 * A * B;
+        if (cd <= 0 || cc * dd - cd * cd > 1e-4 * dd) continue;
         half4 r0, r1, r2;
         ycc_face(kSigs26[s].black, kSigs26[s].white, kSigs26[s].sat, kSigs26[s].fill, r0, r1, r2);
         float4 d0 = float4(r0) - float4(1, 0, 0, 0), d1 = float4(r1) - float4(0, 1, 0, 0), d2 = float4(r2) - float4(0, 0, 1, 0);
@@ -1429,11 +1452,10 @@ static float4 gg27_core(VOut in, texture2d<float> source_texture, GlassBackgroun
     gg27_params(u.glass, xs, bleed, variant0, dark0, inact0, v, x, hl, t, texels_per_point(source_texture, u.glass));
     // Run base27 + gg27_highlight in unscaled SDR space, then apply edr_scale once to RGB (matches 27.3
     // GlassBackgroundFilter::render + render_vibrant_color_matrix, preventing top/bottom highlight HDR blowout).
-    float4 r = base27_inl(in.sdf_uv, in.src_uv, u.sdf, v, x, source_texture, 1.0, false, FC(kInBounds, !gg27_forced()));
+    float4 s = main_sdf(in.sdf_uv, u.sdf);
+    float4 r = base27_inl(s, in.sdf_uv, in.src_uv, u.sdf, v, x, source_texture, 1.0, false, FC(kInBounds, !gg27_forced()));
     // Highlight only on the automatic path (WindowServer); the forcing harness draws a separate highlight layer for comparison.
     // During show/hide animations, highlight intensity follows progress t.
-    int mode = int(u.sdf.arg.z);
-    float4 s = mode > -1 ? compute_sdf_with_mode(in.sdf_uv, mode, u.sdf) : float4(1e9, 0, 0, 0);
     if (hl.w >= 0 && !gg27_forced())
         r = mix(r, gg27_highlight(r, s.x, s.yz, FC(kGlassSize, gg27_size(u.glass, xs)), hl, gg27_in_bounds(u.glass)), t * gg27_hl_gain(u.glass));
     r.rgb *= edr_scale;
@@ -1812,3 +1834,5 @@ fragment float4 kf_highlight_vibrant(VOut in [[stage_in]],
     float4 c = float4(t, a) * mask;
     return c + (1 - c.a) * dst;
 }
+
+#pragma clang attribute pop
