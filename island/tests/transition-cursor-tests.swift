@@ -24,6 +24,16 @@ enum TransitionCursorTests {
             testA3MidThroughInertRetargetAndInertCancel()
             testA4ExpandedResponseScaleAndThroughInertLegs()
             test4BCursorHiderStateMachine()
+            let panel = makePanel()
+            defer { panel.retireDisplay() }
+            panel.show(.compact(leading: NSView(frame: NSRect(x: 0, y: 0, width: 64, height: 24)), trailing: nil))
+            for _ in 0..<90 { panel.advance(dt: 1.0 / 60) }
+            let sensor = panel.geometry.sensor
+            let wing = CGPoint(x: sensor.minX - 32, y: sensor.midY)
+            ok(panel.containsHit(screenPoint: wing), "wingIsInteractive")
+            panel.pointerMoved(true, at: panel.convertPoint(fromScreen: wing))
+            ok(!panel.cursorContext.pointerInside, "wingDoesNotHidePointer")
+            testSensorCursor()
         }
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
@@ -395,6 +405,33 @@ enum TransitionCursorTests {
            "a4.midThroughInertNilScalePreserves06xLeg2 (retargetGain=\(retargetLeg2Gain) normalGain=\(normalLeg2Gain))")
     }
 
+    @MainActor static func testSensorCursor() {
+        guard let glyph = IslandCursorGlyph(.arrow) else { ok(false, "arrowAvailable"); return }
+        ok(IslandCursorGlyph(.iBeam) == nil && IslandCursorGlyph(.pointingHand) == nil, "ignoreTextAndHand")
+        let sensor = IslandGeometry(screen: CGRect(x: 0, y: 0, width: 1920, height: 1080), scale: 1).inert
+        let center = CGPoint(x: sensor.frame.midX, y: sensor.frame.midY)
+        ok(glyph.contact(at: center, in: sensor) != nil, "arrowOverSensor")
+        ok(glyph.contact(at: CGPoint(x: sensor.frame.minX - 2, y: center.y), in: sensor) != nil,
+           "arrowBodyIntersectsBeforeHotspot")
+        ok(glyph.contact(at: CGPoint(x: sensor.frame.maxX + 8, y: center.y), in: sensor) == nil, "adjunctClear")
+        var motion = IslandCursorMotion()
+        motion.update(contact: center, pointer: center, snap: false)
+        motion.step(0.1, pointer: center)
+        ok(motion.scale > 0.001 && motion.scale < 1, "shrinkInFlight")
+        motion.step(0.2, pointer: center)
+        ok(motion.scale == 0.001, "shrinkComplete")
+        motion.update(contact: nil, pointer: center, snap: false)
+        motion.step(0.01, pointer: CGPoint(x: center.x + 32, y: center.y))
+        ok(abs(motion.scale - 0.5) < 0.002, "halfDistanceClamp")
+        motion.step(0.01, pointer: CGPoint(x: center.x + 64, y: center.y))
+        ok(motion.scale == 1, "fastExitRestoresImmediately")
+        motion.update(contact: center, pointer: center, snap: true)
+        ok(motion.scale == 0.001, "topEdgeSnap")
+        motion.update(contact: nil, pointer: center, snap: false)
+        motion.step(0.3, pointer: center)
+        ok(motion.scale == 1, "stationaryExitRestores")
+    }
+
     // MARK: - 4B: IslandCursorHider state machine, watchdog, idempotence, notifications, deinit, fail-closed
 
     @MainActor static func test4BCursorHiderStateMachine() {
@@ -431,11 +468,14 @@ enum TransitionCursorTests {
                "4b.zone\(z)HidesIdempotently (hide=\(hideCalls) show=\(showCalls))")
         }
 
-        // 2. Entering .expanded immediately unhides and disarms watchdog; double-unhide is idempotent.
-        let expandedCtx = IslandCursorContext(
+        // 2. The expanded sensor remains active; moving onto expanded content restores the cursor.
+        var expandedCtx = IslandCursorContext(
             pointerInside: true, zone: .expanded(.standard),
             campoCoveredOrCollapsing: false, isDraggingOrPanning: false, isPanelHiddenOrIdleHidden: false
         )
+        hider.update(context: expandedCtx)
+        ok(hider.isHidden && showCalls == 0, "4b.expandedSensorRemainsActive")
+        expandedCtx.pointerInside = false
         hider.update(context: expandedCtx)
         hider.forceUnhide() // idempotent double unhide
         ok(!hider.isHidden && !hider.isWatchdogActive && hideCalls == 1 && showCalls == 1,
@@ -574,5 +614,22 @@ enum TransitionCursorTests {
         let expandedAfterClick: Bool = { if case .expanded = livePanel.zone { return true }; return false }()
         ok(expandedAfterClick && panelHides == 2 && panelShows == 2,
            "4b.panelClickToExpandNoRedundantHideShow (zone=\(livePanel.zone) hides=\(panelHides) shows=\(panelShows))")
+        for _ in 0..<90 { livePanel.advance(dt: 1.0 / 60) }
+        livePanel.reduceMotion = true
+        let sensor = livePanel.geometry.sensor
+        let center = livePanel.convertPoint(fromScreen: CGPoint(x: sensor.midX, y: sensor.midY))
+        livePanel.pointerMoved(true, at: center)
+        ok(livePanel.cursorHider.isHidden && livePanel.cursorHider.motion.scale == 0.001, "expandedSensorReducedMotion")
+        livePanel.pointerMoved(true, at: CGPoint(x: center.x, y: center.y - 70))
+        ok(!livePanel.cursorHider.isHidden && livePanel.pointer != nil, "expandedContentKeepsHover")
+        livePanel.pointerMoved(true, at: center)
+        livePanel.isCursorCaptureActive = { true }
+        livePanel.cursorHider.checkWatchdog()
+        ok(!livePanel.cursorHider.isHidden && panelShows == panelHides && livePanel.pointer != nil, "captureRestoresWithoutHoverExit")
+        livePanel.isCursorCaptureActive = { false }
+        livePanel.show(.compact(leading: NSView(frame: CGRect(x: 0, y: 0, width: 64, height: 24)), trailing: nil))
+        livePanel.advance(dt: 1.0 / 60)
+        livePanel.pointerMoved(true, at: CGPoint(x: center.x - 60, y: center.y))
+        ok(!livePanel.cursorHider.isHidden && livePanel.pointer != nil && panelShows == panelHides, "compactWingKeepsHover")
     }
 }

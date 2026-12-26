@@ -1788,6 +1788,9 @@ final class IslandHost {
     }
 
     private func wirePanelCallbacks(_ win: IslandPanel, displayID: CGDirectDisplayID) {
+        win.isCursorCaptureActive = { [weak self] in
+            self?.latestPrivacyIndicators.contains(.screenRecording) == true || self?.mediaMonitor?.hasSharingActivity == true
+        }
         win.onContentRevealed = { [weak self] in
             self?.syncPresentation()
             self?.syncOutsideClickMonitors()

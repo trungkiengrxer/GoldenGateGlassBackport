@@ -352,6 +352,9 @@ struct IslandCursorDriver {
     var enableBackgroundCursor: () -> Bool
     var hideCursor: () -> Bool
     var showCursor: () -> Void
+    var currentCursor: () -> NSCursor? = { .arrow }
+    var location: () -> CGPoint? = { nil }
+    var cursorSeed: () -> UInt32? = { nil }
 
     static func system(
         displayID: CGDirectDisplayID,
@@ -364,6 +367,10 @@ struct IslandCursorDriver {
         var available: Bool?
         let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
 
+        // 25G72 SkyLight 0x7ff80938e77b: shared cursor seed, no arguments, UInt32 result.
+        let seed = symbolLookup(UnsafeMutableRawPointer(bitPattern: -2), "SLSCurrentCursorSeed").map {
+            unsafeBitCast($0, to: (@convention(c) () -> UInt32).self)
+        }
         return IslandCursorDriver(
             enableBackgroundCursor: {
                 if let cached = available { return cached }
@@ -395,7 +402,10 @@ struct IslandCursorDriver {
             },
             showCursor: {
                 _ = CGDisplayShowCursor(displayID)
-            }
+            },
+            currentCursor: { NSCursor.currentSystem },
+            location: { NSEvent.mouseLocation },
+            cursorSeed: { seed?() }
         )
     }
 }
@@ -407,16 +417,11 @@ struct IslandCursorContext: Equatable {
     var isDraggingOrPanning: Bool
     var isPanelHiddenOrIdleHidden: Bool
 
-    var shouldHideCursor: Bool {
-        guard pointerInside,
-              !campoCoveredOrCollapsing,
-              !isDraggingOrPanning,
-              !isPanelHiddenOrIdleHidden else { return false }
-        switch zone {
-        case .inert, .compact, .minimal: return true
-        case .expanded: return false
-        }
+    var allowsCursorEffect: Bool {
+        !campoCoveredOrCollapsing && !isDraggingOrPanning && !isPanelHiddenOrIdleHidden
     }
+
+    var shouldHideCursor: Bool { pointerInside && allowsCursorEffect }
 }
 
 /// Safe, idempotent 1:1 balanced cursor-hiding state machine for `IslandPanel` hover.
@@ -424,7 +429,54 @@ struct IslandCursorContext: Equatable {
 /// invalidation, deinit), and a lightweight failsafe watchdog timer active ONLY while `isHidden == true`.
 final class IslandCursorHider {
     private(set) var isHidden = false
-    private let driver: IslandCursorDriver
+    let driver: IslandCursorDriver
+    private let sprite = CALayer()
+    private(set) var motion = IslandCursorMotion()
+    private(set) var glyph: IslandCursorGlyph?
+    private var lastFrame: CFTimeInterval = 0
+
+    private var sampledSeed: UInt32?
+    private var sampledAt = -Double.infinity
+
+    func prepareGlyph() -> IslandCursorGlyph? {
+        let now = CACurrentMediaTime(), seed = driver.cursorSeed()
+        if seed != sampledSeed || now - sampledAt >= watchdogInterval {
+            sampledSeed = seed
+            sampledAt = now
+            glyph = driver.currentCursor().flatMap(IslandCursorGlyph.init)
+        }
+        return glyph
+    }
+
+    func draw(contact: CGPoint?, at point: CGPoint, in panel: IslandPanel, snap: Bool) {
+        guard let glyph else { forceUnhide(); return }
+        let now = CACurrentMediaTime()
+        if !isHidden {
+            guard contact != nil else { return }
+            hideIfNeeded()
+            guard isHidden else { self.glyph = nil; return }
+            lastFrame = now
+        }
+        motion.update(contact: contact, pointer: point, snap: snap)
+        if motion.moving { motion.step(now - lastFrame, pointer: point) }
+        lastFrame = now
+        guard contact != nil || motion.growing else { forceUnhide(); return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sprite.superlayer == nil {
+            sprite.contents = glyph.image
+            sprite.bounds = CGRect(origin: .zero, size: glyph.size)
+            sprite.zPosition = 2
+            panel.contentView?.layer?.addSublayer(sprite)
+        }
+        let anchor = motion.anchor ?? point
+        sprite.anchorPoint = CGPoint(x: (glyph.hotspot.x + anchor.x - point.x) / glyph.size.width,
+                                     y: 1 - (glyph.hotspot.y + point.y - anchor.y) / glyph.size.height)
+        sprite.position = panel.convertPoint(fromScreen: anchor)
+        sprite.setAffineTransform(CGAffineTransform(scaleX: motion.scale, y: motion.scale))
+        sprite.isHidden = motion.scale <= 0.001
+        CATransaction.commit()
+    }
     private let watchdogInterval: TimeInterval
     private let notificationCenter: NotificationCenter?
     private let isPointerStillInside: () -> Bool
@@ -486,6 +538,11 @@ final class IslandCursorHider {
     func forceUnhide() {
         disarmWatchdog()
         guard isHidden else { return }
+        sampledAt = -Double.infinity
+        glyph = nil
+        sprite.removeFromSuperlayer()
+        sprite.contents = nil
+        motion = IslandCursorMotion()
         isHidden = false
         driver.showCursor()
     }
@@ -843,6 +900,9 @@ final class IslandPanel: NSPanel {
     private var isPointerDragging = false
     private var retired = false
     private(set) var cursorHider: IslandCursorHider!
+    var isCursorCaptureActive: () -> Bool = { false }
+    private var cursorPoint: CGPoint?
+    private var previousCursorPoint: CGPoint?
     private var followsShape = false         // in-place resize: centered content is sized to the current shape each frame
     private var incoming: [(NSView, Anchor)] = []
     private var outgoing: [(NSView, Anchor)] = []
@@ -1062,14 +1122,17 @@ final class IslandPanel: NSPanel {
         cursorHider = IslandCursorHider(
             driver: resolvedCursorDriver,
             isPointerStillInside: { [weak self] in
-                guard let self, self.cursorContext.shouldHideCursor else { return false }
-                let pt = NSEvent.mouseLocation
-                if islandPath(self.displayedShape).contains(pt) { return true }
-                if let adj = self.displayedAdjunctShape, islandPath(adj).contains(pt) { return true }
-                return false
+                guard let self, self.cursorContext.allowsCursorEffect,
+                      let hider = self.cursorHider, let point = hider.driver.location() ?? self.cursorPoint,
+                      let glyph = hider.prepareGlyph() else { return false }
+                if hider.motion.growing { return self.frame.contains(point) && !self.link.isPaused }
+                return glyph.contact(at: point, in: self.cursorSensor) != nil
             },
             onWatchdogForceUnhide: { [weak self] in
                 guard let self else { return }
+                let point = self.cursorHider.driver.location() ?? self.cursorPoint
+                self.cursorPoint = point
+                if let point, self.containsHit(screenPoint: point) { return }
                 self.island.resetTracking()
                 guard self.pointer != nil else { return }
                 self.pointer = nil
@@ -1102,20 +1165,46 @@ final class IslandPanel: NSPanel {
         orderOut(nil)
     }
 
+    // MenuBarAgent 26C5047e 0x10012fda4, 0x10014065c, 0x10013966c: fixed sensor covering,
+    // independent of compact wings, adjunct, hover and expanded content. [I] Reuse the privacy envelope.
+    private var cursorSensor: IslandShape {
+        if zone == .inert { return animator.isSettled ? displayedShape : geometry.inert }
+        let f = geometry.panMinimumSensor
+        return IslandShape(frame: f, cornerRadius: f.height / 2)
+    }
+
     var cursorContext: IslandCursorContext {
         IslandCursorContext(
-            pointerInside: pointer != nil,
+            pointerInside: cursorPoint.flatMap { cursorHider?.glyph?.contact(at: $0, in: cursorSensor) } != nil,
             zone: zone,
             campoCoveredOrCollapsing: campoOwnsPrimary || campoTakeoverCollapsing || campoState != .idle,
-            isDraggingOrPanning: isPointerDragging
+            isDraggingOrPanning: isPointerDragging || NSEvent.pressedMouseButtons != 0
                 || abs(panX.value) > 0.01 || abs(panY.value) > 0.01
                 || abs(panX.target) > 0.01 || abs(panY.target) > 0.01,
-            isPanelHiddenOrIdleHidden: hidden || retired || !isVisible || alphaValue <= 0.01
+            isPanelHiddenOrIdleHidden: hidden || retired || !isVisible || alphaValue <= 0.01 || pending != nil || isCursorCaptureActive()
         )
     }
 
     private func syncCursorHiding() {
-        cursorHider?.update(context: cursorContext)
+        guard let hider = cursorHider, cursorPoint != nil || hider.isHidden else { return }
+        guard cursorContext.allowsCursorEffect, let point = hider.driver.location() ?? cursorPoint,
+              frame.contains(point) else { hider.forceUnhide(); return }
+        cursorPoint = point
+        let sensor = cursorSensor
+        let near = sensor.frame.insetBy(dx: -NSCursor.arrow.image.size.width, dy: -NSCursor.arrow.image.size.height)
+        guard hider.isHidden || near.contains(point), let glyph = hider.prepareGlyph() else {
+            hider.forceUnhide()
+            return
+        }
+        let contact = glyph.contact(at: point, in: sensor)
+        if contact == nil && (!hider.isHidden || reduceMotion) { hider.forceUnhide(); return }
+        // [I] Approximate the top-edge ray test (SkyLight 0x18277d75c) with the last movement vector.
+        let last = previousCursorPoint ?? point
+        let dx = point.x - last.x, dy = point.y - last.y
+        let snap = dy > 0 && dy >= 0.75 * hypot(dx, dy) &&
+            abs(point.x + dx / dy * (geometry.screen.maxY - point.y) - sensor.frame.midX) <= sensor.frame.width / 2
+        hider.draw(contact: contact, at: point, in: self, snap: reduceMotion || snap)
+        if hider.motion.moving { wake() }
     }
 
     private func applyContentsScale(_ scale: CGFloat) {
@@ -1705,7 +1794,7 @@ final class IslandPanel: NSPanel {
         if pending == nil && !campoTakeoverCollapsing && animator.isSettled && !tweens.contains(false) && adjunctSettled {
             for (v, _) in outgoing where v.superview === back.view { v.removeFromSuperview() }
             outgoing = []
-            link.isPaused = true
+            link.isPaused = !cursorHider.motion.moving
         }
     }
 
@@ -1911,11 +2000,17 @@ final class IslandPanel: NSPanel {
     }
 
     fileprivate func clicked() { onClick?() }
+    fileprivate func trackCursor(at windowPoint: NSPoint) {
+        previousCursorPoint = cursorPoint
+        cursorPoint = convertPoint(toScreen: windowPoint)
+        syncCursorHiding()
+    }
+
     func pointerMoved(_ inside: Bool, at windowPoint: NSPoint) {
         let wasInside = pointer != nil
         pointer = inside ? convertPoint(toScreen: windowPoint) : nil
         updateHover()
-        syncCursorHiding()
+        trackCursor(at: windowPoint)
         wake()
         if inside != wasInside { onHover?(inside) }
         onPointerMove?(inside ? contentPoint(windowPoint) : nil)
@@ -1927,6 +2022,7 @@ final class IslandPanel: NSPanel {
         case .changed: break
         case .ended:
             isPointerDragging = false
+            cursorPoint = nil // Do not hide again on the click that opens expanded content.
             let inside = containsHit(windowPoint: windowPoint)
             let wasInside = pointer != nil
             pointer = inside ? convertPoint(toScreen: windowPoint) : nil
@@ -1975,6 +2071,7 @@ private final class IslandView: NSView {
     private func track(_ e: NSEvent) {
         let now = hitPath?.contains(convert(e.locationInWindow, from: nil)) == true
         if now || now != inside { inside = now; panel?.pointerMoved(now, at: e.locationInWindow) }
+        else { panel?.trackCursor(at: e.locationInWindow) }
     }
     override func mouseMoved(with event: NSEvent) { track(event) }
     override func mouseEntered(with event: NSEvent) { track(event) }
