@@ -1,26 +1,48 @@
 // State and actions of the management app (machine checks, GGApp.* keys, kill-switch, guard, uninstall).
 // The pure parts (effect list, log parsing, machine check codes) live in Model.swift, which is tested.
 import AppKit
+import Darwin
 import Observation
 import notify
 
+private struct GlassLogCacheEntry: Sendable {
+    let stamp: FileStamp
+    let tail: String
+    let reports: [FeatureStatus]
+}
+
+private struct RefreshSnapshot: Sendable {
+    let problemCode: Int32?
+    let daemonRunning: Bool
+    let agentRunning: Bool
+    let glassActive: Bool
+    let glassFeatures: [FeatureStatus]
+    let appFeatures: [FeatureStatus]
+    let islandFeatures: [FeatureStatus]
+    let sessionOn: Bool
+    let excluded: [String]
+    let featureLogCache: FeatureLogCache
+    let glassLogCache: GlassLogCacheEntry?
+}
+
 @Observable @MainActor
 final class Store {
-    static let sharedDir = "/Users/Shared/GoldenGate"
-    static let disableFile = sharedDir + "/disable"
-    static let glassLog = "/Library/Logs/WindowServer/GoldenGate/ggglass.log"
-    static let bootsFile = "/Library/Logs/WindowServer/GoldenGate/boots.plist"
-    static let loader = "/Library/GoldenGate/app/GGAppLoader.dylib"
-    static let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
-    static let logsDir = home + "/Library/Logs/GoldenGate"
-    static let userCacheDir: String? = {
+    nonisolated static let sharedDir = "/Users/Shared/GoldenGate"
+    nonisolated static let disableFile = sharedDir + "/disable"
+    nonisolated static let glassLog = "/Library/Logs/WindowServer/GoldenGate/ggglass.log"
+    nonisolated static let bootsFile = "/Library/Logs/WindowServer/GoldenGate/boots.plist"
+    nonisolated static let loader = "/Library/GoldenGate/app/GGAppLoader.dylib"
+    nonisolated static let home = ProcessInfo.processInfo.environment["GG_HOME"] ?? NSHomeDirectory()
+    nonisolated static let logsDir = home + "/Library/Logs/GoldenGate"
+    nonisolated static let userCacheDir: String? = {
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
         let n = confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count)
         guard n > 0, n <= buf.count else { return nil }
         let path = String(cString: buf)
         return path.hasSuffix("/") ? String(path.dropLast()) : path
     }()
-    static let iconAgentLogDir: String? = userCacheDir.map { $0 + "/com.apple.iconservicesagent/GoldenGate" }
+    nonisolated static let iconAgentLogDir: String? = userCacheDir.map { $0 + "/com.apple.iconservicesagent/GoldenGate" }
+    private static let focusRefreshCooldown: TimeInterval = 5.0
 
     var language: UILanguage = UILanguage.parse(UserDefaults.standard.string(forKey: UILanguage.prefKey))
     private var problemCode: Int32?
@@ -42,6 +64,11 @@ final class Store {
     var pendingSystemRestartKeys: [String] = []
     var pendingAppEffectKeys: [String] = []
     private var hasRestartFailure = false
+    private var isRefreshing = false
+    private var pendingRefreshIncludeMachineCheck: Bool?
+    private var lastRefreshCompletedAt: TimeInterval?
+    private var featureLogCache = FeatureLogCache()
+    private var glassLogCache: GlassLogCacheEntry?
     var restartFailure: String? {
         guard hasRestartFailure else { return nil }
         return language == .vietnamese
@@ -64,32 +91,159 @@ final class Store {
         pendingAppEffectKeys.removeAll()
     }
 
-    func refresh() {
+    private func syncFastState() {
         language = UILanguage.parse(UserDefaults.standard.string(forKey: UILanguage.prefKey))
-        let check = Bundle.main.path(forResource: "check", ofType: "sh") ?? ""
-        problemCode = run("/bin/zsh", [check]).status
-        daemonRunning = run("/bin/launchctl", ["print", "system/com.goldengateglass.daemon"]).status == 0
-        agentRunning = run("/bin/launchctl", ["print", "gui/\(getuid())/com.goldengateglass.agent"]).status == 0
-        let ws = Int32(run("/usr/bin/pgrep", ["-x", "WindowServer"]).out.split(separator: "\n").first ?? "") ?? 0
-        let glassTail = tail(Self.glassLog, bytes: 256 * 1024)
-        glassActive = ws > 0 && glassLoaded(log: glassTail, windowServerPID: ws)
-        glassFeatures = latestFeatureStatuses(parseFeatureStatuses(log: glassTail), pid: ws)
-        let dirs = Array(Set(logDirs())).sorted()
-        var appReports = dirs.flatMap { parseFeatureStatuses(log: tail($0 + "/ggapp.log", bytes: 256 * 1024)) }
-        if let iconDir = Self.iconAgentLogDir {
-            appReports += parseFeatureStatuses(log: tail(iconDir + "/ggicon.log", bytes: 256 * 1024))
-        }
-        appFeatures = latestFeatureStatuses(appReports)
-        let islandReports = parseFeatureStatuses(log: tail(Self.logsDir + "/ggisland.log", bytes: 256 * 1024))
-        islandFeatures = latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports))
-        sessionOn = run("/bin/launchctl", ["getenv", "DYLD_INSERT_LIBRARIES"]).out.contains(Self.loader)
         glassOff = FileManager.default.fileExists(atPath: Self.disableFile)
         appOff = pref("GGApp.disable") ?? false
         values = Dictionary(uniqueKeysWithValues: allEffects.map { ($0.key, pref($0.prefKey) ?? $0.defaultOn) })
         logLevel = LogLevel.parse(stringPref(logLevelPrefKey))
-        excluded = excludedBundleIDs(
+    }
+
+    func refreshOnWindowFocus() {
+        refresh(force: false, includeMachineCheck: false)
+    }
+
+    func refresh(force: Bool = true, includeMachineCheck: Bool = false) {
+        syncFastState()
+        let runCheck = includeMachineCheck || problemCode == nil
+        if !force {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard shouldStartAutoRefresh(
+                lastCompletedAt: lastRefreshCompletedAt,
+                now: now,
+                cooldown: Self.focusRefreshCooldown,
+                inFlight: isRefreshing
+            ) else { return }
+        }
+        if isRefreshing {
+            pendingRefreshIncludeMachineCheck = (pendingRefreshIncludeMachineCheck ?? false) || runCheck
+            return
+        }
+
+        isRefreshing = true
+        let checkPath = runCheck ? (Bundle.main.path(forResource: "check", ofType: "sh") ?? "") : nil
+        let existingProblemCode = problemCode
+        let uid = getuid()
+        let currentFeatureCache = featureLogCache
+        let currentGlassCache = glassLogCache
+
+        Task { [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                await Self.collectSystemSnapshot(
+                    checkPath: checkPath,
+                    existingProblemCode: existingProblemCode,
+                    uid: uid,
+                    featureLogCache: currentFeatureCache,
+                    glassLogCache: currentGlassCache
+                )
+            }.value
+            guard let self else { return }
+            self.problemCode = snapshot.problemCode
+            self.daemonRunning = snapshot.daemonRunning
+            self.agentRunning = snapshot.agentRunning
+            self.glassActive = snapshot.glassActive
+            self.glassFeatures = snapshot.glassFeatures
+            self.appFeatures = snapshot.appFeatures
+            self.islandFeatures = snapshot.islandFeatures
+            self.sessionOn = snapshot.sessionOn
+            self.excluded = snapshot.excluded
+            self.featureLogCache = snapshot.featureLogCache
+            self.glassLogCache = snapshot.glassLogCache
+            self.lastRefreshCompletedAt = ProcessInfo.processInfo.systemUptime
+            self.isRefreshing = false
+            if let nextCheck = self.pendingRefreshIncludeMachineCheck {
+                self.pendingRefreshIncludeMachineCheck = nil
+                self.refresh(force: true, includeMachineCheck: nextCheck)
+            }
+        }
+    }
+
+    private nonisolated static func collectSystemSnapshot(
+        checkPath: String?,
+        existingProblemCode: Int32?,
+        uid: uid_t,
+        featureLogCache initialFeatureCache: FeatureLogCache,
+        glassLogCache existingGlassCache: GlassLogCacheEntry?
+    ) async -> RefreshSnapshot {
+        async let daemonTask = Task.detached(priority: .userInitiated) {
+            Self.run("/bin/launchctl", ["print", "system/com.goldengateglass.daemon"]).status == 0
+        }.value
+        async let agentTask = Task.detached(priority: .userInitiated) {
+            Self.run("/bin/launchctl", ["print", "gui/\(uid)/com.goldengateglass.agent"]).status == 0
+        }.value
+        async let sessionTask = Task.detached(priority: .userInitiated) {
+            Self.run("/bin/launchctl", ["getenv", "DYLD_INSERT_LIBRARIES"]).out.contains(Self.loader)
+        }.value
+        async let checkTask: Int32? = {
+            guard let checkPath else { return existingProblemCode }
+            return await Task.detached(priority: .userInitiated) {
+                Self.run("/bin/zsh", [checkPath]).status
+            }.value
+        }()
+
+        let ws = Self.windowServerPID()
+        let glassEntry: GlassLogCacheEntry?
+        let glassActive: Bool
+        let glassFeatures: [FeatureStatus]
+        if let stamp = Self.fileStamp(Self.glassLog) {
+            let entry: GlassLogCacheEntry
+            if let existing = existingGlassCache, existing.stamp == stamp {
+                entry = existing
+            } else {
+                let content = Self.tail(Self.glassLog, bytes: 256 * 1024)
+                entry = GlassLogCacheEntry(stamp: stamp, tail: content, reports: parseFeatureStatuses(log: content))
+            }
+            glassEntry = entry
+            glassActive = ws > 0 && glassLoaded(log: entry.tail, windowServerPID: ws)
+            glassFeatures = latestFeatureStatuses(entry.reports, pid: ws)
+        } else {
+            glassEntry = nil
+            glassActive = false
+            glassFeatures = []
+        }
+
+        let dirs = Self.existingLogDirs()
+        var cache = initialFeatureCache
+        var activeLogPaths: Set<String> = [Self.logsDir + "/ggisland.log"]
+        var appReports: [FeatureStatus] = []
+        for dir in dirs {
+            let appLog = dir + "/ggapp.log"
+            activeLogPaths.insert(appLog)
+            appReports += cache.reports(for: appLog, stamp: Self.fileStamp, read: { Self.tail($0, bytes: 256 * 1024) })
+        }
+        if let iconDir = Self.iconAgentLogDir {
+            let iconLog = iconDir + "/ggicon.log"
+            activeLogPaths.insert(iconLog)
+            appReports += cache.reports(for: iconLog, stamp: Self.fileStamp, read: { Self.tail($0, bytes: 256 * 1024) })
+        }
+        let appFeatures = latestFeatureStatuses(appReports)
+
+        let islandReports = cache.reports(
+            for: Self.logsDir + "/ggisland.log",
+            stamp: Self.fileStamp,
+            read: { Self.tail($0, bytes: 256 * 1024) }
+        )
+        let islandFeatures = latestFeatureStatuses(islandReports, pid: latestReportingPID(islandReports))
+        cache.prune(keeping: activeLogPaths)
+
+        let excluded = excludedBundleIDs(
             guardDirs: dirs.map { $0 + "/guard" },
             list: { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] }
+        )
+
+        let (problemCode, daemonRunning, agentRunning, sessionOn) = await (checkTask, daemonTask, agentTask, sessionTask)
+        return RefreshSnapshot(
+            problemCode: problemCode,
+            daemonRunning: daemonRunning,
+            agentRunning: agentRunning,
+            glassActive: glassActive,
+            glassFeatures: glassFeatures,
+            appFeatures: appFeatures,
+            islandFeatures: islandFeatures,
+            sessionOn: sessionOn,
+            excluded: excluded,
+            featureLogCache: cache,
+            glassLogCache: glassEntry
         )
     }
 
@@ -132,11 +286,11 @@ final class Store {
             if service == "com.apple.Dock.agent", refreshIcons, let cacheDir = Self.userCacheDir {
                 try? FileManager.default.removeItem(atPath: cacheDir + "/com.apple.dock.iconcache")
             }
-            return run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
+            return Self.run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0
         }
         if requested.contains("com.apple.SystemUIServer.agent") {
             // RunningBoard suspends ScreenshotControls.appex and defers SIGTERM; force-kill so Control Center reconnects.
-            _ = run("/usr/bin/killall", ["-9", "ScreenshotControls"])
+            _ = Self.run("/usr/bin/killall", ["-9", "ScreenshotControls"])
         }
         hasRestartFailure = !pendingSystemRestarts.isEmpty
         if pendingSystemRestarts.isEmpty {
@@ -176,8 +330,9 @@ final class Store {
                 try? FileManager.default.removeItem(atPath: "\(dir)/\(bundleID).\(ext)")
             }
         }
+        excluded.removeAll { $0 == bundleID }
         if let service = systemInterfaceService(forExcludedName: bundleID) {
-            if run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0 {
+            if Self.run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(service)"]).status == 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
             } else {
                 pendingSystemRestarts.insert(service)
@@ -216,15 +371,22 @@ final class Store {
 
     // MARK: - Helpers
 
-    private func logDirs() -> [String] {
+    nonisolated private static func logDirs() -> [String] {
         let containers = Self.home + "/Library/Containers"
         let inContainers = ((try? FileManager.default.contentsOfDirectory(atPath: containers)) ?? [])
             .map { "\(containers)/\($0)/Data/Library/Logs/GoldenGate" }
         return [Self.logsDir] + inContainers
     }
 
+    nonisolated private static func existingLogDirs() -> [String] {
+        Array(Set(logDirs())).sorted().filter { path in
+            var st = stat()
+            return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        }
+    }
+
     private func guardDirs() -> [String] {
-        logDirs().map { $0 + "/guard" } + (Self.iconAgentLogDir.map { [$0 + "/guard"] } ?? [])
+        Self.logDirs().map { $0 + "/guard" } + (Self.iconAgentLogDir.map { [$0 + "/guard"] } ?? [])
     }
 
     /// Key in the current user's global domain (like `defaults write -g`).
@@ -246,7 +408,35 @@ final class Store {
         CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 
-    private func tail(_ path: String, bytes: Int) -> String {
+    nonisolated private static func fileStamp(_ path: String) -> FileStamp? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return FileStamp(
+            device: UInt64(bitPattern: Int64(st.st_dev)),
+            inode: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+    }
+
+    nonisolated private static func windowServerPID() -> Int32 {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return 0 }
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride + 16)
+        size = procs.count * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 3, &procs, &size, nil, 0) == 0 else { return 0 }
+        for p in procs.prefix(size / MemoryLayout<kinfo_proc>.stride) {
+            let comm = withUnsafeBytes(of: p.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if comm == "WindowServer" {
+                return p.kp_proc.p_pid
+            }
+        }
+        return 0
+    }
+
+    nonisolated private static func tail(_ path: String, bytes: Int) -> String {
         guard let h = FileHandle(forReadingAtPath: path) else { return "" }
         defer { try? h.close() }
         let end = h.seekToEndOfFile()
@@ -255,7 +445,7 @@ final class Store {
     }
 
     @discardableResult
-    private func run(_ tool: String, _ args: [String]) -> (status: Int32, out: String) {
+    nonisolated private static func run(_ tool: String, _ args: [String]) -> (status: Int32, out: String) {
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args

@@ -312,6 +312,52 @@ enum ModelTests {
               "ISLAND excludes features reported only by older PID")
         check(latestFeatureStatuses([]).isEmpty && latestReportingPID([]) == nil, "missing feature reports stay unknown")
 
+        let leapDate = ISO8601DateFormatter().date(from: "2024-02-29T12:34:56Z")!
+        let leapParsed = parseFeatureStatuses(log: "2024-02-29 12:34:56 +0000 [10] feature flex=on (checks passed)")
+        check(leapParsed.count == 1 && leapParsed[0].reportedAt == leapDate, "leap year timestamp matches ISO8601 UTC exactly")
+        for badTimestamp in ["2026-02-29 12:34:56 +0000", "0000-01-01 00:00:00 +0000", "2026-12-02 08:00:00 +0700"] {
+            check(parseFeatureStatuses(log: "\(badTimestamp) [10] feature flex=on (checks passed)").isEmpty,
+                  "rejects timestamp \(badTimestamp)")
+        }
+
+        var cache = FeatureLogCache()
+        var readCount = 0
+        let stamp1 = FileStamp(device: 1, inode: 10, size: 100, mtimeSec: 1000, mtimeNsec: 1)
+        let stamp2 = FileStamp(device: 1, inode: 10, size: 120, mtimeSec: 1000, mtimeNsec: 1)
+        let stamp3 = FileStamp(device: 1, inode: 10, size: 120, mtimeSec: 1000, mtimeNsec: 2)
+        let stamp4 = FileStamp(device: 1, inode: 11, size: 120, mtimeSec: 1000, mtimeNsec: 2)
+        var currentStamp: FileStamp? = stamp1
+        let sampleLine = featureLine("08:00:00", pid: 10, name: "flex")
+        func loadCached(_ path: String) -> [FeatureStatus] {
+            cache.reports(for: path, stamp: { _ in currentStamp }, read: { _ in
+                readCount += 1
+                return sampleLine
+            })
+        }
+        check(loadCached("/a.log").count == 1 && readCount == 1, "cache reads and parses on first miss")
+        check(loadCached("/a.log").count == 1 && readCount == 1, "cache hits with identical FileStamp without re-reading")
+        currentStamp = stamp2
+        check(loadCached("/a.log").count == 1 && readCount == 2, "cache re-reads when file size changes")
+        currentStamp = stamp3
+        check(loadCached("/a.log").count == 1 && readCount == 3, "cache re-reads when mtimeNsec changes")
+        currentStamp = stamp4
+        check(loadCached("/a.log").count == 1 && readCount == 4, "cache re-reads when inode changes")
+        currentStamp = nil
+        check(loadCached("/a.log").isEmpty && readCount == 4, "nil stamp clears cached entry and returns empty")
+        currentStamp = stamp1
+        check(loadCached("/a.log").count == 1 && readCount == 5, "reappearing file after nil stamp parses again")
+        cache.prune(keeping: [])
+        check(loadCached("/a.log").count == 1 && readCount == 6, "prune evicts removed paths")
+
+        check(!shouldStartAutoRefresh(lastCompletedAt: nil, now: 10, cooldown: 5, inFlight: true),
+              "auto refresh skipped while in flight")
+        check(shouldStartAutoRefresh(lastCompletedAt: nil, now: 10, cooldown: 5, inFlight: false),
+              "auto refresh starts when never completed")
+        check(!shouldStartAutoRefresh(lastCompletedAt: 10, now: 14.9, cooldown: 5, inFlight: false),
+              "auto refresh skipped inside cooldown window")
+        check(shouldStartAutoRefresh(lastCompletedAt: 10, now: 15.0, cooldown: 5, inFlight: false),
+              "auto refresh starts at cooldown boundary")
+
         let menuIcons = effects.first { $0.key == "menuIcons" }
         check(menuIcons?.defaultOn == true && menuIcons?.prefKey == "GGApp.menuIcons",
               "menu icon policy defaults on using an independent setting")

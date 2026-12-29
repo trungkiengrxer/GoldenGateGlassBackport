@@ -122,7 +122,7 @@ struct ContentView: View {
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            store.refresh()
+                            store.refresh(force: true, includeMachineCheck: true)
                         } label: {
                             Label(s.refresh, systemImage: "arrow.clockwise")
                         }
@@ -131,8 +131,9 @@ struct ContentView: View {
                     }
                 }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            store.refresh()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
+            store.refreshOnWindowFocus()
         }
     }
 

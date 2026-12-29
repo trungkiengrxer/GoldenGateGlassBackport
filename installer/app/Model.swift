@@ -324,12 +324,47 @@ func glassLoaded(log: String, windowServerPID: Int32) -> Bool {
     }
 }
 
-struct FeatureStatus: Equatable {
+struct FeatureStatus: Equatable, Sendable {
     let name: String
     let active: Bool
     let reason: String
     let pid: Int32
     let reportedAt: Date
+}
+
+struct FileStamp: Equatable, Sendable {
+    let device: UInt64
+    let inode: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+}
+
+struct FeatureLogCache: Sendable {
+    private var entries: [String: (stamp: FileStamp, reports: [FeatureStatus])] = [:]
+
+    mutating func reports(for path: String, stamp: (String) -> FileStamp?, read: (String) -> String) -> [FeatureStatus] {
+        guard let current = stamp(path) else {
+            entries.removeValue(forKey: path)
+            return []
+        }
+        if let cached = entries[path], cached.stamp == current {
+            return cached.reports
+        }
+        let parsed = parseFeatureStatuses(log: read(path))
+        entries[path] = (stamp: current, reports: parsed)
+        return parsed
+    }
+
+    mutating func prune(keeping paths: Set<String>) {
+        entries = entries.filter { paths.contains($0.key) }
+    }
+}
+
+func shouldStartAutoRefresh(lastCompletedAt: TimeInterval?, now: TimeInterval, cooldown: TimeInterval, inFlight: Bool) -> Bool {
+    guard !inFlight else { return false }
+    guard let lastCompletedAt else { return true }
+    return (now - lastCompletedAt) >= cooldown
 }
 
 func featureDisplayName(_ key: String, language: UILanguage = .english) -> String {
@@ -436,19 +471,55 @@ func featureStatusDescription(_ feature: FeatureStatus, language: UILanguage = .
     return language == .vietnamese ? "Không khả dụng. Xem nhật ký để biết chi tiết." : "Not available. See logs for details."
 }
 
+private func parseFeatureTimestamp(_ text: Substring) -> Date? {
+    let bytes = Array(text.utf8)
+    guard bytes.count == 25,
+          bytes[4] == 45, bytes[7] == 45, bytes[10] == 32,
+          bytes[13] == 58, bytes[16] == 58,
+          bytes[19] == 32, bytes[20] == 43, bytes[21] == 48,
+          bytes[22] == 48, bytes[23] == 48, bytes[24] == 48 else { return nil }
+    func digits(_ start: Int, _ count: Int) -> Int? {
+        var value = 0
+        for i in start..<(start + count) {
+            let b = bytes[i]
+            guard b >= 48 && b <= 57 else { return nil }
+            value = value * 10 + Int(b - 48)
+        }
+        return value
+    }
+    guard let year = digits(0, 4), (1...9999).contains(year),
+          let month = digits(5, 2), (1...12).contains(month),
+          let day = digits(8, 2),
+          let hour = digits(11, 2), (0...23).contains(hour),
+          let minute = digits(14, 2), (0...59).contains(minute),
+          let second = digits(17, 2), (0...59).contains(second) else { return nil }
+    let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let maxDay: Int
+    switch month {
+    case 2: maxDay = isLeap ? 29 : 28
+    case 4, 6, 9, 11: maxDay = 30
+    default: maxDay = 31
+    }
+    guard (1...maxDay).contains(day) else { return nil }
+    // Howard Hinnant civil-to-days formula (UTC Unix epoch 1970-01-01).
+    let y = year - (month <= 2 ? 1 : 0)
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let m = month + (month > 2 ? -3 : 9)
+    let doy = (153 * m + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let seconds = Int64(days) * 86_400 + Int64(hour) * 3_600 + Int64(minute) * 60 + Int64(second)
+    return Date(timeIntervalSince1970: TimeInterval(seconds))
+}
+
 func parseFeatureStatuses(log: String) -> [FeatureStatus] {
-    let dates = DateFormatter()
-    dates.locale = Locale(identifier: "en_US_POSIX")
-    dates.calendar = Calendar(identifier: .gregorian)
-    dates.timeZone = TimeZone(secondsFromGMT: 0)
-    dates.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
-    dates.isLenient = false
     return log.split(whereSeparator: \.isNewline).compactMap { line in
         guard let marker = line.range(of: "] feature "),
               let pidStart = line[..<marker.lowerBound].range(of: " [", options: .backwards) else { return nil }
-        let dateText = String(line[..<pidStart.lowerBound])
+        let dateText = line[..<pidStart.lowerBound]
         let pidText = line[pidStart.upperBound..<marker.lowerBound]
-        guard let date = dates.date(from: dateText), dates.string(from: date) == dateText,
+        guard let date = parseFeatureTimestamp(dateText),
               !pidText.isEmpty, pidText.utf8.allSatisfy({ (48...57).contains($0) }),
               let pid = Int32(pidText), pid > 0 else { return nil }
         let parts = line[marker.upperBound...].split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
