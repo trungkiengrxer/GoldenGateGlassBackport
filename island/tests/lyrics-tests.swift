@@ -1314,6 +1314,125 @@ struct LyricsTests {
 
     @MainActor
     static func testRound4BackdropAndGlyphWaveRendering() {
+        if let cube = LyricsBackdropRenderer.cube {
+            cube.withUnsafeBytes { bytes in
+                let values = bytes.bindMemory(to: Float.self)
+                let red = values[31 * 4], blue = values[31 * 1024 * 4 + 2]
+                check(abs(red - 0.694) < 0.02 && abs(blue - 0.710) < 0.02, "backdropLUTAxisOrder red=\(red) blue=\(blue)")
+            }
+        } else { check(false, "backdropLoadsSystemLUT") }
+        // Complementary bands must remain distinct, not average into a gray card.
+        let bands = NSImage(size: NSSize(width: 128, height: 128), flipped: true) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            NSColor.red.setFill()
+            NSRect(x: 4, y: 30, width: 120, height: 32).fill()
+            NSColor(srgbRed: 0, green: 0.75, blue: 0.72, alpha: 1).setFill()
+            NSRect(x: 4, y: 62, width: 120, height: 62).fill()
+            return true
+        }
+        func snapshot(_ cover: NSImage, name: String) {
+            // Keep the sampled area reproducible across runs. All five meshes are exercised below.
+            let backdrop = AppleLyricsBackdropView(frame: NSRect(x: 0, y: 0, width: 356, height: 228), preset: 0)
+            backdrop.configure(artwork: cover, isPlaying: false, sensorHeight: 34, reduceMotion: false)
+            backdrop.layoutSubtreeIfNeeded()
+            let ctx = CGContext(data: nil, width: 356, height: 228, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.translateBy(x: 0, y: 228)
+            ctx.scaleBy(x: 1, y: -1)
+            backdrop.layer?.render(in: ctx)
+            let bitmap = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+            if let dir = ProcessInfo.processInfo.environment["LYRICS_RENDER_DIR"] {
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + name + ".png"))
+            }
+            var red = 0, teal = 0
+            for y in stride(from: 8, to: 228, by: 8) {
+                for x in stride(from: 8, to: 356, by: 8) {
+                    let c = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+                    if c.redComponent - max(c.greenComponent, c.blueComponent) > 0.35 { red += 1 }
+                    if min(c.greenComponent, c.blueComponent) - c.redComponent > 0.30 { teal += 1 }
+                }
+            }
+            check(red > 100 && teal > 100, "backdropKeepsComplementaryBands \(name) red=\(red) teal=\(teal)")
+        }
+        snapshot(bands, name: "bands")
+        for fps in [15.0, 30.0, 60.0] {
+            check(abs(LyricsBackdropMetrics.frameStep(elapsed: 1 / fps, reduceMotion: false) * fps - 1) < 1e-6 &&
+                  abs(LyricsBackdropMetrics.frameStep(elapsed: 1 / fps, reduceMotion: true) * fps - 0.1) < 1e-6,
+                  "pinchWallClockSpeed fps=\(fps)")
+        }
+        // Hold the texture still: only the mesh may move these pixels.
+        if let pinch = LyricsBackdropRenderer.pinch, let cg = bands.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let still = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: 89 / CGFloat(cg.width), y: 57 / CGFloat(cg.height)))
+            let context = CIContext(options: [.workingColorSpace: NSNull()])
+            // Encode texture coordinates as colors. Folded triangles produce discontinuous UVs
+            // even with a perfectly smooth input, especially near maximum warp.
+            var uv = [UInt8]()
+            for y in 0..<57 {
+                for x in 0..<89 { uv.append(contentsOf: [UInt8(50 + x), UInt8(50 + 2 * y), 100, 255]) }
+            }
+            let probe = CIImage(bitmapData: Data(uv), bytesPerRow: 89 * 4, size: CGSize(width: 89, height: 57), format: .RGBA8, colorSpace: nil)
+            let env = ProcessInfo.processInfo.environment
+            let cover = env["LYRICS_WARP_COVER"].flatMap { CIImage(contentsOf: URL(fileURLWithPath: $0)) }
+            for preset in 0..<5 {
+                var worst = 0
+                for phase in [0.0, 0.25, 0.5, 0.75, 1.5] {
+                    let time = phase * Double.pi * 3.5
+                    guard let image = pinch.draw(probe, context: context, time: time, preset: preset),
+                          let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else {
+                        check(false, "pinchContinuityFrameMissing")
+                        continue
+                    }
+                    defer { withExtendedLifetime(data) {} }
+                    for y in 1..<image.height {
+                        for x in 1..<image.width {
+                            let i = y * image.bytesPerRow + x * 4
+                            for c in i..<(i + 3) {
+                                let value = Int(bytes[c])
+                                worst = max(worst, abs(value - Int(bytes[c - 4])), abs(value - Int(bytes[c - image.bytesPerRow])))
+                            }
+                        }
+                    }
+                    if let dir = env["LYRICS_RENDER_DIR"], let cover,
+                       let frame = LyricsBackdropRenderer.render(cover, previous: nil, blend: 1, time: time, cube: LyricsBackdropRenderer.cube, pinch: pinch, preset: preset) {
+                        try? NSBitmapImageRep(cgImage: frame).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/warp-\(preset)-\(phase).png"))
+                    }
+                }
+                check(worst <= 5, "pinchContinuousUV preset=\(preset) maxStep=\(worst)")
+            }
+            var flat = Set<Data>(), warped = Set<Data>()
+            for preset in 0..<5 {
+                for phase in [0.5, 1.5] {
+                    guard let frame = pinch.draw(still, context: context, time: phase * .pi * 3.5, preset: preset),
+                          let data = frame.dataProvider?.data else {
+                        check(false, "pinchMissingFrame preset=\(preset) phase=\(phase)")
+                        continue
+                    }
+                    if phase == 0.5 { warped.insert(data as Data) } else { flat.insert(data as Data) }
+                    if let dir = ProcessInfo.processInfo.environment["LYRICS_RENDER_DIR"] {
+                        try? NSBitmapImageRep(cgImage: frame).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/mesh-\(preset)-\(phase).png"))
+                    }
+                }
+            }
+            check(flat.count == 1 && warped.count == 5 && flat.isDisjoint(with: warped),
+                  "pinchFiveDistinctMovingPairs flat=\(flat.count) warped=\(warped.count)")
+        } else { check(false, "pinchLoadsWideMesh") }
+        let area = CGRect(x: 0, y: 0, width: 128, height: 128)
+        let from = CIImage(color: .red).cropped(to: area)
+        let to = CIImage(color: .cyan).cropped(to: area)
+        func frame(_ blend: Double) -> NSColor? {
+            guard let image = LyricsBackdropRenderer.render(to, previous: from, blend: blend, time: 15, cube: LyricsBackdropRenderer.cube, pinch: LyricsBackdropRenderer.pinch, preset: 0) else { return nil }
+            check(image.width == 356 && image.height == 228, "pinchRasterizesAtCardSizeNotBlurSize")
+            return NSBitmapImageRep(cgImage: image).colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.sRGB)
+        }
+        if let start = frame(0), let middle = frame(0.5), let end = frame(1) {
+            check(start.redComponent > start.greenComponent && end.greenComponent > end.redComponent &&
+                  abs(middle.redComponent - middle.greenComponent) < 0.02, "backdropBlendsArtworkBeforeColorTreatment")
+        } else { check(false, "backdropCrossfadeRendersAllFrames") }
+        if let path = ProcessInfo.processInfo.environment["LYRICS_BAND_COVER"], let cover = NSImage(contentsOfFile: path) {
+            snapshot(cover, name: "cover-render")
+        }
+
         // Generate vivid 4-quadrant test artwork PNG data.
         let artSide = 64
         let rep = NSBitmapImageRep(
