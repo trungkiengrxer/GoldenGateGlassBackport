@@ -57,6 +57,9 @@ if [[ "$out" == *"DOCK_CLOSE_NO_RESIGN_KEY_T0:"* ]]; then
     [[ "$out" == *"CALC_ABOVE_FILTER_INSET_OK:1"* && "$out" == *"INDEXING_RELOCATED_OK:1"* ]] \
         && ok "runtime host: SearchUICollectionViewDataSource sets 16 pt top inset for above-filter top hits only (preserving preview platter), and SPSpotlightIndexingView relocates out of navBar with 27.2.1 placement==1 order and margins" \
         || bad "runtime host calc inset / indexing relocation" "$out"
+    [[ "$out" == *"CURSOR_INTEL_OK:1"* ]] \
+        && ok "runtime host: NSTextInsertionIndicator enables exact 27.3 _NSTextCursorIntelligenceEffect in Spotlight SearchField, resizes, disables on clearColor, and skips unrelated fields" \
+        || bad "runtime host cursor intelligence" "$out"
     [[ "$out" == *"DOCK_CLOSE_NO_RESIGN_KEY_T0:1"* && "$out" == *"DOCK_CLOSE_RESULTS_ANIM_T0:1"* && "$out" == *"DOCK_CLOSE_DEFERRED_T0:1"* && "$out" == *"DOCK_CLOSE_HANDOFF_ORDER:1"* && "$out" == *"DOCK_CLOSE_SIBLING_NO_STEAL:1"* && "$out" == *"DOCK_CLOSE_REINVOKE_CANCELLED:1"* && "$out" == *"FLOAT_OPEN_NO_WHITE_FLASH:1"* && "$out" == *"FLOAT_CLOSE_NO_WHITE_GHOST:1"* ]] \
         && ok "runtime host: docked close resists hidden sibling transferOriginFrom hijack, skips frame-0 resignKey, animates results card/shadow out in parallel, sends .dismissed before next-frame deferred invoke, cancels on mid-close re-invoke; floating open/close suppress native WindowAnimationCoordinator and hide NSGlassEffectView on dismiss frame 0" || bad "runtime host docked/floating close" "$out"
 fi

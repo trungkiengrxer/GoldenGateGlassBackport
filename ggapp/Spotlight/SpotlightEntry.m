@@ -68,6 +68,9 @@ extern void gg_spotlight_on_mouse_down(void *panel);
 extern int32_t gg_spotlight_on_mouse_dragged(void *panel);
 extern void gg_spotlight_after_mouse_dragged(void *panel);
 extern void gg_spotlight_on_mouse_up(void *panel);
+extern int32_t gg_spotlight_cursor_should_enable(void *indicator, void *origColor);
+extern void gg_spotlight_cursor_sync(void *indicator, void *origColor);
+extern void gg_spotlight_cursor_layout(void *indicator, void *origColor);
 
 static const char *gSpotlightState = "loaded";
 const char *gg_spotlight_state(void) { return gSpotlightState; }
@@ -149,6 +152,10 @@ static IMP gOrigConstWindowPadding;
 static IMP gOrigDataSourceSectionInsets;
 static SEL gSelIsAboveFilterBar;
 static SEL gSelInPreviewPlatter;
+static IMP gOrigIndicatorColor;
+static IMP gOrigIndicatorSetColor;
+static IMP gOrigIndicatorUpdateFrame;
+static IMP gOrigIndicatorDidMoveToWindow;
 
 #if defined(__x86_64__)
 __attribute__((visibility("hidden"))) void *gOrigPlatterWidth = NULL;
@@ -944,6 +951,89 @@ static NSDirectionalEdgeInsets ggDataSourceSectionInsets(id self, SEL sel, id se
     return insets;
 }
 
+static NSColor *ggIndicatorOrigColor(id self) {
+    return gOrigIndicatorColor ? ((NSColor *(*)(id, SEL))gOrigIndicatorColor)(self, @selector(color)) : nil;
+}
+
+static NSColor *ggIndicatorColor(id self, SEL sel) {
+    NSColor *orig = ((NSColor *(*)(id, SEL))gOrigIndicatorColor)(self, sel);
+    if ([NSThread isMainThread] && gg_spotlight_cursor_should_enable((__bridge void *)self, (__bridge void *)orig)) {
+        return [NSColor whiteColor];
+    }
+    return orig;
+}
+
+static void ggIndicatorSetColor(id self, SEL sel, NSColor *color) {
+    ((void (*)(id, SEL, NSColor *))gOrigIndicatorSetColor)(self, sel, color);
+    if ([NSThread isMainThread]) {
+        NSColor *orig = ggIndicatorOrigColor(self);
+        gg_spotlight_cursor_sync((__bridge void *)self, (__bridge void *)orig);
+    }
+}
+
+static void ggIndicatorUpdateFrame(id self, SEL sel) {
+    ((void (*)(id, SEL))gOrigIndicatorUpdateFrame)(self, sel);
+    if ([NSThread isMainThread]) {
+        NSColor *orig = ggIndicatorOrigColor(self);
+        gg_spotlight_cursor_layout((__bridge void *)self, (__bridge void *)orig);
+    }
+}
+
+static void ggIndicatorDidMoveToWindow(id self, SEL sel) {
+    ((void (*)(id, SEL))gOrigIndicatorDidMoveToWindow)(self, sel);
+    if ([NSThread isMainThread]) {
+        NSColor *orig = ggIndicatorOrigColor(self);
+        gg_spotlight_cursor_sync((__bridge void *)self, (__bridge void *)orig);
+    }
+}
+
+static BOOL ggInstallCursorIntelligenceHooks(const char **reasonOut) {
+    Class indCls = NSClassFromString(@"NSTextInsertionIndicator");
+    if (!indCls) { *reasonOut = "missing NSTextInsertionIndicator"; return NO; }
+    if (class_getInstanceMethod(indCls, sel_registerName("setShowIntelligenceMode:")) != NULL) {
+        *reasonOut = "native showIntelligenceMode present";
+        return NO;
+    }
+    Class filterCls = NSClassFromString(@"CAFilter");
+    SEL filterSel = sel_registerName("filterWithType:");
+    if (!filterCls || ![filterCls respondsToSelector:filterSel]) {
+        *reasonOut = "missing CAFilter";
+        return NO;
+    }
+    id fBlur = ((id (*)(id, SEL, id))objc_msgSend)(filterCls, filterSel, @"gaussianBlur");
+    id fPlusL = ((id (*)(id, SEL, id))objc_msgSend)(filterCls, filterSel, @"plusL");
+    id fPlusLIA = ((id (*)(id, SEL, id))objc_msgSend)(filterCls, filterSel, @"plusLIgnoreAlpha");
+    if (!fBlur || !fPlusL || !fPlusLIA) {
+        *reasonOut = "missing QuartzCore glow filters";
+        return NO;
+    }
+    SEL sColor = sel_registerName("color");
+    SEL sSetColor = sel_registerName("setColor:");
+    SEL sUpdateFrame = sel_registerName("updateIndicatorFrame");
+    SEL sMoved = sel_registerName("viewDidMoveToWindow");
+    Method mColor = class_getInstanceMethod(indCls, sColor);
+    Method mSetColor = class_getInstanceMethod(indCls, sSetColor);
+    Method mUpdateFrame = class_getInstanceMethod(indCls, sUpdateFrame);
+    Method mMoved = class_getInstanceMethod(indCls, sMoved);
+    const char *eColor = mColor ? method_getTypeEncoding(mColor) : NULL;
+    const char *eSetColor = mSetColor ? method_getTypeEncoding(mSetColor) : NULL;
+    const char *eUpdateFrame = mUpdateFrame ? method_getTypeEncoding(mUpdateFrame) : NULL;
+    const char *eMoved = mMoved ? method_getTypeEncoding(mMoved) : NULL;
+    if (!eColor || strcmp(eColor, "@16@0:8") != 0
+        || !eSetColor || strcmp(eSetColor, "v24@0:8@16") != 0
+        || !eUpdateFrame || strcmp(eUpdateFrame, "v16@0:8") != 0
+        || !eMoved || strcmp(eMoved, "v16@0:8") != 0) {
+        *reasonOut = "encoding mismatch";
+        return NO;
+    }
+    gOrigIndicatorColor = ggInstallOverride(indCls, sColor, (IMP)ggIndicatorColor);
+    gOrigIndicatorSetColor = ggInstallOverride(indCls, sSetColor, (IMP)ggIndicatorSetColor);
+    gOrigIndicatorUpdateFrame = ggInstallOverride(indCls, sUpdateFrame, (IMP)ggIndicatorUpdateFrame);
+    gOrigIndicatorDidMoveToWindow = ggInstallOverride(indCls, sMoved, (IMP)ggIndicatorDidMoveToWindow);
+    *reasonOut = "ok";
+    return YES;
+}
+
 static void ggRegisterNotifications(void) {
     static int toggleToken = 0;
     if (gg_spotlight_can_toggle_delegate()) {
@@ -1128,6 +1218,10 @@ static void ggSpotlightInstall(BOOL dockEnabled, BOOL isRealSpotlight) {
             }
         }
         ggSpotlightLogFeature("spotlight-searchui-insets", secInsetsHooked, secInsetsReason);
+
+        const char *cursorIntelReason = "unknown";
+        BOOL cursorIntelHooked = ggInstallCursorIntelligenceHooks(&cursorIntelReason);
+        ggSpotlightLogFeature("spotlight-cursor-intelligence", cursorIntelHooked, cursorIntelReason);
 
         ggRegisterNotifications();
 

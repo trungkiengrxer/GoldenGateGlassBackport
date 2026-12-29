@@ -5992,3 +5992,224 @@ public func gg_spotlight_set_test_mouse(_ enabled: Int32, _ x: Double, _ y: Doub
         GGSpotlightController.shared.mouseLocationProvider = { NSEvent.mouseLocation }
     }
 }
+
+/// Verified macOS 27.3 AppKit `_NSTextCursorIntelligenceEffect` (`0x18abc42a8..0x18abc4b14`)
+/// and `SpotlightUIInternal.SearchField.sub_2b0c186d4` (`0x2b0c18d24`) backport for macOS 26.5-26.7.5.
+final class GGSpotlightCursorIntelligenceEffect: NSObject {
+    static let glowOpacity: Float = 0.5
+    static let glowBlurRadius: Double = 2.0
+    static let glowExtraWidth: CGFloat = 2.0
+    static let glowCompositingFilterType = "plusL"
+
+    static let gradientContainerOpacity: Float = 0.4
+    static let gradientBlurRadius: Double = 5.0
+    static let gradientWidthFactor: CGFloat = 4.0
+    static let gradientContainerHeightFactor: CGFloat = 1.13
+    static let gradientLayerHeightFactor: CGFloat = 1.31
+    static let gradientCompositingFilterType = "plusLIgnoreAlpha"
+    static let gradientLocations: [NSNumber] = [0.0, 0.33, 0.66, 1.0]
+    static let gradientStartPoint = CGPoint(x: 0.5, y: 0.0)
+    static let gradientEndPoint = CGPoint(x: 0.5, y: 1.0)
+
+    private static var assocKey: UInt8 = 0
+
+    weak var hostLayer: CALayer?
+    let glowLayer: CALayer
+    let gradientContainerLayer: CALayer
+    let gradientLayer: CAGradientLayer
+    private(set) var isEnabled: Bool = false
+
+    private static func makeCAFilter(_ type: String) -> NSObject? {
+        guard let cls = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
+        let sel = NSSelectorFromString("filterWithType:")
+        guard cls.responds(to: sel) else { return nil }
+        return cls.perform(sel, with: type)?.takeUnretainedValue() as? NSObject
+    }
+
+    init(hostLayer: CALayer) {
+        self.hostLayer = hostLayer
+
+        // _setupGlowLayer (AppKit 27.3 0x18abc4358)
+        let glow = CALayer()
+        glow.backgroundColor = NSColor.white.cgColor
+        glow.opacity = Self.glowOpacity
+        if let plusL = Self.makeCAFilter(Self.glowCompositingFilterType) {
+            glow.compositingFilter = plusL
+        }
+        if let blur = Self.makeCAFilter("gaussianBlur") {
+            blur.setValue(NSNumber(value: Self.glowBlurRadius), forKey: "inputRadius")
+            glow.filters = [blur]
+        }
+        self.glowLayer = glow
+
+        // _setupGradientLayer (AppKit 27.3 0x18abc44f4)
+        let gradContainer = CALayer()
+        gradContainer.opacity = Self.gradientContainerOpacity
+        let grad = CAGradientLayer()
+        grad.colors = [
+            NSColor(srgbRed: 1.0, green: 0.6, blue: 0.2, alpha: 1.0).cgColor,
+            NSColor(srgbRed: 1.0, green: 0.85, blue: 0.3, alpha: 1.0).cgColor,
+            NSColor(srgbRed: 0.3, green: 0.9, blue: 0.9, alpha: 1.0).cgColor,
+            NSColor(srgbRed: 0.3, green: 0.5, blue: 1.0, alpha: 1.0).cgColor,
+        ]
+        grad.locations = Self.gradientLocations
+        grad.startPoint = Self.gradientStartPoint
+        grad.endPoint = Self.gradientEndPoint
+        gradContainer.addSublayer(grad)
+        if let blur = Self.makeCAFilter("gaussianBlur") {
+            blur.setValue(NSNumber(value: Self.gradientBlurRadius), forKey: "inputRadius")
+            gradContainer.filters = [blur]
+        }
+        if let plusLIgnoreAlpha = Self.makeCAFilter(Self.gradientCompositingFilterType) {
+            gradContainer.compositingFilter = plusLIgnoreAlpha
+        }
+        self.gradientContainerLayer = gradContainer
+        self.gradientLayer = grad
+
+        super.init()
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if enabled {
+            if let host = hostLayer {
+                host.insertSublayer(gradientContainerLayer, at: 0)
+                host.insertSublayer(glowLayer, at: 0)
+            }
+            layoutIfNeeded()
+        } else {
+            glowLayer.removeFromSuperlayer()
+            gradientContainerLayer.removeFromSuperlayer()
+        }
+        CATransaction.commit()
+    }
+
+    // layoutIfNeeded (AppKit 27.3 0x18abc4830)
+    func layoutIfNeeded() {
+        guard let host = hostLayer else { return }
+        let b = host.bounds
+        let w = b.width
+        let h = b.height
+        let midX = b.midX
+        let midY = b.midY
+
+        let glowW = w + Self.glowExtraWidth
+        glowLayer.bounds = CGRect(x: 0, y: 0, width: glowW, height: h)
+        glowLayer.position = CGPoint(x: midX, y: midY)
+        glowLayer.cornerRadius = glowW * 0.5
+
+        let gradW = w * Self.gradientWidthFactor
+        let containerH = h * Self.gradientContainerHeightFactor
+        gradientContainerLayer.bounds = CGRect(x: 0, y: 0, width: gradW, height: containerH)
+        gradientContainerLayer.position = CGPoint(x: midX, y: midY)
+
+        let gradH = h * Self.gradientLayerHeightFactor
+        gradientLayer.bounds = CGRect(x: 0, y: 0, width: gradW, height: gradH)
+        gradientLayer.position = CGPoint(x: gradW * 0.5, y: containerH * 0.5)
+    }
+
+    private static func hasSpotlightSearchAncestor(_ view: NSView?) -> Bool {
+        var cur = view
+        while let v = cur {
+            let name = NSStringFromClass(type(of: v))
+            if name.contains("SearchField") || name.contains("DeleteHandlingTextView") {
+                return true
+            }
+            cur = v.superview
+        }
+        return false
+    }
+
+    private static func isSpotlightSearchFieldIndicator(_ indicator: NSView) -> Bool {
+        if hasSpotlightSearchAncestor(indicator.superview) {
+            return true
+        }
+        if let overlay = indicator.superview,
+           NSStringFromClass(type(of: overlay)) == "NSTextIndicatorOverlay" {
+            let sel = NSSelectorFromString("observedClipView")
+            if overlay.responds(to: sel),
+               let clip = overlay.perform(sel)?.takeUnretainedValue() as? NSView {
+                if hasSpotlightSearchAncestor(clip) {
+                    return true
+                }
+                if let clipView = clip as? NSClipView, let doc = clipView.documentView {
+                    let docName = NSStringFromClass(type(of: doc))
+                    if docName.contains("DeleteHandlingTextView") || docName.contains("SearchField") {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Mirrors 27.3 `SpotlightUIInternal.SearchField.sub_2b0c186d4`: enabled for Spotlight's SearchField
+    /// inside `SPSpotlightPanel` unless the cursor is hidden (`insertionPointColor == NSColor.clear`).
+    static func shouldEnable(for indicator: NSView, origColor: NSColor?) -> Bool {
+        guard let window = indicator.window,
+              NSStringFromClass(type(of: window)) == "SPSpotlightPanel" else {
+            return false
+        }
+        if let origColor, origColor.isEqual(NSColor.clear) {
+            return false
+        }
+        return isSpotlightSearchFieldIndicator(indicator)
+    }
+
+    private static func indicatorLayer(for indicator: NSView) -> CALayer? {
+        indicator.layer?.sublayers?.first(where: { $0.name == "indicator" })
+    }
+
+    @discardableResult
+    static func sync(indicator: NSView, origColor: NSColor?) -> GGSpotlightCursorIntelligenceEffect? {
+        let enabled = shouldEnable(for: indicator, origColor: origColor)
+        var effect = objc_getAssociatedObject(indicator, &assocKey) as? GGSpotlightCursorIntelligenceEffect
+        if enabled {
+            guard let host = indicatorLayer(for: indicator) else { return effect }
+            if effect == nil || effect?.hostLayer !== host {
+                effect?.setEnabled(false)
+                let created = GGSpotlightCursorIntelligenceEffect(hostLayer: host)
+                objc_setAssociatedObject(indicator, &assocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                effect = created
+            }
+        }
+        guard let effect else { return nil }
+        if effect.isEnabled != enabled {
+            effect.setEnabled(enabled)
+            indicator.needsDisplay = true
+        }
+        return effect
+    }
+
+    static func layout(indicator: NSView, origColor: NSColor?) {
+        guard let effect = sync(indicator: indicator, origColor: origColor), effect.isEnabled else { return }
+        effect.layoutIfNeeded()
+    }
+}
+
+@_cdecl("gg_spotlight_cursor_should_enable")
+public func gg_spotlight_cursor_should_enable(_ indicatorPtr: UnsafeMutableRawPointer?, _ origColorPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let indicatorPtr else { return 0 }
+    let indicator = Unmanaged<NSView>.fromOpaque(indicatorPtr).takeUnretainedValue()
+    let origColor = origColorPtr.map { Unmanaged<NSColor>.fromOpaque($0).takeUnretainedValue() }
+    return GGSpotlightCursorIntelligenceEffect.shouldEnable(for: indicator, origColor: origColor) ? 1 : 0
+}
+
+@_cdecl("gg_spotlight_cursor_sync")
+public func gg_spotlight_cursor_sync(_ indicatorPtr: UnsafeMutableRawPointer?, _ origColorPtr: UnsafeMutableRawPointer?) {
+    guard let indicatorPtr else { return }
+    let indicator = Unmanaged<NSView>.fromOpaque(indicatorPtr).takeUnretainedValue()
+    let origColor = origColorPtr.map { Unmanaged<NSColor>.fromOpaque($0).takeUnretainedValue() }
+    _ = GGSpotlightCursorIntelligenceEffect.sync(indicator: indicator, origColor: origColor)
+}
+
+@_cdecl("gg_spotlight_cursor_layout")
+public func gg_spotlight_cursor_layout(_ indicatorPtr: UnsafeMutableRawPointer?, _ origColorPtr: UnsafeMutableRawPointer?) {
+    guard let indicatorPtr else { return }
+    let indicator = Unmanaged<NSView>.fromOpaque(indicatorPtr).takeUnretainedValue()
+    let origColor = origColorPtr.map { Unmanaged<NSColor>.fromOpaque($0).takeUnretainedValue() }
+    GGSpotlightCursorIntelligenceEffect.layout(indicator: indicator, origColor: origColor)
+}

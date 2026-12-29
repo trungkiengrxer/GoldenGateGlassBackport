@@ -64,6 +64,15 @@ INHERITED_NSWINDOW_OBJC = {
     "-[NSWindow close]": "v16@0:8",
 }
 
+CURSOR_INDICATOR_OBJC = {
+    "-[NSTextInsertionIndicator color]": "@16@0:8",
+    "-[NSTextInsertionIndicator setColor:]": "v24@0:8@16",
+    "-[NSTextInsertionIndicator updateIndicatorFrame]": "v16@0:8",
+    "-[NSTextInsertionIndicator updateLayer]": "v16@0:8",
+    "-[NSTextInsertionIndicator viewDidMoveToWindow]": "v16@0:8",
+    "-[NSTextIndicatorOverlay observedClipView]": "@16@0:8",
+}
+
 REQUIRED_WAC_IVARS = {
     "_collapsedWindowHeight": 8,
     "_immediateWindowHeight": 16,
@@ -304,6 +313,11 @@ def main():
             nw_types = ak.method_types(set(nw_targets))
             for addr, mname in nw_targets.items():
                 assert nw_types.get(addr) == INHERITED_NSWINDOW_OBJC[mname], f"{bid}: {mname} encoding mismatch"
+            assert "_OBJC_CLASS_$_NSTextInsertionIndicator" in ak_syms, f"{bid}: missing NSTextInsertionIndicator"
+            ci_targets = {ak_syms[k]: k for k in CURSOR_INDICATOR_OBJC}
+            ci_types = ak.method_types(set(ci_targets))
+            for addr, mname in ci_targets.items():
+                assert ci_types.get(addr) == CURSOR_INDICATOR_OBJC[mname], f"{bid}: {mname} encoding mismatch (got {ci_types.get(addr)})"
             qc = Image(find_dyld_image(bdir, assets, "QuartzCore"))
             qc_syms = qc.symbols()
             assert all(c in qc_syms for c in ("_OBJC_CLASS_$_CAFilter", "_OBJC_CLASS_$_CABackdropLayer", "_OBJC_CLASS_$_CASDFLayer")), f"{bid}: missing QuartzCore classes"
@@ -312,7 +326,10 @@ def main():
             assert qc_t.get(qc_syms["+[CAFilter filterWithType:]"]) == "@24@0:8@16"
             assert qc_t.get(qc_syms["-[CAFilter name]"]) == "@16@0:8"
             assert qc_t.get(qc_syms["-[CAFilter type]"]) == "@16@0:8"
-            total += 22
+            qc_exp = qc.exports()
+            for fsym in ("_kCAFilterGaussianBlur", "_kCAFilterPlusL", "_kCAFilterPlusLIgnoreAlpha"):
+                assert fsym in qc_exp, f"{bid}: missing QuartzCore filter export {fsym}"
+            total += 32
 
             print(f"OK   spotlight-offline.{bid} uuid={sp.uuid.hex().upper()} (ObjC+WAC-vtable+GOT+dyld PASS)")
         except Exception as exc:

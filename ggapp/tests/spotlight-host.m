@@ -195,6 +195,21 @@
 @property (nonatomic, strong) NSMutableArray<NSView *> *arrangedStorage;
 @end
 
+@interface _TtC17SpotlightAppMacOS11SearchField : NSSearchField
+@end
+@implementation _TtC17SpotlightAppMacOS11SearchField
+@end
+
+@interface _TtC17SpotlightAppMacOS22DeleteHandlingTextView : NSTextView
+@end
+@implementation _TtC17SpotlightAppMacOS22DeleteHandlingTextView
+@end
+
+@interface _TtC17SpotlightAppMacOS22KeyboardAliasTextField : NSTextField
+@end
+@implementation _TtC17SpotlightAppMacOS22KeyboardAliasTextField
+@end
+
 @implementation _TtC17SpotlightAppMacOS19SearchNavigationBar
 - (NSArray<NSView *> *)arrangedSubviews { return self.arrangedStorage ?: @[]; }
 - (void)addArrangedSubview:(NSView *)v {
@@ -1100,6 +1115,65 @@ int main(int argc, const char *argv[]) {
                 printf("DOCK_CLOSE_REINVOKE_CANCELLED:%d\n", reinvokeCancelled ? 1 : 0);
                 printf("FLOAT_OPEN_NO_WHITE_FLASH:%d\n", (floatInvokeNoNativeAnim && floatOpenDarkReady) ? 1 : 0);
                 printf("FLOAT_CLOSE_NO_WHITE_GHOST:%d\n", (floatDismissGlassHiddenT0 && floatDismissSettled) ? 1 : 0);
+
+                // Runtime check for 27.3 _NSTextCursorIntelligenceEffect parity on NSTextInsertionIndicator
+                SPSpotlightPanel *curWin = [[SPSpotlightPanel alloc] initWithContentRect:NSMakeRect(200, 400, 520, 86)
+                                                                               styleMask:NSWindowStyleMaskBorderless
+                                                                                 backing:NSBackingStoreBuffered defer:NO];
+                NSView *curRoot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 86)];
+                curRoot.wantsLayer = YES;
+                curWin.contentView = curRoot;
+                _TtC17SpotlightAppMacOS11SearchField *curSF = [[_TtC17SpotlightAppMacOS11SearchField alloc] initWithFrame:NSMakeRect(20, 20, 440, 32)];
+                curSF.wantsLayer = YES;
+                _TtC17SpotlightAppMacOS22DeleteHandlingTextView *curTV = [[_TtC17SpotlightAppMacOS22DeleteHandlingTextView alloc] initWithFrame:NSMakeRect(0, 0, 440, 32)];
+                curTV.wantsLayer = YES;
+                [curSF addSubview:curTV];
+                [curRoot addSubview:curSF];
+                NSTextInsertionIndicator *curInd = [[NSTextInsertionIndicator alloc] initWithFrame:NSMakeRect(0, 0, 10, 24)];
+                curInd.color = [NSColor labelColor];
+                [curTV addSubview:curInd];
+                [curInd setFrame:NSMakeRect(0, 0, 10, 24)];
+                CALayer *indLayer = nil;
+                for (CALayer *s in curInd.layer.sublayers) {
+                    if ([s.name isEqualToString:@"indicator"]) { indLayer = s; break; }
+                }
+                BOOL curColorWhite = [curInd.color isEqual:[NSColor whiteColor]];
+                BOOL curSublayersOk = (indLayer != nil && indLayer.sublayers.count == 2);
+                CALayer *curGlow = curSublayersOk ? indLayer.sublayers[0] : nil;
+                CALayer *curGradCont = curSublayersOk ? indLayer.sublayers[1] : nil;
+                CALayer *curGrad = (curGradCont.sublayers.count == 1) ? curGradCont.sublayers[0] : nil;
+                BOOL curGeom24 = (curSublayersOk && curGrad != nil
+                                  && fabs(curGlow.opacity - 0.5f) < 0.01f
+                                  && fabs(curGradCont.opacity - 0.4f) < 0.01f
+                                  && fabs(curGlow.bounds.size.width - 4.0) < 0.05
+                                  && fabs(curGlow.bounds.size.height - 24.0) < 0.05
+                                  && fabs(curGradCont.bounds.size.width - 8.0) < 0.05
+                                  && fabs(curGradCont.bounds.size.height - 24.0 * 1.13) < 0.05
+                                  && fabs(curGrad.bounds.size.height - 24.0 * 1.31) < 0.05);
+                [curInd setFrame:NSMakeRect(0, 0, 10, 30)];
+                BOOL curGeom30 = (curSublayersOk && curGrad != nil
+                                  && fabs(curGlow.bounds.size.height - 30.0) < 0.05
+                                  && fabs(curGradCont.bounds.size.height - 30.0 * 1.13) < 0.05
+                                  && fabs(curGrad.bounds.size.height - 30.0 * 1.31) < 0.05);
+                curInd.color = [NSColor clearColor];
+                BOOL curHiddenOff = ([curInd.color isEqual:[NSColor clearColor]] && indLayer.sublayers.count == 0);
+                curInd.color = [NSColor labelColor];
+                BOOL curRestoredOn = ([curInd.color isEqual:[NSColor whiteColor]] && indLayer.sublayers.count == 2);
+
+                // Unrelated text field inside SPSpotlightPanel must NOT get cursor intelligence glow
+                _TtC17SpotlightAppMacOS22KeyboardAliasTextField *aliasTF = [[_TtC17SpotlightAppMacOS22KeyboardAliasTextField alloc] initWithFrame:NSMakeRect(20, 56, 120, 20)];
+                aliasTF.wantsLayer = YES;
+                [curRoot addSubview:aliasTF];
+                NSTextInsertionIndicator *aliasInd = [[NSTextInsertionIndicator alloc] initWithFrame:NSMakeRect(0, 0, 10, 18)];
+                aliasInd.color = [NSColor systemRedColor];
+                [aliasTF addSubview:aliasInd];
+                [aliasInd setFrame:NSMakeRect(0, 0, 10, 18)];
+                CALayer *aliasIndLayer = nil;
+                for (CALayer *s in aliasInd.layer.sublayers) {
+                    if ([s.name isEqualToString:@"indicator"]) { aliasIndLayer = s; break; }
+                }
+                BOOL aliasUntouched = ([aliasInd.color isEqual:[NSColor systemRedColor]] && aliasIndLayer != nil && aliasIndLayer.sublayers.count == 0);
+                printf("CURSOR_INTEL_OK:%d\n", (curColorWhite && curGeom24 && curGeom30 && curHiddenOff && curRestoredOn && aliasUntouched) ? 1 : 0);
             }
         }
         fflush(stdout);

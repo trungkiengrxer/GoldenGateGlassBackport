@@ -2503,6 +2503,135 @@ do {
           "bumped=\(bumpedOnce) invokes=\(staleInvokes) cancels=\(staleCancels)")
 }
 
+// 27.3 _NSTextCursorIntelligenceEffect parity tests (AppKit 0x18abc42a8..0x18abc4b14, SpotlightUIInternal 0x2b0c186d4)
+do {
+    let host = CALayer()
+    host.bounds = CGRect(x: 0, y: 0, width: 2.0, height: 24.0)
+    let effect = GGSpotlightCursorIntelligenceEffect(hostLayer: host)
+    check(!effect.isEnabled && (host.sublayers ?? []).isEmpty,
+          "27.3 cursor intelligence effect starts disabled with no sublayers")
+
+    effect.setEnabled(true)
+    let subs = host.sublayers ?? []
+    check(effect.isEnabled && subs.count == 2 && subs[0] === effect.glowLayer && subs[1] === effect.gradientContainerLayer,
+          "27.3 cursor intelligence effect inserts [glowLayer, gradientContainerLayer] at index 0",
+          "count=\(subs.count)")
+
+    let glow = effect.glowLayer
+    let glowFilter = (glow.filters?.first as? NSObject)
+    let glowFilterName = glowFilter?.value(forKey: "type") as? String ?? glowFilter?.value(forKey: "name") as? String
+    let glowBlurRadius = (glowFilter?.value(forKey: "inputRadius") as? NSNumber)?.doubleValue ?? -1
+    let glowComp = (glow.compositingFilter as? NSObject)
+    let glowCompType = glowComp?.value(forKey: "type") as? String ?? glowComp?.value(forKey: "name") as? String
+    check(approx(Double(glow.opacity), 0.5)
+          && glowCompType == "plusL"
+          && glowFilterName == "gaussianBlur"
+          && approx(glowBlurRadius, 2.0)
+          && approx(Double(glow.bounds.width), 4.0)
+          && approx(Double(glow.bounds.height), 24.0)
+          && approx(Double(glow.position.x), 1.0)
+          && approx(Double(glow.position.y), 12.0)
+          && approx(Double(glow.cornerRadius), 2.0),
+          "27.3 cursor glowLayer matches opacity=0.5, plusL, gaussianBlur(2.0), bounds=(4,24), pos=(1,12), r=2.0",
+          "op=\(glow.opacity) comp=\(glowCompType ?? "nil") blur=\(glowFilterName ?? "nil")(\(glowBlurRadius)) b=\(glow.bounds) p=\(glow.position) r=\(glow.cornerRadius)")
+
+    let gradCont = effect.gradientContainerLayer
+    let gradFilter = (gradCont.filters?.first as? NSObject)
+    let gradFilterName = gradFilter?.value(forKey: "type") as? String ?? gradFilter?.value(forKey: "name") as? String
+    let gradBlurRadius = (gradFilter?.value(forKey: "inputRadius") as? NSNumber)?.doubleValue ?? -1
+    let gradComp = (gradCont.compositingFilter as? NSObject)
+    let gradCompType = gradComp?.value(forKey: "type") as? String ?? gradComp?.value(forKey: "name") as? String
+    let grad = effect.gradientLayer
+    let locs = (grad.locations ?? []).map { $0.doubleValue }
+    let cgColors = (grad.colors ?? []).map { $0 as! CGColor }
+    func srgbMatches(_ cg: CGColor, _ r: Double, _ g: Double, _ b: Double, _ a: Double) -> Bool {
+        guard let ns = NSColor(cgColor: cg)?.usingColorSpace(.sRGB) else { return false }
+        return approx(Double(ns.redComponent), r, eps: 1e-3)
+            && approx(Double(ns.greenComponent), g, eps: 1e-3)
+            && approx(Double(ns.blueComponent), b, eps: 1e-3)
+            && approx(Double(ns.alphaComponent), a, eps: 1e-3)
+    }
+    let colorsOk = cgColors.count == 4
+        && srgbMatches(cgColors[0], 1.0, 0.6, 0.2, 1.0)
+        && srgbMatches(cgColors[1], 1.0, 0.85, 0.3, 1.0)
+        && srgbMatches(cgColors[2], 0.3, 0.9, 0.9, 1.0)
+        && srgbMatches(cgColors[3], 0.3, 0.5, 1.0, 1.0)
+    let locsOk = locs.count == 4
+        && approx(locs[0], 0.0) && approx(locs[1], 0.33) && approx(locs[2], 0.66) && approx(locs[3], 1.0)
+    check(approx(Double(gradCont.opacity), 0.4, eps: 1e-3)
+          && gradCompType == "plusLIgnoreAlpha"
+          && gradFilterName == "gaussianBlur"
+          && approx(gradBlurRadius, 5.0)
+          && approx(Double(gradCont.bounds.width), 8.0)
+          && approx(Double(gradCont.bounds.height), 24.0 * 1.13)
+          && approx(Double(gradCont.position.x), 1.0)
+          && approx(Double(gradCont.position.y), 12.0)
+          && grad.superlayer === gradCont
+          && approx(Double(grad.bounds.width), 8.0)
+          && approx(Double(grad.bounds.height), 24.0 * 1.31)
+          && approx(Double(grad.position.x), 4.0)
+          && approx(Double(grad.position.y), 24.0 * 1.13 * 0.5)
+          && approx(Double(grad.startPoint.x), 0.5) && approx(Double(grad.startPoint.y), 0.0)
+          && approx(Double(grad.endPoint.x), 0.5) && approx(Double(grad.endPoint.y), 1.0)
+          && colorsOk && locsOk,
+          "27.3 cursor gradientContainerLayer & gradientLayer match opacity=0.4, plusLIgnoreAlpha, gaussianBlur(5.0), 4 sRGB stops, and 4x/1.13x/1.31x geometry",
+          "op=\(gradCont.opacity) comp=\(gradCompType ?? "nil") blur=\(gradFilterName ?? "nil")(\(gradBlurRadius)) cb=\(gradCont.bounds) gb=\(grad.bounds) gp=\(grad.position) colors=\(colorsOk) locs=\(locs)")
+
+    // Resize updates geometry via layoutIfNeeded
+    host.bounds = CGRect(x: 0, y: 0, width: 2.0, height: 30.0)
+    effect.layoutIfNeeded()
+    check(approx(Double(glow.bounds.height), 30.0)
+          && approx(Double(glow.position.y), 15.0)
+          && approx(Double(gradCont.bounds.height), 30.0 * 1.13)
+          && approx(Double(grad.bounds.height), 30.0 * 1.31)
+          && approx(Double(grad.position.y), 30.0 * 1.13 * 0.5),
+          "27.3 cursor intelligence effect layoutIfNeeded tracks hostLayer resize")
+
+    effect.setEnabled(false)
+    check(!effect.isEnabled && (host.sublayers ?? []).isEmpty,
+          "27.3 cursor intelligence effect setEnabled(false) detaches glow and gradient sublayers")
+
+    // Eligibility checks matching 27.3 SearchField.sub_2b0c186d4
+    @objc(SPSpotlightPanel) class TestCursorPanel: NSPanel {}
+    @objc(_TtC17SpotlightAppMacOS11SearchField) class TestCursorSearchField: NSSearchField {}
+    @objc(_TtC17SpotlightAppMacOS22DeleteHandlingTextView) class TestCursorTextView: NSTextView {}
+    @objc(_TtC17SpotlightAppMacOS22KeyboardAliasTextField) class TestAliasTextField: NSTextField {}
+
+    let spWin = TestCursorPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 90), styleMask: [.borderless], backing: .buffered, defer: false)
+    let spRoot = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 90))
+    spWin.contentView = spRoot
+    let sf = TestCursorSearchField(frame: NSRect(x: 16, y: 16, width: 400, height: 32))
+    let tv = TestCursorTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 32))
+    let ind = NSView(frame: NSRect(x: 0, y: 0, width: 2, height: 24))
+    sf.addSubview(tv)
+    tv.addSubview(ind)
+    spRoot.addSubview(sf)
+
+    check(GGSpotlightCursorIntelligenceEffect.shouldEnable(for: ind, origColor: NSColor.labelColor),
+          "cursor intelligence enables inside SPSpotlightPanel SearchField/DeleteHandlingTextView with visible color")
+    check(GGSpotlightCursorIntelligenceEffect.shouldEnable(for: ind, origColor: nil),
+          "cursor intelligence enables when origColor is nil (default textInsertionPointColor)")
+    check(!GGSpotlightCursorIntelligenceEffect.shouldEnable(for: ind, origColor: NSColor.clear),
+          "cursor intelligence disables when origColor is clearColor (27.3 isCursorHidden)")
+
+    let aliasField = TestAliasTextField(frame: NSRect(x: 16, y: 50, width: 120, height: 22))
+    let aliasInd = NSView(frame: NSRect(x: 0, y: 0, width: 2, height: 18))
+    aliasField.addSubview(aliasInd)
+    spRoot.addSubview(aliasField)
+    check(!GGSpotlightCursorIntelligenceEffect.shouldEnable(for: aliasInd, origColor: NSColor.labelColor),
+          "cursor intelligence stays off for unrelated text fields inside SPSpotlightPanel")
+
+    let otherWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+    let otherRoot = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+    otherWin.contentView = otherRoot
+    let otherSF = TestCursorSearchField(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
+    let otherInd = NSView(frame: NSRect(x: 0, y: 0, width: 2, height: 24))
+    otherSF.addSubview(otherInd)
+    otherRoot.addSubview(otherSF)
+    check(!GGSpotlightCursorIntelligenceEffect.shouldEnable(for: otherInd, origColor: NSColor.labelColor),
+          "cursor intelligence stays off outside SPSpotlightPanel")
+}
+
 if failures == 0 {
     print("TOTAL: all passed")
     exit(0)
