@@ -44,6 +44,8 @@ enum ScreenRecordingMetrics {
         let x = isRTL ? inset : size.width - h + inset
         return CGRect(x: x, y: inset, width: stopRingSize, height: stopRingSize)
     }
+    /// 0x10002cf34: spins from -2 pi to 0 (clockwise) when pressed [V].
+    static func stopRingAngle(spinning: Bool) -> Double { spinning ? 0 : -2 * .pi }
 }
 
 /// ExpandedView: HStack(.top) { duration + "Screen Recording" .font(13) .padding(.leading, 26), Spacer, StopButton
@@ -73,7 +75,6 @@ struct ScreenRecordingExpanded: View {
                 .modifier(RecordingFlashing(intense: true))
                 .alignmentGuide(.top) { $0[.firstTextBaseline] - h / 2 }
                 Text("Screen Recording")
-                    .foregroundStyle(.white)   // [I] default primary on the dark island
                     .alignmentGuide(.top) { $0[.firstTextBaseline] - m.font.capHeight - top }
             }
             .frame(height: h, alignment: .topLeading)
@@ -84,11 +85,12 @@ struct ScreenRecordingExpanded: View {
                 .frame(width: h, height: h)
         }
         .frame(width: m.expandedMinSize.width, height: h, alignment: .top)
+        .environment(\.colorScheme, .dark)
     }
 }
 
 /// StopButton label (0x10002cb94): white ring Circle stroke 2 in 40 x 40 around a red RoundedRectangle 17 x 17 radius 4.
-/// Once pressed the ring trims from 0.1 (easeIn 0.2) and spins, linear(1).repeatForever, rotation -2 pi [V values].
+/// Once pressed the ring trims from 0.1 (easeIn 0.2) and spins, linear(1).repeatForever, rotation -2 pi -> 0 (clockwise) [V values].
 /// [I] Circle shape, continuous corners, autoreverses false. The action is wired by the host (hit-tested in Bootstrap).
 struct ScreenRecordingStopButton: View {
     var pressed = false
@@ -100,7 +102,7 @@ struct ScreenRecordingStopButton: View {
             Circle()
                 .trim(from: pressed ? 0.1 : 0, to: 1)
                 .stroke(Color.white, style: StrokeStyle(lineWidth: m.stopRingLine))
-                .rotationEffect(.radians(spin ? -2 * .pi : 0))
+                .rotationEffect(.radians(m.stopRingAngle(spinning: spin)))
                 .animation(.easeIn(duration: 0.2), value: pressed)
                 .animation(spin ? .linear(duration: 1).repeatForever(autoreverses: false) : nil, value: spin)
             RoundedRectangle(cornerRadius: m.stopSquareRadius, style: .continuous)

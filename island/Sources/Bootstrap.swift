@@ -3183,12 +3183,13 @@ final class IslandHost {
         avExpandedEffect = nil
         avPanel.widthFloor = AVModuleMetrics.width
         if !inExpose, mediaExpanded == m, m == .screenRecording {
-            let obstructionChanged = recordingExpandedView?.rootView.obstructionHeight != h
+            let obstructionH = panel.geometry.expandedObstructionHeight
+            let obstructionChanged = recordingExpandedView?.rootView.obstructionHeight != obstructionH
             guard shown != .mediaExpanded(m) || obstructionChanged || expandedAdjunctChanged(beside: .media(m)) else { return }
             let steady = shown == .mediaExpanded(m)   // keep the content view while updating obstruction / adjunct
-            let size = ScreenRecordingMetrics.expandedSize(obstruction: h)
+            let size = ScreenRecordingMetrics.expandedSize(obstruction: obstructionH)
             let stopPressed = recordingStopping || (steady && recordingExpandedView?.rootView.stopPressed == true)
-            let content = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: h, stopPressed: stopPressed)
+            let content = ScreenRecordingExpanded(startDate: recordingStart ?? Date(), obstructionHeight: obstructionH, stopPressed: stopPressed)
             let v = (steady ? recordingExpandedView : nil) ?? NSHostingView(rootView: content)
             v.rootView = content
             v.frame.size = size

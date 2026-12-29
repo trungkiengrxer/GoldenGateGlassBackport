@@ -52,9 +52,15 @@ private final class AttributionSnapshot: NSObject {
         // expanded HostedMetrics minimum is 0 and its margins 11 (RE-27-BEHAVIOR line 38).
         ok(M.expandedMinSize == CGSize(width: 260, height: 60) && M.layoutMargin == 11, "recording.expandedMin")
         // 0x10002a550: text top = max(obstruction + 1.5, container.h / 2 + 5.5), nil without an obstruction.
-        ok(M.textTop(obstruction: 34) == 35.5 && M.textTop(obstruction: 50) == 51.5 && M.textTop(obstruction: 0) == nil, "recording.textTop")
+        ok(M.textTop(obstruction: 34) == 35.5 && M.textTop(obstruction: 34.5) == 36.0
+           && M.textTop(obstruction: 50) == 51.5 && M.textTop(obstruction: 0) == nil, "recording.textTop")
+        // MenuBarAgent sub_100200cd0: expanded obstruction extends physicalSensorFrame by 1 framebuffer pixel.
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        ok(IslandGeometry(screen: screen, scale: 2).expandedObstructionHeight == 34.5
+           && IslandGeometry(screen: screen, scale: 1).expandedObstructionHeight == 35.0, "recording.expandedObstruction")
         // 0x10002a5c0: height = max(container.h, textTop + capHeight + descent + margins.bottom).
         ok(M.expandedHeight(obstruction: 0, capHeight: 9, descent: 3) == 60 && M.expandedHeight(obstruction: 34, capHeight: 9, descent: 3) == 60
+           && M.expandedHeight(obstruction: 34.5, capHeight: 9, descent: 3) == 60
            && M.expandedHeight(obstruction: 50, capHeight: 9, descent: 3) == 74.5, "recording.expandedHeight")
         // Label padding .leading 15 + margins.leading (0x10002b4e4); StopButton 40 x 40 ring (0x10002cc30) centred in a
         // height x height frame at the trailing edge (0x10002b5a4).
@@ -63,6 +69,7 @@ private final class AttributionSnapshot: NSObject {
         // FlashingModifier(intense: true) on the row.
         ok(M.durationSpacing == 5, "recording.durationSpacing")
         ok(M.stopButtonFrame(in: CGSize(width: 260, height: 60)) == CGRect(x: 210, y: 10, width: 40, height: 40), "recording.stopButtonFrame")
+        ok(M.stopRingAngle(spinning: false) == -2 * .pi && M.stopRingAngle(spinning: true) == 0, "recording.stopRingAngle")
         ok(expandedType(height: 60, preference: .liveActivity) == .shortPill, "recording.expandedType")
     }
 
@@ -740,5 +747,19 @@ private final class AttributionSnapshot: NSObject {
             } } } ?? false
         }
         ok(whiteInk(stride(from: 36, through: 44, by: 0.5)) && !whiteInk(stride(from: 0, through: 15, by: 0.5)), "render.recordingLabelTop")
+        // Even inside a light-mode ancestor, ScreenRecordingExpanded forces dark mode so .primary renders as soft white
+        // (~0.85, neither pure white 1.0 nor dark-on-dark black).
+        let srLight = image(ScreenRecordingExpanded(startDate: Date(), obstructionHeight: 34.5)
+            .background(Color.black).environment(\.colorScheme, .light), scale: 2)
+        let primaryInk = srLight.map { img in
+            stride(from: 36.0, through: 44.0, by: 0.5).contains { y in
+                stride(from: 26.0, through: 60.0, by: 0.5).contains { x in
+                    pixel(img, x * 2, y * 2).map {
+                        $0.0 > 0.75 && $0.0 < 0.96 && $0.1 > 0.75 && $0.1 < 0.96 && $0.2 > 0.75 && $0.2 < 0.96
+                    } ?? false
+                }
+            }
+        } ?? false
+        ok(primaryInk, "render.recordingLabelPrimaryDarkInLightHost")
     }
 }

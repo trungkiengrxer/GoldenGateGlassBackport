@@ -401,6 +401,16 @@ struct IslandGeometry {
         return CGRect(x: rect.minX - sensor.midX, y: sensor.maxY - rect.maxY, width: rect.width, height: rect.height)
     }
 
+    /// Expanded-content obstruction height (MenuBarAgent sub_100200cd0): physicalSensorFrame expanded by 1 framebuffer
+    /// pixel on each side, top pulled up to the sensor top, rounded outward to pixels (34.5 pt on 2x emulate) [V].
+    var expandedObstructionHeight: CGFloat {
+        guard scale > 0 else { return sensor.height }
+        let px = 1 / scale
+        let top = (sensor.maxY * scale).rounded(.up) / scale
+        let bottom = ((physicalSensor.minY - px) * scale).rounded(.down) / scale
+        return max(0, top - bottom)
+    }
+
     private var centerFromSensor: CGFloat { PrivacyIndicatorMetrics.centerHUDRectExpansion + PrivacyIndicatorMetrics.centerOffset }
 
     /// sub_100201a9c: distance from the sensor edge to the indicator's outer edge (Side.outerEdgeX - maxX). Outer edge =
