@@ -2690,7 +2690,65 @@ private func runSegmentedEdgeCases(_ w: NSWindow, _ bg: NSView) {
     }
 }
 
+// Manual mode leaves the sheet untouched until a real click or dismissal.
+func runAlertProbe() {
+    let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 460),
+                        styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    host.title = "Glass diagnostics"
+    host.appearance = NSAppearance(named: .aqua)
+    host.center()
+    host.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.icon = NSImage(named: NSImage.cautionName)
+    alert.messageText = "Check the background of this test dialog."
+    alert.informativeText = "Observe the background before moving the pointer. If it looks gray, click the empty space next to the icon and check whether it turns white. Both buttons only close this test."
+    alert.addButton(withTitle: "Close")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.appearance = host.appearance
+    let manual = CommandLine.arguments.contains("--manual")
+    alert.beginSheetModal(for: host) { _ in exit(manual ? 0 : 2) }
+    if manual { return }
+    func capture(_ name: String) {
+        let window = alert.window
+        guard host.attachedSheet === window, window.isVisible,
+              let image = snap(window, name), image.width > 0,
+              NSImage(contentsOfFile: "\(outDir)/\(mode)-\(name).png") != nil else {
+            print("FAIL: cannot capture \(name)"); exit(1)
+        }
+        // Isolated glass can look dark without the host. Composite only our two windows.
+        typealias Composite = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+        var ids = [window, host].map { UnsafeRawPointer(bitPattern: $0.windowNumber) }
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray"),
+              let windows = CFArrayCreate(nil, &ids, 2, nil),
+              let composite = unsafeBitCast(symbol, to: Composite.self)(.null, windows, 1)?.takeRetainedValue(),
+              let png = NSBitmapImageRep(cgImage: composite).representation(using: .png, properties: [:]) else {
+            print("FAIL: cannot composite \(name)"); exit(1)
+        }
+        do { try png.write(to: URL(fileURLWithPath: "\(outDir)/\(mode)-host-\(name).png")) }
+        catch { print(error); exit(1) }
+        print("\(name): \(image.width)x\(image.height), key=\(window.isKeyWindow)")
+    }
+    after(0.7) {
+        capture("before")
+        after(0.4) {
+            capture("idle")
+            let window = alert.window
+            let point = NSPoint(x: window.frame.width * 0.7, y: window.frame.height - 52)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+                app.postEvent(event, atStart: false)
+            }
+            after(0.4) { capture("after"); exit(0) }
+        }
+    }
+}
+
 switch mode {
+case "alertprobe": runAlertProbe()
 case "segmented": runSegmented()
 case "segmentedInbox": runSegmentedInbox()
 case "searchfield": runSearchField()
